@@ -1,0 +1,228 @@
+use crate::fs::{Change, Entry, MAX_IO, ROOT, Reply, Request};
+use crate::journal::{Head, Volume};
+use crate::rpc::{call, configure, decode, encode, invalid, receive, send};
+use std::ffi::{OsStr, OsString};
+use std::io::{self, Write};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::FileTypeExt;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::Path;
+use std::time::SystemTime;
+
+const HELP: &str = "pulsarfs replica DIR PAIR
+pulsarfs primary DIR PAIR REPLICA_SOCKET
+pulsarfs mount API_SOCKET MOUNTPOINT
+pulsarfs sync API_SOCKET
+pulsarfs (create|mkdir|ls|cat|rm|rmdir) API_SOCKET PATH
+pulsarfs write API_SOCKET PATH OFFSET TEXT
+pulsarfs append API_SOCKET PATH TEXT
+pulsarfs mv API_SOCKET FROM TO";
+
+pub fn timestamp(time: SystemTime) -> io::Result<u64> {
+    let duration = time
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_err(invalid)?;
+    duration.as_nanos().try_into().map_err(invalid)
+}
+
+pub(crate) fn replica(volume: &mut Volume, peer: &UnixStream) -> io::Result<()> {
+    send(peer, &encode(&volume.head()?)?)?;
+    loop {
+        let bytes = receive(peer)?;
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        volume.append(&bytes)?;
+        send(peer, &encode(&volume.head()?)?)?;
+    }
+}
+
+fn replicate(volume: &Volume, peer: &UnixStream, seq: u64, bytes: &[u8]) -> io::Result<()> {
+    send(peer, bytes)?;
+    let ack: Head = decode(&receive(peer)?)?;
+    if ack.seq != seq {
+        return Err(invalid("unexpected replica sequence"));
+    }
+    volume.check_prefix(&ack)
+}
+
+fn reconnect(volume: &Volume, path: &Path) -> io::Result<UnixStream> {
+    let peer = UnixStream::connect(path)?;
+    configure(&peer, 5)?;
+    let head: Head = decode(&receive(&peer)?)?;
+    volume.check_prefix(&head)?;
+    for seq in head.seq + 1..=volume.head()?.seq {
+        replicate(volume, &peer, seq, &volume.record(seq)?)?;
+    }
+    Ok(peer)
+}
+
+fn disconnected(err: io::Error) -> io::Error {
+    eprintln!("replication: {err}");
+    io::Error::from_raw_os_error(libc::EIO)
+}
+
+/// The primary serializes requests from both mounts. Check the peer before
+/// touching local state. A lost ACK leaves an uncertain result: on the next
+/// request reconnect() resends the missing suffix, never the client operation.
+pub(crate) fn execute(volume: &mut Volume, path: &Path, request: Request) -> io::Result<Reply> {
+    let peer = reconnect(volume, path).map_err(disconnected)?;
+    let result = match request {
+        Request::Change(change) => {
+            let bytes = volume.prepare(change, timestamp(SystemTime::now())?)?;
+            volume.append(&bytes).and_then(|reply| {
+                replicate(volume, &peer, volume.head()?.seq, &bytes).map_err(disconnected)?;
+                Ok(reply)
+            })
+        }
+        query => volume.query(query),
+    };
+    // Empty frame ends the session. The last durable ACK already decided the result.
+    let _ = send(&peer, &[]);
+    result
+}
+
+fn serve(dir: &Path, pair: &str, peer: Option<&Path>) -> io::Result<()> {
+    let (role, socket) = if peer.is_some() {
+        ("primary", "api.sock")
+    } else {
+        ("replica", "replica.sock")
+    };
+    let mut volume = Volume::open(dir, pair, role)?;
+    let path = dir.join(socket);
+    // Only the owner of the volume lock may replace a stale socket.
+    if path
+        .symlink_metadata()
+        .is_ok_and(|m| m.file_type().is_socket())
+    {
+        std::fs::remove_file(&path)?;
+    }
+    let listener = UnixListener::bind(&path)?;
+    eprintln!("{role} {} (seq {})", path.display(), volume.head()?.seq);
+    for incoming in listener.incoming() {
+        let stream = incoming?;
+        let handle = |volume: &mut Volume| -> io::Result<()> {
+            configure(&stream, 5)?;
+            match peer {
+                None => replica(volume, &stream),
+                Some(peer) => {
+                    let request = decode(&receive(&stream)?)?;
+                    let result = execute(volume, peer, request)
+                        .map_err(|e| e.raw_os_error().unwrap_or(libc::EIO));
+                    send(&stream, &encode(&result)?)
+                }
+            }
+        };
+        if let Err(e) = handle(&mut volume) {
+            eprintln!("{role}: {e}");
+        }
+        volume.head()?;
+    }
+    Ok(())
+}
+
+fn text(input: &OsStr) -> io::Result<&str> {
+    input
+        .to_str()
+        .ok_or_else(|| invalid("expected UTF-8 argument"))
+}
+
+fn resolve(socket: &Path, path: &[u8]) -> io::Result<u64> {
+    let mut ino = ROOT;
+    for name in path.split(|&b| b == b'/').filter(|s| !s.is_empty()) {
+        let entry = Entry {
+            parent: ino,
+            name: name.to_vec(),
+        };
+        let Reply::Attr(attr) = call(socket, Request::Lookup(entry))? else {
+            return Err(invalid("expected attribute"));
+        };
+        ino = attr.ino;
+    }
+    Ok(ino)
+}
+
+fn entry(socket: &Path, path: &OsStr) -> io::Result<Entry> {
+    let mut parts = path.as_bytes().rsplitn(2, |&b| b == b'/');
+    let name = parts.next().unwrap().to_vec();
+    let parent = resolve(socket, parts.next().unwrap_or_default())?;
+    Ok(Entry { parent, name })
+}
+
+fn cat(socket: &Path, ino: u64) -> io::Result<()> {
+    let mut out = io::stdout().lock();
+    let mut offset = 0;
+    loop {
+        let request = Request::Read {
+            ino,
+            offset,
+            size: MAX_IO as u32,
+        };
+        let Reply::Data(bytes) = call(socket, request)? else {
+            return Err(invalid("expected data"));
+        };
+        out.write_all(&bytes)?;
+        if bytes.len() < MAX_IO {
+            return Ok(());
+        }
+        offset += bytes.len() as u64;
+    }
+}
+
+pub fn run(args: Vec<OsString>) -> io::Result<()> {
+    if args.is_empty() || args[0] == "--help" {
+        println!("{HELP}");
+        return Ok(());
+    }
+    let [cmd, socket, rest @ ..] = args.as_slice() else {
+        return Err(invalid(HELP));
+    };
+    let cmd = text(cmd)?;
+    let socket = Path::new(socket);
+    let change = match (cmd, rest) {
+        ("primary", [pair, peer]) => return serve(socket, text(pair)?, Some(Path::new(peer))),
+        ("replica", [pair]) => return serve(socket, text(pair)?, None),
+        ("mount", [dir]) => return crate::mount::mount(socket, Path::new(dir)),
+        ("sync", []) => return call(socket, Request::Sync).map(|_| ()),
+        ("cat", [path]) => return cat(socket, resolve(socket, path.as_bytes())?),
+        ("ls", [path]) => {
+            let request = Request::List(resolve(socket, path.as_bytes())?);
+            let Reply::Entries(entries) = call(socket, request)? else {
+                return Err(invalid("expected entries"));
+            };
+            let mut out = io::stdout().lock();
+            for (name, _, _) in entries.into_iter().skip(2) {
+                out.write_all(&name)?;
+                out.write_all(b"\n")?;
+            }
+            return Ok(());
+        }
+        ("mkdir" | "create", [path]) => Change::Create {
+            entry: entry(socket, path)?,
+            dir: cmd == "mkdir",
+            mode: if cmd == "mkdir" { 0o700 } else { 0o600 },
+        },
+        ("rm" | "rmdir", [path]) => Change::Remove {
+            entry: entry(socket, path)?,
+            dir: cmd == "rmdir",
+        },
+        ("append", [path, data]) => Change::Write {
+            ino: resolve(socket, path.as_bytes())?,
+            offset: None,
+            data: data.as_bytes().to_vec(),
+        },
+        ("write", [path, offset, data]) => Change::Write {
+            ino: resolve(socket, path.as_bytes())?,
+            offset: Some(text(offset)?.parse().map_err(invalid)?),
+            data: data.as_bytes().to_vec(),
+        },
+        ("mv", [from, to]) => Change::Rename {
+            from: entry(socket, from)?,
+            to: entry(socket, to)?,
+            no_replace: false,
+        },
+        _ => return Err(invalid(HELP)),
+    };
+    call(socket, Request::Change(change))?;
+    Ok(())
+}

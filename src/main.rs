@@ -1,0 +1,12 @@
+mod fs;
+mod journal;
+mod mount;
+mod rpc;
+mod service;
+
+#[cfg(test)]
+mod tests;
+
+fn main() -> std::io::Result<()> {
+    service::run(std::env::args_os().skip(1).collect())
+}

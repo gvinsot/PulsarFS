@@ -1,0 +1,164 @@
+//! End-to-end tests use separate, abruptly stopped processes and real volumes.
+//! No /dev/fuse, privilege or network access required.
+use std::fs;
+use std::io::{BufRead, BufReader};
+use std::path::Path;
+use std::process::{Child, Command, Output, Stdio};
+use std::sync::Barrier;
+use std::thread;
+use tempfile::tempdir;
+
+const BIN: &str = env!("CARGO_BIN_EXE_pulsarfs");
+
+struct Server(Child);
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn start(root: &Path, args: &[&str]) -> Server {
+    let child = Command::new(BIN)
+        .current_dir(root)
+        .args(args)
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut server = Server(child);
+    let mut line = String::new();
+    BufReader::new(server.0.stderr.as_mut().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    assert!(line.starts_with(args[0]), "startup failed: {line}");
+    server
+}
+
+fn replica(root: &Path) -> Server {
+    start(root, &["replica", "b", "lab"])
+}
+
+fn primary(root: &Path) -> Server {
+    start(root, &["primary", "a", "lab", "b/replica.sock"])
+}
+
+fn run(root: &Path, args: &[&str]) -> Output {
+    Command::new(BIN)
+        .current_dir(root)
+        .arg(args[0])
+        .arg("a/api.sock")
+        .args(&args[1..])
+        .output()
+        .unwrap()
+}
+
+fn ok(root: &Path, args: &[&str]) -> Vec<u8> {
+    let out = run(root, args);
+    assert!(
+        out.status.success(),
+        "{args:?} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    out.stdout
+}
+
+fn logs(root: &Path, name: &str) -> Vec<Vec<u8>> {
+    let mut paths: Vec<_> = fs::read_dir(root.join(name))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|ext| ext == "log"))
+        .collect();
+    paths.sort();
+    paths.iter().map(|p| fs::read(p).unwrap()).collect()
+}
+
+#[test]
+fn exclusive_create_has_one_winner_and_concurrent_appends_are_preserved() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let _b = replica(root);
+    let _a = primary(root);
+    let barrier = Barrier::new(12);
+    thread::scope(|s| {
+        let workers: Vec<_> = (0..12)
+            .map(|_| {
+                s.spawn(|| {
+                    barrier.wait();
+                    run(root, &["create", "lock"])
+                })
+            })
+            .collect();
+        let mut winners = 0;
+        for handle in workers {
+            let out = handle.join().unwrap();
+            if out.status.success() {
+                winners += 1;
+            } else {
+                assert!(String::from_utf8_lossy(&out.stderr).contains("AlreadyExists"));
+            }
+        }
+        assert_eq!(winners, 1);
+    });
+    let letters = b"abcdefghijkl";
+    thread::scope(|s| {
+        for letter in letters {
+            s.spawn(move || ok(root, &["append", "lock", &char::from(*letter).to_string()]));
+        }
+    });
+    let mut bytes = ok(root, &["cat", "/lock"]);
+    bytes.sort();
+    assert_eq!(bytes, letters);
+    assert_eq!(logs(root, "a").len(), 13);
+    assert_eq!(logs(root, "a"), logs(root, "b"));
+}
+
+#[test]
+fn partition_refuses_io_then_restart_replays_and_catches_up_a_prefix() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let b = replica(root);
+    let a = primary(root);
+    ok(root, &["mkdir", "docs"]);
+    ok(root, &["create", "/docs/note"]);
+    ok(root, &["write", "/docs/note", "1", "data"]);
+    ok(root, &["mv", "docs/note", "/result"]);
+    ok(root, &["rmdir", "docs"]);
+    ok(root, &["sync"]);
+    let before = logs(root, "a");
+    assert_eq!(before, logs(root, "b"));
+    drop(b);
+    for args in [&["create", "missing"][..], &["cat", "result"], &["sync"]] {
+        assert!(!run(root, args).status.success());
+    }
+    assert_eq!(before, logs(root, "a"));
+    drop(a);
+    // Simulate restoring B from a backup at sequence 2.
+    for seq in 3..=5 {
+        fs::remove_file(root.join(format!("b/{seq:016x}.log"))).unwrap();
+    }
+    let _a = primary(root);
+    let _b = replica(root);
+    assert_eq!(ok(root, &["ls", "/"]), b"result\n");
+    assert_eq!(ok(root, &["cat", "/result"]), b"\0data");
+    assert_eq!(before, logs(root, "b"));
+    ok(root, &["rm", "result"]);
+    assert_eq!(logs(root, "a"), logs(root, "b"));
+}
+
+#[test]
+fn wrong_pair_never_gets_a_copy_and_duplicate_process_cannot_take_over() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let _b = start(root, &["replica", "b", "other"]);
+    let _a = primary(root);
+    assert!(!run(root, &["create", "secret"]).status.success());
+    let duplicate = Command::new(BIN)
+        .current_dir(root)
+        .args(["primary", "a", "lab", "b/replica.sock"])
+        .output()
+        .unwrap();
+    assert!(!duplicate.status.success());
+    assert!(logs(root, "a").is_empty());
+    assert!(logs(root, "b").is_empty());
+}
