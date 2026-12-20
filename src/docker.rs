@@ -1,0 +1,202 @@
+//! Docker's VolumeDriver v1 API. All nodes mount the same PulsarFS tree.
+//! Docker bind-mounts one directory per volume into each container.
+use crate::{mount, rpc::invalid};
+use axum::body::Bytes;
+use axum::extract::{DefaultBodyLimit, State};
+use axum::http::Uri;
+use axum::{Json, Router, routing::post};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, File};
+use std::io;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use tokio::net::UnixListener;
+use tokio::signal::unix::{SignalKind, signal};
+use tokio::sync::Mutex;
+
+#[cfg(test)]
+mod tests;
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct Request {
+    name: String,
+    #[serde(rename = "ID", default)]
+    id: String,
+    opts: Option<HashMap<String, String>>,
+}
+
+fn valid_name(name: &str) -> bool {
+    name.len() <= 255
+        && name
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphanumeric)
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+}
+
+fn directory(path: &Path) -> io::Result<()> {
+    if !path.symlink_metadata()?.is_dir() {
+        return Err(invalid("expected a directory"));
+    }
+    Ok(())
+}
+
+// Several nodes may race to create the same directory.
+fn ensure_directory(path: &Path) -> io::Result<()> {
+    match fs::DirBuilder::new().mode(0o700).create(path) {
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => directory(path),
+        result => result,
+    }
+}
+
+struct Driver {
+    root: PathBuf,
+    // Pin the mount and detect a detached/replaced namespace before using a path.
+    handle: File,
+    users: HashMap<String, HashSet<String>>,
+}
+
+impl Driver {
+    fn open(mountpoint: &Path) -> io::Result<Self> {
+        let root = mountpoint.join(".pulsarfs-docker");
+        ensure_directory(&root)?;
+        Ok(Self {
+            handle: File::open(&root)?,
+            root,
+            users: HashMap::new(),
+        })
+    }
+
+    fn list(&self) -> io::Result<Value> {
+        let mut volumes = Vec::new();
+        for entry in self.root.read_dir()? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if let Some(name) = name.to_str().filter(|n| valid_name(n))
+                && entry.file_type()?.is_dir()
+            {
+                volumes.push(json!({"Name": name, "Mountpoint": entry.path()}));
+            }
+        }
+        Ok(json!({"Volumes": volumes, "Err": ""}))
+    }
+
+    fn request(&mut self, method: &str, body: &[u8]) -> io::Result<Value> {
+        match method {
+            "/Plugin.Activate" => return Ok(json!({"Implements": ["VolumeDriver"]})),
+            "/VolumeDriver.Capabilities" => {
+                return Ok(json!({"Capabilities": {"Scope": "global"}}));
+            }
+            _ => {}
+        }
+
+        // Do not touch the backing store on Unmount. Docker must be able to
+        // release a reference even while the replica is offline.
+        if method != "/VolumeDriver.Unmount" {
+            let expected = self.handle.metadata()?;
+            let current = self.root.symlink_metadata()?;
+            if (current.dev(), current.ino()) != (expected.dev(), expected.ino()) {
+                return Err(invalid("PulsarFS mount changed"));
+            }
+        }
+        if method == "/VolumeDriver.List" {
+            return self.list();
+        }
+
+        let Request { name, id, opts } = serde_json::from_slice(body).map_err(invalid)?;
+        if !valid_name(&name) {
+            return Err(invalid("invalid volume name"));
+        }
+        let path = self.root.join(&name);
+        match method {
+            "/VolumeDriver.Create" => {
+                if opts.is_some_and(|o| !o.is_empty()) {
+                    return Err(invalid("volume options are unsupported"));
+                }
+                ensure_directory(&path)?;
+            }
+            "/VolumeDriver.Get" => {
+                directory(&path)?;
+                return Ok(json!({"Volume": {"Name": name, "Mountpoint": path}, "Err": ""}));
+            }
+            "/VolumeDriver.Mount" | "/VolumeDriver.Path" => {
+                directory(&path)?;
+                if method == "/VolumeDriver.Mount" {
+                    self.users.entry(name).or_default().insert(id);
+                }
+                return Ok(json!({"Mountpoint": path, "Err": ""}));
+            }
+            "/VolumeDriver.Unmount" => {
+                if let Some(users) = self.users.get_mut(&name) {
+                    users.remove(&id);
+                    if users.is_empty() {
+                        self.users.remove(&name);
+                    }
+                }
+            }
+            "/VolumeDriver.Remove" => {
+                if self.users.contains_key(&name) {
+                    return Err(invalid("volume in use on this node"));
+                }
+                // Never recursively delete a shared tree.
+                match fs::remove_dir(path) {
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    result => result?,
+                }
+            }
+            _ => return Err(invalid("unknown Docker plugin method")),
+        }
+        Ok(json!({"Err": ""}))
+    }
+}
+
+async fn dispatch(State(driver): State<Arc<Mutex<Driver>>>, uri: Uri, body: Bytes) -> Json<Value> {
+    // Filesystem calls can block on remote I/O. Serialize bookkeeping without
+    // blocking HTTP connections on the runtime thread.
+    let mut driver = driver.lock_owned().await;
+    let result = tokio::task::spawn_blocking(move || driver.request(uri.path(), &body))
+        .await
+        .map_err(io::Error::other)
+        .and_then(|r| r);
+    Json(result.unwrap_or_else(|e| json!({"Err": e.to_string()})))
+}
+
+#[tokio::main(flavor = "current_thread")]
+pub async fn serve(api: &Path, dir: &Path, plugin: &Path) -> io::Result<()> {
+    let dir = dir.canonicalize()?;
+    if dir.to_str().is_none() {
+        return Err(invalid("Docker requires a UTF-8 mount path"));
+    }
+    let before = dir.metadata()?.dev();
+    let session = mount::session(api, &dir)?.spawn()?;
+    if dir.metadata()?.dev() == before {
+        return Err(invalid("PulsarFS mount unavailable"));
+    }
+    let driver = Driver::open(&dir)?;
+    let app = Router::new()
+        .route("/{method}", post(dispatch))
+        .layer(DefaultBodyLimit::max(64 * 1024))
+        .with_state(Arc::new(Mutex::new(driver)));
+    let mut term = signal(SignalKind::terminate())?;
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    let listener = UnixListener::bind(plugin)?;
+    fs::set_permissions(plugin, fs::Permissions::from_mode(0o600))?;
+    eprintln!("docker {} on {}", plugin.display(), dir.display());
+    let result = axum::serve(listener, app)
+        .with_graceful_shutdown(async move {
+            tokio::select! {
+                _ = term.recv() => (),
+                _ = interrupt.recv() => (),
+            }
+        })
+        .await;
+    fs::remove_file(plugin)?;
+    session.umount_and_join()?;
+    result
+}

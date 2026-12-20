@@ -4,6 +4,7 @@ PulsarFS is a prototype file system for Linux. It uses Rust and the
 low-level [FUSE interface](https://docs.rs/fuser/0.23.0/fuser/trait.Filesystem.html).
 **Two computers can read and change files in the same directory tree.**
 Each computer keeps a journal of file data and metadata on its local disk.
+[Docker Swarm services](#docker-swarm-volumes) can use named volumes in this tree.
 
 > **Experimental version.** Use only test data.
 > If one computer stops, the other computer cannot read or write files.
@@ -175,6 +176,92 @@ Then close the SSH tunnel.
 Stop the services.
 Before you restart the tunnel, make sure that the previous socket paths are available.
 
+## Docker Swarm volumes
+
+The `pulsarfs` [Docker volume driver](https://docs.docker.com/engine/extend/plugins_volume/)
+runs on each Linux host. It mounts PulsarFS once and gives Docker a separate
+directory for each named volume. The driver reports `global` scope.
+A task that moves to another node can read the same files there.
+
+**Both storage services must stay online.** Swarm can move a container,
+but it cannot replace the primary or the replica.
+All named volumes share the same 64 MiB and 4,096 inodes.
+
+### Start the driver on each node
+
+Use a test Swarm with rootful Docker Engine and no user namespace remapping.
+The driver and the processes that use the volume must run as UID and GID 0.
+The containers do not need privileged mode, a Docker socket, or a FUSE device.
+
+1. Start the storage services and SSH tunnel as in
+   [Test on two computers](#test-on-two-computers).
+   Stop before the `pulsarfs mount` commands.
+2. On each node, select the API socket for the **same primary**.
+   Keep the sockets and their parent directories private.
+3. Run the following commands from the project directory on each node.
+   Keep the driver in the foreground.
+
+```sh
+# On A
+api=/home/alice/pfs/volume/api.sock
+# On B, use api=/home/alice/pfs/api.sock
+
+sudo mkdir -p /run/docker/plugins /srv/pulsarfs
+sudo target/release/pulsarfs docker "$api" /srv/pulsarfs
+```
+
+Use an empty mount point. The driver creates
+`/run/docker/plugins/pulsarfs.sock` with mode `0600`.
+Docker [discovers the driver by the socket name](https://docs.docker.com/engine/extend/plugin_api/#plugin-discovery).
+An optional last argument sets a different socket path.
+For automatic startup, start the driver after the storage services and
+tunnel are ready and before Docker starts the containers.
+
+### Deploy the example
+
+On each node, run `docker info --format '{{.Plugins.Volume}}'` and check for
+`pulsarfs`. On the manager, replace `machine-a` and `machine-b` with the names
+from `docker node ls`. Give the label only to nodes that use this storage pair.
+
+```sh
+docker node update --label-add pulsarfs=lab machine-a
+docker node update --label-add pulsarfs=lab machine-b
+docker stack deploy -c examples/swarm.yml lab
+docker stack ps lab
+docker service logs lab_writer
+```
+
+[The example](examples/swarm.yml) starts one writer on each labeled node.
+Each writer appends its host name to `/data/writers` in the volume `lab_shared`.
+The last writer reads both names. Use `driver: pulsarfs` and `nocopy: true`
+in your stack to prevent Docker from copying image files into the volume.
+
+You can also create a volume directly on a node with the driver.
+
+```sh
+docker volume create --driver pulsarfs notes
+docker volume inspect notes
+docker run --rm \
+  --mount type=volume,source=notes,target=/data,volume-driver=pulsarfs,volume-nocopy \
+  busybox:1.37 sh -c 'echo hello >> /data/note'
+```
+
+### Stop the example
+
+Run `docker stack rm lab` on the manager. The volume and its files remain.
+The driver reserves `/.pulsarfs-docker/<volume-name>` in the shared tree.
+Use unique names for unrelated services. Driver options are unsupported.
+
+**Stop all users of a volume on all nodes before removal.** The driver tracks
+active containers only on its own node. It refuses to remove a nonempty
+directory. After you empty a test volume, you can run `docker volume rm`
+with its name on one node.
+
+Stop the driver with Ctrl+C or SIGTERM after all its containers stop.
+It removes the socket and unmounts the file system.
+If the driver crashes, check that it has stopped before you unmount the
+old mount point and remove the stale plugin socket.
+
 ## Data storage and recovery
 
 ### How the primary processes a request
@@ -229,6 +316,11 @@ The Rust tests include concurrent access, a missing acknowledgment, and a
 restart of the two services.
 They also include journal corruption and recovery of missing records on B.
 The last command uses two temporary mounts. FUSE is necessary for this test.
+
+To test a Swarm with the driver on the manager and both test nodes, run
+`sh tests/swarm.sh machine-a machine-b` on the manager.
+The test writes a unique value on the first node, moves the service to the
+second node, checks the value, and removes the test file, service, and volume.
 
 ## Limits and proposed changes
 

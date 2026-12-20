@@ -12,6 +12,7 @@ use std::time::SystemTime;
 const HELP: &str = "pulsarfs replica DIR PAIR
 pulsarfs primary DIR PAIR REPLICA_SOCKET
 pulsarfs mount API_SOCKET MOUNTPOINT
+pulsarfs docker API_SOCKET MOUNTPOINT [PLUGIN_SOCKET]
 pulsarfs sync API_SOCKET
 pulsarfs (create|mkdir|ls|cat|rm|rmdir) API_SOCKET PATH
 pulsarfs write API_SOCKET PATH OFFSET TEXT
@@ -182,7 +183,13 @@ pub fn run(args: Vec<OsString>) -> io::Result<()> {
     let change = match (cmd, rest) {
         ("primary", [pair, peer]) => return serve(socket, text(pair)?, Some(Path::new(peer))),
         ("replica", [pair]) => return serve(socket, text(pair)?, None),
-        ("mount", [dir]) => return crate::mount::mount(socket, Path::new(dir)),
+        ("mount", [dir]) => return crate::mount::session(socket, Path::new(dir))?.run(),
+        ("docker", [dir] | [dir, _]) => {
+            let plugin = rest
+                .get(1)
+                .map_or_else(|| Path::new("/run/docker/plugins/pulsarfs.sock"), Path::new);
+            return crate::docker::serve(socket, Path::new(dir), plugin);
+        }
         ("sync", []) => return call(socket, Request::Sync).map(|_| ()),
         ("cat", [path]) => return cat(socket, resolve(socket, path.as_bytes())?),
         ("ls", [path]) => {

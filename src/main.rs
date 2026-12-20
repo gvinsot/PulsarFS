@@ -1,3 +1,4 @@
+mod docker;
 mod fs;
 mod journal;
 mod mount;

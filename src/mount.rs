@@ -19,7 +19,7 @@ struct Mount {
     gid: u32,
 }
 
-pub fn mount(socket: &Path, dir: &Path) -> io::Result<()> {
+pub fn session(socket: &Path, dir: &Path) -> io::Result<Session<impl Filesystem>> {
     rpc::call(socket, Op::Sync)?;
     if dir.read_dir()?.next().is_some() {
         return Err(io::Error::other("mountpoint must be empty"));
@@ -38,7 +38,7 @@ pub fn mount(socket: &Path, dir: &Path) -> io::Result<()> {
         MountOption::NoDev,
         MountOption::NoAtime,
     ];
-    fuser::mount(fs, dir, &config)
+    Session::new(fs, dir, &config)
 }
 
 fn entry(parent: INodeNo, name: &OsStr) -> Entry {

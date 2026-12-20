@@ -1,0 +1,29 @@
+version: "3.8"
+
+services:
+  writer:
+    image: busybox:1.37
+    user: "0:0"
+    hostname: "{{.Node.Hostname}}"
+    command:
+      - sh
+      - -ec
+      - |
+        hostname >> /data/writers
+        cat /data/writers
+        exec sleep 3600
+    volumes:
+      - type: volume
+        source: shared
+        target: /data
+        volume:
+          nocopy: true
+    deploy:
+      mode: global
+      placement:
+        constraints:
+          - node.labels.pulsarfs == lab
+
+volumes:
+  shared:
+    driver: pulsarfs
