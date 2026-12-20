@@ -1,155 +1,219 @@
 # PulsarFS
 
-PulsarFS est un prototype de système de fichiers en Rust pour Linux.
-**Deux machines peuvent lire et modifier la même arborescence** via l’interface
-bas niveau de [FUSE](https://docs.rs/fuser/0.23.0/fuser/trait.Filesystem.html).
-Chaque machine conserve un journal des données et des métadonnées sur son disque.
+PulsarFS is a prototype file system for Linux. It uses Rust and the
+low-level [FUSE interface](https://docs.rs/fuser/0.23.0/fuser/trait.Filesystem.html).
+**Two computers can read and change files in the same directory tree.**
+Each computer keeps a journal of file data and metadata on its local disk.
 
-> **Version expérimentale.** Utiliser des données de test. La perte d’un nœud
-> interrompt les lectures et les écritures. Les limites actuelles sont de
-> 64 Mio de données logiques et 4 096 inodes par volume, racine comprise.
+> **Experimental version.** Use only test data.
+> If one computer stops, the other computer cannot read or write files.
+> Each volume has a limit of 64 MiB of logical data and 4,096 inodes.
+> The inode limit includes the root directory.
 
-## Deux machines, une seule arborescence
+## One directory tree on two computers
 
-Les deux montages acceptent des écritures (*write/write*). Un coordinateur
-fixe sur A ordonne toutes les opérations. Si deux processus tentent de créer
-le même nom libre avec [`O_CREAT | O_EXCL`](https://man7.org/linux/man-pages/man2/open.2.html),
-une seule création réussit et l’autre reçoit `EEXIST`. Pour `O_APPEND`, A choisit
-la position à la fin du fichier au moment de traiter chaque requête.
+Applications can write to files on each FUSE mount (*write/write*).
+The primary service on computer A controls the sequence of all operations.
+Computer B runs the replica service.
+A also processes all read requests.
 
 ```text
-Machine A                                 Machine B
-Montage FUSE A                            Montage FUSE B
-      │                                         │
-      ▼                                         │
-Coordinateur A ◄──────── requêtes ───────────────┘
+Computer A                                 Computer B
+FUSE mount A                               FUSE mount B
+      │                                          │
+      ▼                                          │
+Primary A ◄──────────── requests ────────────────┘
       │
-      ├── journal A ──── opérations ────► réplique B ── journal B
-      └──────────────── confirmation ◄─────────┘
+      ├── journal A ──── operations ────► replica B ── journal B
+      └────────────── acknowledgment ◄─────────┘
 ```
 
-Le montage permet de créer, lister, renommer et supprimer fichiers et
-répertoires, de lire, écrire, tronquer et synchroniser les fichiers, et de
-modifier leurs permissions. Les lectures passent par A. Les données utilisent
-les entrées-sorties directes de FUSE et les attributs ont une durée de cache nulle.
+For example, two processes try to create the same file at the same time.
+They use [`O_CREAT | O_EXCL`](https://man7.org/linux/man-pages/man2/open.2.html).
+If the file name is available, only one process creates the file.
+The other process gets the error `EEXIST`.
 
-## Essai local
+When A processes an `O_APPEND` request, it writes the data at the end of the file.
 
-Prévoir Linux, Rust stable (au moins 1.89), Cargo et un compilateur C.
-Le montage demande aussi `/dev/fuse` et, pour un utilisateur ordinaire,
-`fusermount3`. Les tests Cargo et la ligne de commande fonctionnent sans FUSE.
+You can create, list, rename, and delete files and directories.
+You can read, write, truncate, and synchronize files.
+You can also change file permissions.
+
+FUSE uses direct I/O for file data.
+The cache lifetime for attributes is zero.
+
+## Local test
+
+Use Linux, Cargo, a C compiler, and a stable version of Rust (1.89 or higher).
+You can run the Cargo tests and the command-line client without FUSE.
+To mount the file system, you must have `/dev/fuse`.
+If you are not the root user, `fusermount3` is also necessary.
+
+### Start the services
+
+Build PulsarFS in the project directory.
+In the same shell, start the replica first.
+Then start the primary.
 
 ```sh
 cargo build --locked --release
 export PATH="$PWD/target/release:$PATH"
 lab=$(mktemp -d)
-mkdir "$lab/montage-a" "$lab/montage-b"
-pulsarfs replica "$lab/b" essai &
+mkdir "$lab/mount-a" "$lab/mount-b"
+pulsarfs replica "$lab/b" test &
 replica=$!
-pulsarfs primary "$lab/a" essai "$lab/b/replica.sock" &
+pulsarfs primary "$lab/a" test "$lab/b/replica.sock" &
 primary=$!
 ```
 
-Attendre les messages de démarrage des deux services. Ils créent eux-mêmes les
-répertoires privés des volumes. Pour les rouvrir, reprendre les mêmes chemins,
-identifiant de paire et rôles.
+Wait for the startup message from each service.
+Each service creates a private directory for its volume.
+To open the volumes again, use the same paths, pair identifier, and roles.
+
+### Test the command-line client
+
+These commands create a file, write `Hello` to it, and read it again.
+The last two commands synchronize the volumes and show the command-line help.
 
 ```sh
 api="$lab/a/api.sock"
 pulsarfs create "$api" /note
-pulsarfs write "$api" /note 0 Bonjour
+pulsarfs write "$api" /note 0 Hello
 pulsarfs cat "$api" /note
+printf '\n'
 pulsarfs sync "$api"
 pulsarfs --help
 ```
 
-Pour essayer les appels système habituels, monter deux fois l’arborescence.
+### Test the FUSE mounts
+
+To test the usual Linux system calls, mount the same directory tree twice.
 
 ```sh
-pulsarfs mount "$api" "$lab/montage-a" &
-pulsarfs mount "$api" "$lab/montage-b" &
+pulsarfs mount "$api" "$lab/mount-a" &
+pulsarfs mount "$api" "$lab/mount-b" &
 ```
 
-Une fois les deux montages actifs, écrire dans B et lire depuis A.
+Wait until the two mounts are active.
+Append text to the file on mount B.
+Read the file on mount A.
 
 ```sh
-mountpoint "$lab/montage-a" && mountpoint "$lab/montage-b" &&
-    printf ' à tous\n' >> "$lab/montage-b/note" &&
-    cat "$lab/montage-a/note"
+mountpoint "$lab/mount-a" && mountpoint "$lab/mount-b" &&
+    printf ' everyone\n' >> "$lab/mount-b/note" &&
+    cat "$lab/mount-a/note"
 ```
 
-Le résultat attendu est `Bonjour à tous`. Démonter les deux vues avant
-d’arrêter les services. Les volumes restent dans `$lab`.
+The `cat` command shows `Hello everyone`.
+
+### Stop the local test
+
+If you used FUSE, unmount the file system at each mount point.
 
 ```sh
-fusermount3 -u "$lab/montage-a"
-fusermount3 -u "$lab/montage-b"
+fusermount3 -u "$lab/mount-a"
+fusermount3 -u "$lab/mount-b"
+```
+
+Stop the two services. The volumes stay in `$lab`.
+
+```sh
 kill "$primary" "$replica"
 ```
 
-## Déploiement sur deux hôtes de test
+## Test on two computers
 
-Utiliser le même binaire sur les deux hôtes. L’exemple suppose un compte
-`alice` sur chacun et un accès SSH de A à B. Adapter les chemins absolus.
-Sur **chaque machine**, préparer un dossier privé et un point de montage vide.
+Use the same executable file on the two computers.
+In this example, user `alice` has an account on each computer and SSH access
+from A to B.
+Change the absolute paths as necessary.
+
+On **each computer**, create the two directories.
+The first is a private directory for PulsarFS. The second is an empty mount point.
 
 ```sh
-mkdir -m 700 /home/alice/pfs /home/alice/vue
+mkdir -m 700 /home/alice/pfs /home/alice/mount
 ```
 
-Sur **B**, démarrer la réplique au premier plan.
+On **B**, start the replica in the foreground.
 
 ```sh
-pulsarfs replica /home/alice/pfs/volume essai
+pulsarfs replica /home/alice/pfs/volume test
 ```
 
-Sur **A**, démarrer le coordinateur puis garder le tunnel ouvert.
-Les deux [redirections de sockets Unix d’OpenSSH](https://man.openbsd.org/ssh)
-transportent respectivement la réplication de A vers B et les appels de B vers A.
+On **A**, start the primary.
+Open the SSH tunnel.
+Keep the tunnel open.
+
+[OpenSSH forwards two Unix sockets](https://man.openbsd.org/ssh).
+The `-L` option sends replication data from A to B.
+The `-R` option sends requests from B to A.
 
 ```sh
-pulsarfs primary /home/alice/pfs/volume essai /home/alice/pfs/pair.sock &
+pulsarfs primary /home/alice/pfs/volume test /home/alice/pfs/pair.sock &
 ssh -N -o ExitOnForwardFailure=yes \
   -L /home/alice/pfs/pair.sock:/home/alice/pfs/volume/replica.sock \
   -R /home/alice/pfs/api.sock:/home/alice/pfs/volume/api.sock alice@machine-b
 ```
 
-Dans un autre terminal sur chaque hôte, lancer la commande correspondante.
+Open a new terminal on each computer.
+Run the applicable command on each computer.
 
 ```sh
-# Sur A
-pulsarfs mount /home/alice/pfs/volume/api.sock /home/alice/vue
-# Sur B
-pulsarfs mount /home/alice/pfs/api.sock /home/alice/vue
+# On A
+pulsarfs mount /home/alice/pfs/volume/api.sock /home/alice/mount
+# On B
+pulsarfs mount /home/alice/pfs/api.sock /home/alice/mount
 ```
 
-Créer un fichier dans la vue de A, ajouter du texte depuis B, puis le relire
-sur A. Pour arrêter, exécuter `fusermount3 -u /home/alice/vue` sur chaque hôte
-avant de fermer SSH et les services. En cas de redémarrage du tunnel, vérifier
-que ses anciens sockets de redirection sont bien libérés.
+1. Create a file on mount A.
+2. Append text to the file on mount B.
+3. Read the file again on mount A.
 
-## Persistance et reprise
+To stop the test, run `fusermount3 -u /home/alice/mount` on each computer.
+Then close the SSH tunnel.
+Stop the services.
+Before you restart the tunnel, make sure that the previous socket paths are available.
 
-1. A vérifie que le journal de B correspond à un préfixe du sien. Chaque
-   enregistrement contient une empreinte BLAKE3 qui dépend du précédent et
-   de l’opération. L’identifiant de paire détermine l’empreinte initiale.
-2. A rattrape le retard éventuel de B puis traite la requête. Chaque modification
-   est écrite dans un fichier temporaire, synchronisée, publiée sous son numéro
-   de séquence et suivie d’une synchronisation du répertoire, sur A puis sur B.
-3. A renvoie le succès après confirmation du même numéro et de la même empreinte
-   par B. Chaque écriture réussie a déjà franchi ces étapes quand l’application
-   appelle [`fsync`](https://man7.org/linux/man-pages/man2/fsync.2.html).
+## Data storage and recovery
 
-**En cas de coupure**, les opérations qui ne peuvent joindre la paire échouent
-avec `EIO`. Aucun nœud ne se promeut seul. Si A a publié une opération juste
-avant la coupure, celle-ci peut devenir visible à la reprise malgré une erreur
-côté client. Vérifier le résultat avant de réessayer un ajout. Une fois la
-connexion rétablie, `pulsarfs sync` ou la requête suivante relance le rattrapage.
+### How the primary processes a request
 
-Au démarrage, chaque service rejoue son journal et refuse un enregistrement
-invalide ou une séquence trouée. Si B est en avance ou si les historiques
-divergent, A refuse la reprise automatique. Préserver les deux volumes pour
-diagnostic. Ne jamais modifier les fichiers du journal pendant le fonctionnement.
+1. A compares the journal on B with the start of its local journal.
+   Each record contains a BLAKE3 digest.
+   The digest depends on the previous digest and the operation.
+   A and B use the pair identifier to calculate the initial digest.
+2. A sends missing records to B before it processes the request.
+   For each change, A writes the record to a temporary file and synchronizes the file.
+   A publishes the record with its sequence number in the file name.
+   Then A synchronizes the directory.
+   B does the same steps.
+3. B sends the sequence number and the digest to A.
+   A reports success only if the two values agree with its local record.
+   When a write returns success, the data is on the two disks.
+   This occurs before the application calls [`fsync`](https://man7.org/linux/man-pages/man2/fsync.2.html).
+
+### If the computers cannot communicate
+
+If the two services cannot communicate, PulsarFS returns `EIO`.
+The primary and the replica keep their roles.
+When the connection is available again, the next request starts synchronization.
+You can also run `pulsarfs sync` with the API socket path.
+
+**Before you try an append operation again, read the file.**
+A can publish a record immediately before a network interruption.
+The client can get an error, but the file can contain the new data after recovery.
+
+### When the services start again
+
+Each service replays its journal at startup.
+The service stops if a record is incorrect or a sequence number is missing.
+If B has more records than A, A stops automatic recovery.
+A also stops automatic recovery if the journals have different records
+at the same sequence number.
+
+Keep the two volumes for diagnosis.
+Do not change the journal files while the services operate.
 
 ## Tests
 
@@ -161,25 +225,41 @@ cargo build --locked --release
 sh tests/fuse.sh target/release/pulsarfs
 ```
 
-Les tests Rust couvrent notamment les accès concurrents, la perte d’une
-confirmation, le redémarrage des deux processus, la corruption et le rattrapage
-de B. Le dernier test exige FUSE et utilise deux montages temporaires.
+The Rust tests include concurrent access, a missing acknowledgment, and a
+restart of the two services.
+They also include journal corruption and recovery of missing records on B.
+The last command uses two temporary mounts. FUSE is necessary for this test.
 
-## Limites et plan de développement
+## Limits and proposed changes
 
-Cette version privilégie la [cohérence pendant les coupures](https://groups.csail.mit.edu/tds/papers/Gilbert/Brewer6.pdf).
-Le coût de cette simplicité est un aller-retour vers B même pour une lecture,
-avec une seule opération en cours. Les priorités suivantes sont proposées.
+This version keeps [data consistent during a network interruption](https://groups.csail.mit.edu/tds/papers/Gilbert/Brewer6.pdf).
+A processes only one operation at a time.
+For each operation, A must contact B and wait for a reply.
+This includes read operations.
 
-1. **Stockage.** Remplacer l’arbre intégralement en mémoire par des blocs et
-   compacter le journal. Aujourd’hui, chaque opération ajoute un fichier sur
-   disque. Les inodes supprimés restent accessibles aux descripteurs ouverts
-   et continuent de compter dans les quotas, même après redémarrage.
-2. **Compatibilité Linux.** Ajouter les verrous distribués, les liens et la gestion
-   multi-utilisateur. Les demandes de verrous `flock` et `fcntl` sont refusées.
-   Seule la date de modification est conservée. Le montage est réservé à son
-   propriétaire. L’accès aux sockets donne le contrôle du volume.
-3. **Validation des usages.** Mesurer la latence de `fsync`, le débit sur gros
-   fichiers et la reprise après panne avec des applications réelles. La compatibilité
-   avec les bases de données, les machines virtuelles et l’ensemble de POSIX
-   reste à établir.
+### 1. Storage
+
+PulsarFS keeps the full directory tree in memory.
+Each change adds a file to the journal on disk.
+Open file descriptors give access to deleted inodes.
+These inodes count against the quota before and after a restart.
+
+The proposed changes are to store the data in blocks and to compact the journal.
+
+### 2. Linux compatibility
+
+PulsarFS rejects lock requests from `flock` and `fcntl`.
+PulsarFS keeps only one file timestamp, the modification time.
+Only the user who mounted the file system can use that mount.
+A user with access to the sockets controls the volume.
+
+The proposed changes add distributed locks, links, and support for multiple users.
+
+### 3. Application tests
+
+Tests are necessary to show if PulsarFS is compatible with databases and virtual machines.
+Tests for full POSIX compatibility are also necessary.
+
+The proposed tests use real applications to measure `fsync` latency and the
+data transfer rate for large files.
+They also examine recovery after a crash.
