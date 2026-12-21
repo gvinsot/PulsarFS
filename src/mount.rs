@@ -1,6 +1,6 @@
 //! Thin Linux FUSE adapter. Keep page, name and attribute caches out of the
 //! coherence protocol until we have cross-mount invalidations.
-use crate::fs::{Attr, CAPACITY, Change, Entry, INODES, Reply, Request as Op};
+use crate::fs::{Attr, BLOCK_SIZE, CAPACITY, Change, Entry, INODES, Reply, Request as Op, Seek};
 use crate::{rpc, service::timestamp};
 use fuser::*;
 use std::ffi::OsStr;
@@ -65,6 +65,7 @@ impl Mount {
         let Reply::Attr(Attr {
             ino,
             size,
+            blocks,
             dir,
             mode,
             mtime,
@@ -77,7 +78,7 @@ impl Mount {
         Ok(FileAttr {
             ino: INodeNo(ino),
             size,
-            blocks: size.div_ceil(512),
+            blocks,
             kind: kind(dir),
             perm: mode,
             nlink: links,
@@ -87,7 +88,7 @@ impl Mount {
             mtime: time,
             ctime: time,
             crtime: time,
-            blksize: 4096,
+            blksize: BLOCK_SIZE as u32,
             rdev: 0,
             flags: 0,
         })
@@ -322,6 +323,54 @@ impl Filesystem for Mount {
         }
     }
 
+    fn fallocate(
+        &self,
+        _: &Request,
+        ino: INodeNo,
+        _: FileHandle,
+        offset: u64,
+        length: u64,
+        mode: FallocateFlags,
+        reply: ReplyEmpty,
+    ) {
+        let punch = FallocateFlags::FALLOC_FL_PUNCH_HOLE | FallocateFlags::FALLOC_FL_KEEP_SIZE;
+        if mode != punch {
+            return reply.error(Errno::EOPNOTSUPP);
+        }
+        self.empty(
+            Op::Change(Change::Punch {
+                ino: ino.0,
+                offset,
+                length,
+            }),
+            reply,
+        );
+    }
+
+    fn lseek(
+        &self,
+        _: &Request,
+        ino: INodeNo,
+        _: FileHandle,
+        offset: u64,
+        whence: Whence,
+        reply: ReplyLseek,
+    ) {
+        let whence = match whence {
+            Whence::Data => Seek::Data,
+            Whence::Hole => Seek::Hole,
+        };
+        match self.call(Op::Seek {
+            ino: ino.0,
+            offset,
+            whence,
+        }) {
+            Ok(Reply::Offset(position)) => reply.offset(position),
+            Err(e) => reply.error(e),
+            _ => reply.error(Errno::EIO),
+        }
+    }
+
     fn unlink(&self, _: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
         self.empty(
             Op::Change(Change::Remove {
@@ -375,16 +424,16 @@ impl Filesystem for Mount {
     fn statfs(&self, _: &Request, _: INodeNo, reply: ReplyStatfs) {
         match self.call(Op::Sync) {
             Ok(Reply::Usage { bytes, inodes }) => {
-                let free = CAPACITY.saturating_sub(bytes) / 4096;
+                let free = CAPACITY.saturating_sub(bytes) / BLOCK_SIZE;
                 reply.statfs(
-                    CAPACITY / 4096,
+                    CAPACITY / BLOCK_SIZE,
                     free,
                     free,
                     INODES,
                     INODES.saturating_sub(inodes),
-                    4096,
+                    BLOCK_SIZE as u32,
                     255,
-                    4096,
+                    BLOCK_SIZE as u32,
                 );
             }
             Err(e) => reply.error(e),

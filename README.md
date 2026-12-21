@@ -39,6 +39,7 @@ When A processes an `O_APPEND` request, it writes the data at the end of the fil
 You can create, list, rename, and delete files and directories.
 You can read, write, truncate, and synchronize files.
 You can also change file permissions.
+PulsarFS supports [sparse files](#sparse-files) on both mounts.
 
 FUSE uses direct I/O for file data.
 The cache lifetime for attributes is zero.
@@ -85,6 +86,38 @@ printf '\n'
 pulsarfs sync "$api"
 pulsarfs --help
 ```
+
+### Sparse files
+
+PulsarFS allocates memory in 4 KiB blocks when you write data.
+If you extend a file with `truncate`, the new full blocks stay empty.
+These empty areas are called holes. A read from a hole returns zeros.
+The 64 MiB limit applies to the logical file sizes, including holes.
+
+This example creates a 12 KiB file and writes to its middle block.
+The offsets and lengths are in bytes. The `blocks` value counts allocated
+space in units of 512 bytes, as in Linux `stat`.
+
+```sh
+pulsarfs create "$api" /sparse
+pulsarfs truncate "$api" /sparse 12288
+pulsarfs write "$api" /sparse 4096 Hello
+pulsarfs stat "$api" /sparse            # size=12288 blocks=8
+pulsarfs seek "$api" /sparse 0 data     # 4096
+pulsarfs seek "$api" /sparse 4096 hole  # 8192
+pulsarfs punch "$api" /sparse 4096 4096
+pulsarfs stat "$api" /sparse            # size=12288 blocks=0
+```
+
+On a mount, use [`SEEK_DATA` and `SEEK_HOLE`](https://man7.org/linux/man-pages/man2/lseek.2.html)
+to locate data and holes. A block that contains only written zeros still
+counts as data. The end of the file is the last hole.
+
+Use [`fallocate --punch-hole`](https://man7.org/linux/man-pages/man2/fallocate.2.html)
+to clear a range on a mount. This is the only supported `fallocate` mode.
+Like `pulsarfs punch`, it releases whole blocks and sets the specified bytes
+in partial blocks to zero. The file size stays the same. Both services record
+the change in their journals. Earlier records still contain the original data.
 
 ### Test the FUSE mounts
 
@@ -264,6 +297,16 @@ old mount point and remove the stale plugin socket.
 
 ## Data storage and recovery
 
+### Upgrade from the previous version
+
+Stop the clients, unmount the file systems and stop both services before
+you replace the executable files. Use the same version on both computers,
+including the Docker drivers. The new socket protocol (`PFS2`) rejects
+connections from the previous version (`PFS1`).
+
+The new version can replay existing journals without conversion.
+After a hole punch, older versions cannot replay the new record.
+
 ### How the primary processes a request
 
 1. A compares the journal on B with the start of its local journal.
@@ -314,8 +357,10 @@ sh tests/fuse.sh target/release/pulsarfs
 
 The Rust tests include concurrent access, a missing acknowledgment, and a
 restart of the two services.
-They also include journal corruption and recovery of missing records on B.
-The last command uses two temporary mounts. FUSE is necessary for this test.
+They also include sparse files, journal corruption and recovery of missing
+records on B. The last command uses two temporary mounts. It requires FUSE
+and `fallocate` from util-linux. If Python 3 is available, the test also
+checks `SEEK_DATA` and `SEEK_HOLE` on a mount.
 
 To test a Swarm with the driver on the manager and both test nodes, run
 `sh tests/swarm.sh machine-a machine-b` on the manager.
@@ -331,12 +376,12 @@ This includes read operations.
 
 ### 1. Storage
 
-PulsarFS keeps the full directory tree in memory.
+PulsarFS keeps the directory tree and all allocated data blocks in memory.
 Each change adds a file to the journal on disk.
 Open file descriptors give access to deleted inodes.
 These inodes count against the quota before and after a restart.
 
-The proposed changes are to store the data in blocks and to compact the journal.
+The next storage changes are to keep blocks on disk and to compact the journal.
 
 ### 2. Linux compatibility
 

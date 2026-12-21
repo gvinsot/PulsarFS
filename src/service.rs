@@ -1,4 +1,4 @@
-use crate::fs::{Change, Entry, MAX_IO, ROOT, Reply, Request};
+use crate::fs::{Change, Entry, MAX_IO, ROOT, Reply, Request, Seek};
 use crate::journal::{Head, Volume};
 use crate::rpc::{call, configure, decode, encode, invalid, receive, send};
 use std::ffi::{OsStr, OsString};
@@ -14,9 +14,12 @@ pulsarfs primary DIR PAIR REPLICA_SOCKET
 pulsarfs mount API_SOCKET MOUNTPOINT
 pulsarfs docker API_SOCKET MOUNTPOINT [PLUGIN_SOCKET]
 pulsarfs sync API_SOCKET
-pulsarfs (create|mkdir|ls|cat|rm|rmdir) API_SOCKET PATH
+pulsarfs (create|mkdir|ls|cat|stat|rm|rmdir) API_SOCKET PATH
 pulsarfs write API_SOCKET PATH OFFSET TEXT
 pulsarfs append API_SOCKET PATH TEXT
+pulsarfs truncate API_SOCKET PATH SIZE
+pulsarfs punch API_SOCKET PATH OFFSET LENGTH
+pulsarfs seek API_SOCKET PATH OFFSET (data|hole)
 pulsarfs mv API_SOCKET FROM TO";
 
 pub fn timestamp(time: SystemTime) -> io::Result<u64> {
@@ -128,6 +131,10 @@ fn text(input: &OsStr) -> io::Result<&str> {
         .ok_or_else(|| invalid("expected UTF-8 argument"))
 }
 
+fn number(input: &OsStr) -> io::Result<u64> {
+    text(input)?.parse().map_err(invalid)
+}
+
 fn resolve(socket: &Path, path: &[u8]) -> io::Result<u64> {
     let mut ino = ROOT;
     for name in path.split(|&b| b == b'/').filter(|s| !s.is_empty()) {
@@ -192,6 +199,29 @@ pub fn run(args: Vec<OsString>) -> io::Result<()> {
         }
         ("sync", []) => return call(socket, Request::Sync).map(|_| ()),
         ("cat", [path]) => return cat(socket, resolve(socket, path.as_bytes())?),
+        ("stat", [path]) => {
+            let request = Request::Stat(resolve(socket, path.as_bytes())?);
+            let Reply::Attr(attr) = call(socket, request)? else {
+                return Err(invalid("expected attribute"));
+            };
+            return writeln!(io::stdout(), "size={} blocks={}", attr.size, attr.blocks);
+        }
+        ("seek", [path, offset, whence]) => {
+            let whence = match text(whence)? {
+                "data" => Seek::Data,
+                "hole" => Seek::Hole,
+                _ => return Err(invalid(HELP)),
+            };
+            let request = Request::Seek {
+                ino: resolve(socket, path.as_bytes())?,
+                offset: number(offset)?,
+                whence,
+            };
+            let Reply::Offset(position) = call(socket, request)? else {
+                return Err(invalid("expected offset"));
+            };
+            return writeln!(io::stdout(), "{position}");
+        }
         ("ls", [path]) => {
             let request = Request::List(resolve(socket, path.as_bytes())?);
             let Reply::Entries(entries) = call(socket, request)? else {
@@ -220,8 +250,19 @@ pub fn run(args: Vec<OsString>) -> io::Result<()> {
         },
         ("write", [path, offset, data]) => Change::Write {
             ino: resolve(socket, path.as_bytes())?,
-            offset: Some(text(offset)?.parse().map_err(invalid)?),
+            offset: Some(number(offset)?),
             data: data.as_bytes().to_vec(),
+        },
+        ("truncate", [path, size]) => Change::Set {
+            ino: resolve(socket, path.as_bytes())?,
+            size: Some(number(size)?),
+            mode: None,
+            mtime: None,
+        },
+        ("punch", [path, offset, length]) => Change::Punch {
+            ino: resolve(socket, path.as_bytes())?,
+            offset: number(offset)?,
+            length: number(length)?,
         },
         ("mv", [from, to]) => Change::Rename {
             from: entry(socket, from)?,

@@ -83,5 +83,24 @@ test "$(cat "$a/winner")" = "$(cat "$b/winner")"
 dd if=/dev/urandom of="$work/data" bs=32768 count=9 2>/dev/null
 cat "$work/data" > "$a/blob"
 cmp "$work/data" "$b/blob"
+
+# Sparse allocation, data extents and deallocation across mounts.
+truncate -s 12288 "$a/sparse"
+test "$(stat -c '%s %b' "$b/sparse")" = "12288 0"
+printf xy | dd of="$b/sparse" bs=1 seek=8191 conv=notrunc 2>/dev/null
+test "$(stat -c '%s %b' "$a/sparse")" = "12288 16"
+if command -v python3 >/dev/null; then
+    python3 -S - "$a/sparse" <<'PY'
+import os, sys
+with open(sys.argv[1], "rb", buffering=0) as f:
+    assert f.seek(0, os.SEEK_DATA) == 4096
+    assert f.seek(4096, os.SEEK_HOLE) == 12288
+PY
+fi
+fallocate --punch-hole --offset 4096 --length 4096 "$a/sparse"
+test "$(stat -c '%s %b' "$b/sparse")" = "12288 8"
+truncate -s 12288 "$work/expected"
+printf y | dd of="$work/expected" bs=1 seek=8192 conv=notrunc 2>/dev/null
+cmp "$work/expected" "$b/sparse"
 "$bin" sync "$api"
 echo "PulsarFS FUSE smoke test passed"

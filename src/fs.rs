@@ -1,4 +1,8 @@
 //! Deterministic inode state machine shared by both volumes and journal replay.
+mod blocks;
+
+pub use blocks::BLOCK_SIZE;
+use blocks::Blocks;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -41,6 +45,18 @@ pub enum Change {
         to: Entry,
         no_replace: bool,
     },
+    // Keep new variants at the end: postcard writes their index to the journal.
+    Punch {
+        ino: u64,
+        offset: u64,
+        length: u64,
+    },
+}
+
+#[derive(Debug, Copy, Clone, Serialize, Deserialize)]
+pub enum Seek {
+    Data,
+    Hole,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -51,13 +67,15 @@ pub enum Request {
     List(u64),
     Read { ino: u64, offset: u64, size: u32 },
     Sync,
+    Seek { ino: u64, offset: u64, whence: Seek },
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct Attr {
     pub ino: u64,
     pub dir: bool,
     pub size: u64,
+    pub blocks: u64,
     pub mode: u16,
     pub mtime: u64,
     pub links: u32,
@@ -70,29 +88,45 @@ pub enum Reply {
     Data(Vec<u8>),
     Usage { bytes: u64, inodes: u64 },
     Done,
+    Offset(u64),
 }
 
 struct Node {
-    attr: Attr,
+    ino: u64,
+    dir: bool,
+    size: u64,
+    mode: u16,
+    mtime: u64,
+    links: u32,
     parent: u64,
     children: BTreeMap<Vec<u8>, u64>,
-    data: Vec<u8>,
+    data: Blocks,
 }
 
 impl Node {
     fn new(ino: u64, parent: u64, dir: bool, mode: u16, mtime: u64) -> Self {
         Self {
-            attr: Attr {
-                ino,
-                dir,
-                mode: mode & 0o777,
-                size: 0,
-                mtime,
-                links: if dir { 2 } else { 1 },
-            },
+            ino,
+            dir,
+            mode: mode & 0o777,
+            size: 0,
+            mtime,
+            links: if dir { 2 } else { 1 },
             parent,
             children: BTreeMap::new(),
-            data: Vec::new(),
+            data: Blocks::default(),
+        }
+    }
+
+    fn attr(&self) -> Attr {
+        Attr {
+            ino: self.ino,
+            dir: self.dir,
+            size: self.size,
+            blocks: self.data.sectors(),
+            mode: self.mode,
+            mtime: self.mtime,
+            links: self.links,
         }
     }
 }
@@ -116,12 +150,20 @@ impl Tree {
         self.nodes.get(&ino).ok_or(libc::ENOENT)
     }
 
+    fn file(&self, ino: u64) -> Result<&Node> {
+        let n = self.node(ino)?;
+        if n.dir {
+            return Err(libc::EISDIR);
+        }
+        Ok(n)
+    }
+
     fn directory(&self, ino: u64) -> Result<&Node> {
         let n = self.node(ino)?;
-        if !n.attr.dir {
+        if !n.dir {
             return Err(libc::ENOTDIR);
         }
-        if n.attr.links == 0 {
+        if n.links == 0 {
             return Err(libc::ENOENT);
         }
         Ok(n)
@@ -142,9 +184,9 @@ impl Tree {
         match request {
             Request::Lookup(entry) => {
                 let ino = self.lookup(&entry)?.ok_or(libc::ENOENT)?;
-                Ok(Reply::Attr(self.nodes[&ino].attr.clone()))
+                Ok(Reply::Attr(self.nodes[&ino].attr()))
             }
-            Request::Stat(ino) => Ok(Reply::Attr(self.node(ino)?.attr.clone())),
+            Request::Stat(ino) => Ok(Reply::Attr(self.node(ino)?.attr())),
             Request::List(ino) => {
                 let n = self.directory(ino)?;
                 let mut entries =
@@ -152,18 +194,25 @@ impl Tree {
                 entries.extend(
                     n.children
                         .iter()
-                        .map(|(name, &id)| (name.clone(), id, self.nodes[&id].attr.dir)),
+                        .map(|(name, &id)| (name.clone(), id, self.nodes[&id].dir)),
                 );
                 Ok(Reply::Entries(entries))
             }
             Request::Read { ino, offset, size } => {
-                let n = self.node(ino)?;
-                if n.attr.dir {
-                    return Err(libc::EISDIR);
+                let n = self.file(ino)?;
+                if offset >= n.size || size == 0 {
+                    return Ok(Reply::Data(Vec::new()));
                 }
-                let start = offset.min(n.attr.size) as usize;
-                let end = (start + (size as usize).min(MAX_IO)).min(n.data.len());
-                Ok(Reply::Data(n.data[start..end].to_vec()))
+                let end = (offset + u64::from(size).min(MAX_IO as u64)).min(n.size);
+                Ok(Reply::Data(n.data.read(offset, end)))
+            }
+            Request::Seek {
+                ino,
+                offset,
+                whence,
+            } => {
+                let n = self.file(ino)?;
+                n.data.seek(offset, n.size, whence).map(Reply::Offset)
             }
             Request::Sync => Ok(Reply::Usage {
                 bytes: self.bytes,
@@ -175,22 +224,21 @@ impl Tree {
 
     fn resize(&mut self, ino: u64, size: u64, now: u64) -> Result<()> {
         let n = self.nodes.get_mut(&ino).ok_or(libc::ENOENT)?;
-        if n.attr.dir {
+        if n.dir {
             return Err(libc::EISDIR);
         }
         if size > CAPACITY {
             return Err(libc::EFBIG);
         }
-        let total = self.bytes - n.attr.size + size;
+        let total = self.bytes - n.size + size;
         if total > CAPACITY {
             return Err(libc::ENOSPC);
         }
-        n.data.resize(size as usize, 0);
-        if n.data.capacity() > n.data.len() * 2 {
-            n.data.shrink_to_fit();
+        if size < n.size {
+            n.data.truncate(size);
         }
-        n.attr.size = size;
-        n.attr.mtime = now;
+        n.size = size;
+        n.mtime = now;
         self.bytes = total;
         Ok(())
     }
@@ -198,29 +246,29 @@ impl Tree {
     fn attach(&mut self, entry: Entry, ino: u64, now: u64) {
         let n = self.nodes.get_mut(&ino).unwrap();
         n.parent = entry.parent;
-        let dir = n.attr.dir;
+        let dir = n.dir;
         let parent = self.nodes.get_mut(&entry.parent).unwrap();
         parent.children.insert(entry.name, ino);
-        parent.attr.links += u32::from(dir);
-        parent.attr.mtime = now;
+        parent.links += u32::from(dir);
+        parent.mtime = now;
     }
 
     fn detach(&mut self, entry: &Entry, dir: bool, now: u64) {
         let parent = self.nodes.get_mut(&entry.parent).unwrap();
         parent.children.remove(&entry.name);
-        parent.attr.links -= u32::from(dir);
-        parent.attr.mtime = now;
+        parent.links -= u32::from(dir);
+        parent.mtime = now;
     }
 
     fn remove(&mut self, entry: &Entry, ino: u64, dir: bool, now: u64) -> Result<()> {
         let n = self.nodes.get_mut(&ino).unwrap();
-        if dir != n.attr.dir {
+        if dir != n.dir {
             return Err(if dir { libc::ENOTDIR } else { libc::EISDIR });
         }
         if !n.children.is_empty() {
             return Err(libc::ENOTEMPTY);
         }
-        n.attr.links = 0;
+        n.links = 0;
         self.detach(entry, dir, now);
         Ok(())
     }
@@ -239,13 +287,10 @@ impl Tree {
                 self.nodes
                     .insert(ino, Node::new(ino, entry.parent, dir, mode, now));
                 self.attach(entry, ino, now);
-                Ok(Reply::Attr(self.nodes[&ino].attr.clone()))
+                Ok(Reply::Attr(self.nodes[&ino].attr()))
             }
             Change::Write { ino, offset, data } => {
-                let n = self.node(ino)?;
-                if n.attr.dir {
-                    return Err(libc::EISDIR);
-                }
+                let n = self.file(ino)?;
                 if data.len() > MAX_IO {
                     return Err(libc::EFBIG);
                 }
@@ -253,11 +298,32 @@ impl Tree {
                     return Ok(Reply::Done);
                 }
                 // O_APPEND resolves the offset here, under the same ordering as writes.
-                let start = offset.unwrap_or(n.attr.size);
+                let start = offset.unwrap_or(n.size);
                 let end = start.checked_add(data.len() as u64).ok_or(libc::EFBIG)?;
-                self.resize(ino, end.max(n.attr.size), now)?;
-                self.nodes.get_mut(&ino).unwrap().data[start as usize..end as usize]
-                    .copy_from_slice(&data);
+                self.resize(ino, end.max(n.size), now)?;
+                self.nodes.get_mut(&ino).unwrap().data.write(start, &data);
+                Ok(Reply::Done)
+            }
+            Change::Punch {
+                ino,
+                offset,
+                length,
+            } => {
+                let n = self.nodes.get_mut(&ino).ok_or(libc::ENOENT)?;
+                if n.dir {
+                    return Err(libc::EISDIR);
+                }
+                if length == 0 {
+                    return Err(libc::EINVAL);
+                }
+                let end = offset.checked_add(length).ok_or(libc::EFBIG)?;
+                if offset < n.size {
+                    // Bound work by the file, but allow a full final block to
+                    // be deallocated when the requested range extends past EOF.
+                    n.data
+                        .punch(offset, end.min(n.size.next_multiple_of(BLOCK_SIZE)));
+                    n.mtime = now;
+                }
                 Ok(Reply::Done)
             }
             Change::Set {
@@ -271,12 +337,12 @@ impl Tree {
                 }
                 let n = self.nodes.get_mut(&ino).ok_or(libc::ENOENT)?;
                 if let Some(mode) = mode {
-                    n.attr.mode = mode & 0o777;
+                    n.mode = mode & 0o777;
                 }
                 if let Some(time) = mtime {
-                    n.attr.mtime = time;
+                    n.mtime = time;
                 }
-                Ok(Reply::Attr(n.attr.clone()))
+                Ok(Reply::Attr(n.attr()))
             }
             Change::Remove { entry, dir } => {
                 let ino = self.lookup(&entry)?.ok_or(libc::ENOENT)?;
@@ -296,7 +362,7 @@ impl Tree {
                 if target == Some(ino) {
                     return Ok(Reply::Done);
                 }
-                let dir = self.nodes[&ino].attr.dir;
+                let dir = self.nodes[&ino].dir;
                 let mut ancestor = to.parent;
                 while ancestor != ROOT {
                     if ancestor == ino {

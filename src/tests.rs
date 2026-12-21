@@ -1,4 +1,6 @@
-use crate::fs::{CAPACITY, Change, Entry, MAX_IO, ROOT, Reply, Request, Tree};
+use crate::fs::{
+    Attr, BLOCK_SIZE, CAPACITY, Change, Entry, MAX_IO, ROOT, Reply, Request, Seek, Tree,
+};
 use crate::journal::Volume;
 use crate::{rpc, service};
 use std::fs;
@@ -45,6 +47,30 @@ fn data(reply: Reply) -> Vec<u8> {
     bytes
 }
 
+fn stat(t: &Tree, ino: u64) -> Attr {
+    let Reply::Attr(attr) = t.query(Request::Stat(ino)).unwrap() else {
+        panic!("expected attributes")
+    };
+    attr
+}
+
+fn truncate(size: u64) -> Change {
+    Change::Set {
+        ino: 2,
+        size: Some(size),
+        mode: None,
+        mtime: None,
+    }
+}
+
+fn punch(offset: u64, length: u64) -> Change {
+    Change::Punch {
+        ino: 2,
+        offset,
+        length,
+    }
+}
+
 #[test]
 fn binary_sparse_write_truncate_append_and_overflow() {
     let mut t = Tree::new();
@@ -63,18 +89,120 @@ fn binary_sparse_write_truncate_append_and_overflow() {
     );
     assert!(data(t.query(read(u64::MAX)).unwrap()).is_empty());
     for size in [4, 6] {
-        t.apply(
-            Change::Set {
-                ino: 2,
-                size: Some(size),
-                mode: None,
-                mtime: None,
-            },
-            7,
-        )
-        .unwrap();
+        t.apply(truncate(size), 7).unwrap();
     }
     assert_eq!(data(t.query(read(3)).unwrap()), b"x\0\0");
+}
+
+#[test]
+fn holes_use_no_blocks_but_count_toward_the_logical_quota() {
+    let mut t = Tree::new();
+    t.apply(create(ROOT, b"big", false), 1).unwrap();
+    t.apply(create(ROOT, b"other", false), 1).unwrap();
+    t.apply(truncate(CAPACITY), 2).unwrap();
+    assert_eq!(stat(&t, 2).blocks, 0);
+    t.apply(write(Some(CAPACITY - 1), b"x"), 3).unwrap();
+    assert_eq!(stat(&t, 2).blocks, 8);
+    assert_eq!(data(t.query(read(CAPACITY - 3)).unwrap()), b"\0\0x");
+    t.apply(punch(CAPACITY - BLOCK_SIZE, BLOCK_SIZE), 4)
+        .unwrap();
+    assert_eq!(stat(&t, 2).blocks, 0);
+    assert!(matches!(
+        t.query(Request::Sync),
+        Ok(Reply::Usage {
+            bytes: CAPACITY,
+            inodes: 3
+        })
+    ));
+
+    let grow_other = || Change::Write {
+        ino: 3,
+        offset: None,
+        data: vec![1],
+    };
+    assert_eq!(t.apply(grow_other(), 5).unwrap_err(), libc::ENOSPC);
+    let other = stat(&t, 3);
+    assert_eq!((other.size, other.blocks, other.mtime), (0, 0, 1));
+    t.apply(truncate(CAPACITY - 1), 6).unwrap();
+    t.apply(grow_other(), 7).unwrap();
+}
+
+#[test]
+fn unaligned_punch_and_truncate_never_reveal_old_data() {
+    let mut t = Tree::new();
+    t.apply(create(ROOT, b"f", false), 1).unwrap();
+    let b = BLOCK_SIZE;
+    t.apply(write(Some(b - 2), &vec![7; b as usize + 4]), 2)
+        .unwrap();
+    assert_eq!(stat(&t, 2).blocks, 24);
+    t.apply(punch(b - 1, b + 2), 3).unwrap();
+    let attr = stat(&t, 2);
+    assert_eq!((attr.size, attr.blocks, attr.mtime), (2 * b + 2, 16, 3));
+    let mut expected = vec![0; b as usize + 4];
+    expected[0] = 7;
+    expected[b as usize + 3] = 7;
+    assert_eq!(data(t.query(read(b - 2)).unwrap()), expected);
+    t.apply(truncate(b - 2), 4).unwrap();
+    t.apply(truncate(3 * b), 5).unwrap();
+    assert_eq!(stat(&t, 2).blocks, 8);
+    assert_eq!(data(t.query(read(0)).unwrap()), vec![0; 3 * b as usize]);
+    t.apply(truncate(0), 6).unwrap();
+    assert_eq!(stat(&t, 2).blocks, 0);
+}
+
+#[test]
+fn seek_reports_contiguous_blocks_holes_and_eof() {
+    let mut t = Tree::new();
+    t.apply(create(ROOT, b"f", false), 1).unwrap();
+    let b = BLOCK_SIZE;
+    t.apply(write(Some(2 * b - 1), b"\0x"), 2).unwrap();
+    let seek = |t: &Tree, offset, whence| {
+        t.query(Request::Seek {
+            ino: 2,
+            offset,
+            whence,
+        })
+        .map(|reply| {
+            let Reply::Offset(pos) = reply else {
+                panic!("expected offset")
+            };
+            pos
+        })
+    };
+    assert_eq!(seek(&t, 1, Seek::Hole), Ok(1));
+    assert_eq!(seek(&t, 1, Seek::Data), Ok(b));
+    assert_eq!(seek(&t, b + 1, Seek::Data), Ok(b + 1));
+    assert_eq!(seek(&t, b, Seek::Hole), Ok(2 * b + 1));
+    for whence in [Seek::Hole, Seek::Data] {
+        assert_eq!(seek(&t, 2 * b + 1, whence), Err(libc::ENXIO));
+        assert_eq!(seek(&t, u64::MAX, whence), Err(libc::ENXIO));
+    }
+    t.apply(truncate(4 * b), 3).unwrap();
+    assert_eq!(seek(&t, b, Seek::Hole), Ok(3 * b));
+    assert_eq!(seek(&t, 3 * b, Seek::Data), Err(libc::ENXIO));
+}
+
+#[test]
+fn invalid_or_out_of_range_punch_preserves_the_file() {
+    let mut t = Tree::new();
+    t.apply(create(ROOT, b"f", false), 1).unwrap();
+    t.apply(write(None, b"ok"), 2).unwrap();
+    assert_eq!(t.apply(punch(0, 0), 3).unwrap_err(), libc::EINVAL);
+    assert_eq!(t.apply(punch(1, u64::MAX), 3).unwrap_err(), libc::EFBIG);
+    for (ino, error) in [(ROOT, libc::EISDIR), (3, libc::ENOENT)] {
+        let change = Change::Punch {
+            ino,
+            offset: 0,
+            length: 1,
+        };
+        assert_eq!(t.apply(change, 3).unwrap_err(), error);
+    }
+    t.apply(punch(2, 1), 4).unwrap();
+    assert_eq!(stat(&t, 2).mtime, 2);
+    assert_eq!(data(t.query(read(0)).unwrap()), b"ok");
+    t.apply(punch(0, u64::MAX), 5).unwrap();
+    assert_eq!(stat(&t, 2).blocks, 0);
+    assert_eq!(data(t.query(read(0)).unwrap()), b"\0\0");
 }
 
 #[test]
@@ -247,7 +375,7 @@ fn missing_and_lost_ack_recover_without_duplicate_append() {
 
 #[test]
 fn framing_rejects_oversize_bad_version_and_trailing_bytes() {
-    for header in [b"PFS1\xff\xff\xff\xff", b"PFS2\0\0\0\0"] {
+    for header in [b"PFS2\xff\xff\xff\xff", b"PFS1\0\0\0\0"] {
         let (mut client, server) = UnixStream::pair().unwrap();
         client.write_all(header).unwrap();
         assert!(rpc::receive(&server).is_err());

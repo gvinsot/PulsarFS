@@ -147,6 +147,41 @@ fn partition_refuses_io_then_restart_replays_and_catches_up_a_prefix() {
 }
 
 #[test]
+fn sparse_ranges_survive_restart_and_replica_catch_up() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let b = replica(root);
+    let a = primary(root);
+    ok(root, &["create", "f"]);
+    ok(root, &["truncate", "f", "12288"]);
+    assert_eq!(ok(root, &["stat", "f"]), b"size=12288 blocks=0\n");
+    ok(root, &["write", "f", "4095", "ab"]);
+    ok(root, &["write", "f", "8192", "cd"]);
+    assert_eq!(ok(root, &["stat", "f"]), b"size=12288 blocks=24\n");
+    assert!(!run(root, &["punch", "f", "0", "0"]).status.success());
+    ok(root, &["punch", "f", "4096", "4096"]);
+    let expected = logs(root, "a");
+    assert_eq!(expected.len(), 5);
+    assert_eq!(expected, logs(root, "b"));
+    drop(a);
+    drop(b);
+
+    // Restore the replica to the state just before deallocation.
+    fs::remove_file(root.join("b/0000000000000005.log")).unwrap();
+    let _b = replica(root);
+    let _a = primary(root);
+    assert_eq!(ok(root, &["stat", "f"]), b"size=12288 blocks=16\n");
+    assert_eq!(ok(root, &["seek", "f", "1", "hole"]), b"4096\n");
+    assert_eq!(ok(root, &["seek", "f", "4096", "data"]), b"8192\n");
+    let mut bytes = vec![0; 12288];
+    bytes[4095] = b'a';
+    bytes[8192..8194].copy_from_slice(b"cd");
+    assert_eq!(ok(root, &["cat", "f"]), bytes);
+    assert_eq!(expected, logs(root, "a"));
+    assert_eq!(expected, logs(root, "b"));
+}
+
+#[test]
 fn wrong_pair_never_gets_a_copy_and_duplicate_process_cannot_take_over() {
     let tmp = tempdir().unwrap();
     let root = tmp.path();
