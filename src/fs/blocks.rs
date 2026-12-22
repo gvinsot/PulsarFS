@@ -1,6 +1,7 @@
 //! Sparse file contents. The tree validates offsets and charges logical size
 //! against the volume quota before it changes any blocks.
 use super::{Result, Seek};
+use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use std::collections::BTreeMap;
 use std::ops::Range;
 
@@ -9,6 +10,36 @@ type Block = [u8; BLOCK_SIZE as usize];
 
 #[derive(Default)]
 pub(super) struct Blocks(BTreeMap<u64, Box<Block>>);
+
+// Encode each allocated block as one byte string, including written zeros.
+// Holes have no map entry. Reject other block sizes before copying the data.
+struct Bytes<'a>(&'a Block);
+
+impl Serialize for Bytes<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        serializer.serialize_bytes(self.0)
+    }
+}
+
+impl Serialize for Blocks {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        serializer.collect_map(self.0.iter().map(|(index, block)| (index, Bytes(block))))
+    }
+}
+
+impl<'de> Deserialize<'de> for Blocks {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        let blocks = BTreeMap::<u64, &[u8]>::deserialize(deserializer)?;
+        let mut data = BTreeMap::new();
+        for (index, bytes) in blocks {
+            let block: &Block = bytes
+                .try_into()
+                .map_err(|_| de::Error::custom("invalid block size"))?;
+            data.insert(index, Box::new(*block));
+        }
+        Ok(Self(data))
+    }
+}
 
 /// Split a nonempty file range into slices relative to each block.
 fn spans(start: u64, end: u64) -> impl Iterator<Item = (u64, Range<usize>)> {
@@ -21,6 +52,16 @@ fn spans(start: u64, end: u64) -> impl Iterator<Item = (u64, Range<usize>)> {
 }
 
 impl Blocks {
+    pub fn valid(&self, size: u64) -> bool {
+        // Extending a file must never reveal stale bytes past EOF.
+        let Some((&index, block)) = self.0.last_key_value() else {
+            return true;
+        };
+        let tail = (size % BLOCK_SIZE) as usize;
+        index < size / BLOCK_SIZE
+            || (index == size / BLOCK_SIZE && tail != 0 && block[tail..].iter().all(|&b| b == 0))
+    }
+
     /// Linux st_blocks counts 512-byte units, including the last partial block.
     pub fn sectors(&self) -> u64 {
         self.0.len() as u64 * (BLOCK_SIZE / 512)

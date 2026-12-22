@@ -8,6 +8,7 @@ use std::path::Path;
 use std::time::Duration;
 
 pub const MAX_FRAME: usize = 2 * 1024 * 1024;
+pub const MAINTENANCE_TIMEOUT: u64 = 120;
 // Attribute replies now include allocated sectors. Reject mixed versions
 // before executing a mutation whose reply the caller cannot decode.
 const MAGIC: &[u8; 4] = b"PFS2";
@@ -65,7 +66,11 @@ pub fn call(socket: &Path, request: Request) -> io::Result<Reply> {
     // a disconnected socket would tell FUSE the file itself disappeared).
     let exchange = || -> io::Result<fs::Result<Reply>> {
         let stream = UnixStream::connect(socket)?;
-        configure(&stream, 15)?;
+        let timeout = match request {
+            Request::Compact | Request::Sync => MAINTENANCE_TIMEOUT,
+            _ => 15,
+        };
+        configure(&stream, timeout)?;
         send(&stream, &encode(&request)?)?;
         decode(&receive(&stream)?)
     };

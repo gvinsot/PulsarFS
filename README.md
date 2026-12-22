@@ -118,6 +118,7 @@ to clear a range on a mount. This is the only supported `fallocate` mode.
 Like `pulsarfs punch`, it releases whole blocks and sets the specified bytes
 in partial blocks to zero. The file size stays the same. Both services record
 the change in their journals. Earlier records still contain the original data.
+You can [compact the journals](#compact-the-journals) to remove old records.
 
 ### Test the FUSE mounts
 
@@ -297,15 +298,52 @@ old mount point and remove the stale plugin socket.
 
 ## Data storage and recovery
 
-### Upgrade from the previous version
+### Upgrade an existing volume
 
 Stop the clients, unmount the file systems and stop both services before
 you replace the executable files. Use the same version on both computers,
-including the Docker drivers. The new socket protocol (`PFS2`) rejects
-connections from the previous version (`PFS1`).
+including the Docker drivers. The socket protocol (`PFS2`) rejects
+connections from `PFS1` clients.
 
-The new version can replay existing journals without conversion.
-After a hole punch, older versions cannot replay the new record.
+This version can replay existing journals without conversion.
+Versions without hole punching cannot replay a hole punch record.
+**After the first compaction of a nonempty journal, older versions cannot
+open that volume.** To keep the option to return to an older version,
+back up both volume directories while the services are stopped.
+
+### Compact the journals
+
+Each change adds a file to each journal. If you frequently overwrite data,
+you can reduce disk use and startup time with this command on A.
+
+```sh
+pulsarfs compact "$api"
+```
+
+Keep both services online. Run the command when the system is quiet.
+The primary queues other requests until the operation finishes.
+Leave enough free space on **each** disk for a new checkpoint while the
+previous checkpoint and journal files are still present.
+Each service also holds the new checkpoint in memory during the operation.
+
+1. A synchronizes B and checks that both services have the same journal history.
+2. B saves a checkpoint in a temporary file. It synchronizes the file,
+   replaces the volume's `format` file and synchronizes the directory.
+   Then it removes the journal files covered by the checkpoint.
+3. After B confirms completion, A does the same steps. The next change
+   uses the next sequence number.
+
+The checkpoint contains the directory tree, allocated blocks and a 32-byte
+digest for each change. Holes use no blocks. The checkpoint also keeps
+deleted inodes because applications can still use open files.
+Compaction does not free logical quota. A small journal can grow on disk
+after compaction. If the checkpoint would exceed 128 MiB, compaction fails
+and the service keeps the existing journal.
+
+If the command fails, check that both services are running and have
+free disk space. Restart a stopped service and run the command again.
+You can safely repeat it even if only one service finished.
+Keep the `format` file with the remaining journal files in each backup.
 
 ### How the primary processes a request
 
@@ -314,6 +352,9 @@ After a hole punch, older versions cannot replay the new record.
    The digest depends on the previous digest and the operation.
    A and B use the pair identifier to calculate the initial digest.
 2. A sends missing records to B before it processes the request.
+   If B is behind the checkpoint on A, A first sends the checkpoint.
+   B checks that the checkpoint extends its local history and saves it
+   before it accepts the remaining records.
    For each change, A writes the record to a temporary file and synchronizes the file.
    A publishes the record with its sequence number in the file name.
    Then A synchronizes the directory.
@@ -336,8 +377,10 @@ The client can get an error, but the file can contain the new data after recover
 
 ### When the services start again
 
-Each service replays its journal at startup.
-The service stops if a record is incorrect or a sequence number is missing.
+Each service loads its checkpoint if it has one. It removes any remaining
+records covered by that checkpoint and replays all later records.
+The service stops if a checkpoint or record is incorrect or a sequence
+number is missing between records.
 If B has more records than A, A stops automatic recovery.
 A also stops automatic recovery if the journals have different records
 at the same sequence number.
@@ -357,8 +400,9 @@ sh tests/fuse.sh target/release/pulsarfs
 
 The Rust tests include concurrent access, a missing acknowledgment, and a
 restart of the two services.
-They also include sparse files, journal corruption and recovery of missing
-records on B. The last command uses two temporary mounts. It requires FUSE
+They also include sparse files, journal corruption, interrupted compaction
+and recovery of B from a backup older than the checkpoint on A.
+The last command uses two temporary mounts. It requires FUSE
 and `fallocate` from util-linux. If Python 3 is available, the test also
 checks `SEEK_DATA` and `SEEK_HOLE` on a mount.
 
@@ -377,11 +421,13 @@ This includes read operations.
 ### 1. Storage
 
 PulsarFS keeps the directory tree and all allocated data blocks in memory.
-Each change adds a file to the journal on disk.
+Each change adds a file to the journal on disk until you run
+[`pulsarfs compact`](#compact-the-journals).
 Open file descriptors give access to deleted inodes.
 These inodes count against the quota before and after a restart.
 
-The next storage changes are to keep blocks on disk and to compact the journal.
+The next storage changes are to keep blocks on disk and to limit the size
+of the digest history.
 
 ### 2. Linux compatibility
 

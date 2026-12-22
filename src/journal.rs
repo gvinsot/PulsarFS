@@ -1,7 +1,10 @@
 //! Each published record is immutable. Its digest commits to the previous
 //! prefix and to the exact bytes replayed on either node.
+mod checkpoint;
+
 use crate::fs::{Change, Reply, Request, Tree};
 use crate::rpc::{MAX_FRAME, decode, encode, invalid};
+pub use checkpoint::MAX_CHECKPOINT;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -25,6 +28,8 @@ struct Record {
 pub struct Volume {
     dir: PathBuf,
     lock: File,
+    header: String,
+    checkpoint: Option<(u64, Digest)>,
     history: Vec<Digest>,
     tree: Tree,
     poisoned: bool,
@@ -63,34 +68,52 @@ impl Volume {
         let marker = dir.join("format");
         let format = format!("PulsarFS/1 {pair} {role}\n");
         if fresh {
-            let mut file = File::create_new(marker)?;
+            let mut file = File::create_new(&marker)?;
             file.write_all(format.as_bytes())?;
             file.sync_all()?;
             lock.sync_all()?;
             File::open(dir.canonicalize()?.parent().unwrap())?.sync_all()?;
-        } else if fs::read_to_string(marker)? != format {
-            return Err(invalid("wrong volume format, pair or role"));
         }
 
         let mut volume = Self {
             dir: dir.into(),
             lock,
+            header: format!("PulsarFS/2 {pair} {role}\n"),
+            checkpoint: None,
             history: vec![*blake3::hash(format!("PulsarFS/1 {pair}").as_bytes()).as_bytes()],
             tree: Tree::new(),
             poisoned: false,
         };
+        if !fresh {
+            volume.load_format(&format)?;
+            // A crash may have left a renamed checkpoint awaiting directory
+            // sync. Make it durable before removing any records it covers.
+            volume.lock.sync_all()?;
+        }
+        let base = volume.base();
         let mut count = 0;
         for entry in fs::read_dir(dir)? {
             let entry = entry?;
             match entry.file_name().to_str() {
                 Some("format" | "api.sock" | "replica.sock") => (),
                 Some(".pending") => fs::remove_file(entry.path())?,
-                Some(file) if file.ends_with(".log") && entry.file_type()?.is_file() => count += 1,
+                Some(file) if file.ends_with(".log") && entry.file_type()?.is_file() => {
+                    let seq =
+                        u64::from_str_radix(file.trim_end_matches(".log"), 16).map_err(invalid)?;
+                    if seq == 0 || file != format!("{seq:016x}.log") {
+                        return Err(invalid("unexpected log name"));
+                    }
+                    if seq <= base {
+                        fs::remove_file(entry.path())?;
+                    } else {
+                        count += 1;
+                    }
+                }
                 _ => return Err(invalid("unexpected volume entry")),
             }
         }
-        // Count, then require exactly the consecutive files 1..=count.
-        for seq in 1..=count {
+        // The entire suffix after the checkpoint must be consecutive.
+        for seq in base + 1..=base + count {
             let bytes = volume.read(seq)?;
             let digest = volume.apply(&bytes)?.0;
             volume.history.push(digest);
@@ -134,6 +157,9 @@ impl Volume {
     }
 
     pub fn record(&self, seq: u64) -> io::Result<Vec<u8>> {
+        if seq <= self.base() || seq > self.head()?.seq {
+            return Err(invalid("record outside journal suffix"));
+        }
         let bytes = self.read(seq)?;
         let index = seq as usize;
         let (digest, body) = bytes

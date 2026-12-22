@@ -182,6 +182,57 @@ fn sparse_ranges_survive_restart_and_replica_catch_up() {
 }
 
 #[test]
+fn compact_both_journals_restart_and_restore_an_older_replica() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let b = replica(root);
+    let a = primary(root);
+    ok(root, &["compact"]); // An empty journal needs no checkpoint.
+    ok(root, &["create", "f"]);
+    let old_marker = fs::read(root.join("b/format")).unwrap();
+    let first = logs(root, "b").remove(0);
+    let block = "x".repeat(4096);
+    for _ in 0..4 {
+        ok(root, &["write", "f", "4096", &block]);
+    }
+    let before: usize = logs(root, "a").iter().map(Vec::len).sum();
+    ok(root, &["compact"]);
+    ok(root, &["compact"]); // A retry must not advance the journal.
+    for name in ["a", "b"] {
+        assert!(logs(root, name).is_empty());
+        assert!(fs::read(root.join(name).join("format")).unwrap().len() < before);
+    }
+    ok(root, &["append", "f", "!"]);
+    assert!(root.join("a/0000000000000006.log").exists());
+    drop(a);
+    drop(b);
+
+    // Restore B from a backup that predates the first compaction.
+    fs::remove_file(root.join("b/0000000000000006.log")).unwrap();
+    fs::write(root.join("b/format"), old_marker).unwrap();
+    fs::write(root.join("b/0000000000000001.log"), first).unwrap();
+    let a = primary(root);
+    assert!(!run(root, &["compact"]).status.success());
+    assert_eq!(logs(root, "a").len(), 1);
+    let b = replica(root);
+    ok(root, &["sync"]);
+    assert_eq!(logs(root, "a"), logs(root, "b"));
+    ok(root, &["compact"]);
+    drop(a);
+    drop(b);
+
+    let _b = replica(root);
+    let _a = primary(root);
+    assert_eq!(ok(root, &["seek", "f", "0", "data"]), b"4096\n");
+    let mut expected = vec![0; 4096];
+    expected.extend_from_slice(block.as_bytes());
+    expected.push(b'!');
+    assert_eq!(ok(root, &["cat", "f"]), expected);
+    assert!(logs(root, "a").is_empty());
+    assert!(logs(root, "b").is_empty());
+}
+
+#[test]
 fn wrong_pair_never_gets_a_copy_and_duplicate_process_cannot_take_over() {
     let tmp = tempdir().unwrap();
     let root = tmp.path();

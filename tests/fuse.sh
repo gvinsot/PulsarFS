@@ -63,6 +63,7 @@ test "$(ls "$b")" = moved
 exec 3< "$a/moved"
 rm "$b/moved"
 printf new > "$b/moved"
+"$bin" compact "$api"
 test "$(cat <&3)" = aZp
 exec 3<&-
 test "$(cat "$a/moved")" = new

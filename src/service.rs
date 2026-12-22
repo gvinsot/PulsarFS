@@ -1,6 +1,8 @@
 use crate::fs::{Change, Entry, MAX_IO, ROOT, Reply, Request, Seek};
-use crate::journal::{Head, Volume};
-use crate::rpc::{call, configure, decode, encode, invalid, receive, send};
+use crate::journal::{Head, MAX_CHECKPOINT, Volume};
+use crate::rpc::{
+    MAINTENANCE_TIMEOUT, MAX_FRAME, call, configure, decode, encode, invalid, receive, send,
+};
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Write};
 use std::os::unix::ffi::OsStrExt;
@@ -13,7 +15,7 @@ const HELP: &str = "pulsarfs replica DIR PAIR
 pulsarfs primary DIR PAIR REPLICA_SOCKET
 pulsarfs mount API_SOCKET MOUNTPOINT
 pulsarfs docker API_SOCKET MOUNTPOINT [PLUGIN_SOCKET]
-pulsarfs sync API_SOCKET
+pulsarfs (sync|compact) API_SOCKET
 pulsarfs (create|mkdir|ls|cat|stat|rm|rmdir) API_SOCKET PATH
 pulsarfs write API_SOCKET PATH OFFSET TEXT
 pulsarfs append API_SOCKET PATH TEXT
@@ -29,14 +31,37 @@ pub fn timestamp(time: SystemTime) -> io::Result<u64> {
     duration.as_nanos().try_into().map_err(invalid)
 }
 
+// A journal record starts with a 32-byte digest. Short control frames are
+// unambiguous and a legacy replica rejects them as truncated records.
+const COMPACT: &[u8] = b"C";
+const INSTALL: &[u8] = b"I";
+
+fn receive_image(peer: &UnixStream) -> io::Result<Vec<u8>> {
+    let mut image = Vec::new();
+    loop {
+        let chunk = receive(peer)?;
+        if chunk.is_empty() {
+            return Ok(image);
+        }
+        if chunk.len() > MAX_CHECKPOINT - image.len() {
+            return Err(invalid("oversized checkpoint transfer"));
+        }
+        image.extend_from_slice(&chunk);
+    }
+}
+
 pub(crate) fn replica(volume: &mut Volume, peer: &UnixStream) -> io::Result<()> {
     send(peer, &encode(&volume.head()?)?)?;
     loop {
         let bytes = receive(peer)?;
-        if bytes.is_empty() {
-            return Ok(());
+        match bytes.as_slice() {
+            [] => return Ok(()),
+            COMPACT => volume.compact()?,
+            INSTALL => volume.install(&receive_image(peer)?)?,
+            _ => {
+                volume.append(&bytes)?;
+            }
         }
-        volume.append(&bytes)?;
         send(peer, &encode(&volume.head()?)?)?;
     }
 }
@@ -55,7 +80,21 @@ fn reconnect(volume: &Volume, path: &Path) -> io::Result<UnixStream> {
     configure(&peer, 5)?;
     let head: Head = decode(&receive(&peer)?)?;
     volume.check_prefix(&head)?;
-    for seq in head.seq + 1..=volume.head()?.seq {
+    let mut synced = head.seq;
+    if synced < volume.base() {
+        // The missing prefix no longer exists as individual records. Send
+        // the checkpoint in bounded frames and require its durable ACK first.
+        let image = volume.image()?;
+        configure(&peer, MAINTENANCE_TIMEOUT)?;
+        send(&peer, INSTALL)?;
+        for chunk in image.chunks(MAX_FRAME) {
+            send(&peer, chunk)?;
+        }
+        synced = volume.base();
+        replicate(volume, &peer, synced, &[])?;
+        configure(&peer, 5)?;
+    }
+    for seq in synced + 1..=volume.head()?.seq {
         replicate(volume, &peer, seq, &volume.record(seq)?)?;
     }
     Ok(peer)
@@ -72,6 +111,15 @@ fn disconnected(err: io::Error) -> io::Error {
 pub(crate) fn execute(volume: &mut Volume, path: &Path, request: Request) -> io::Result<Reply> {
     let peer = reconnect(volume, path).map_err(disconnected)?;
     let result = match request {
+        Request::Compact => {
+            // Both services already have the same head. Compact independently
+            // so the common case only transfers the command and acknowledgment.
+            configure(&peer, MAINTENANCE_TIMEOUT)?;
+            replicate(volume, &peer, volume.head()?.seq, COMPACT).map_err(disconnected)?;
+            // Local cleanup can outlast the replica's idle connection timeout.
+            let _ = send(&peer, &[]);
+            return volume.compact().map(|()| Reply::Done);
+        }
         Request::Change(change) => {
             let bytes = volume.prepare(change, timestamp(SystemTime::now())?)?;
             volume.append(&bytes).and_then(|reply| {
@@ -198,6 +246,7 @@ pub fn run(args: Vec<OsString>) -> io::Result<()> {
             return crate::docker::serve(socket, Path::new(dir), plugin);
         }
         ("sync", []) => return call(socket, Request::Sync).map(|_| ()),
+        ("compact", []) => return call(socket, Request::Compact).map(|_| ()),
         ("cat", [path]) => return cat(socket, resolve(socket, path.as_bytes())?),
         ("stat", [path]) => {
             let request = Request::Stat(resolve(socket, path.as_bytes())?);

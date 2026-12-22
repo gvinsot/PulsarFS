@@ -4,7 +4,7 @@ mod blocks;
 pub use blocks::BLOCK_SIZE;
 use blocks::Blocks;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub const ROOT: u64 = 1;
 pub const MAX_IO: usize = 1024 * 1024;
@@ -16,6 +16,16 @@ pub type Result<T> = std::result::Result<T, i32>;
 pub struct Entry {
     pub parent: u64,
     pub name: Vec<u8>,
+}
+
+fn check_name(name: &[u8]) -> Result<()> {
+    if name.len() > 255 {
+        return Err(libc::ENAMETOOLONG);
+    }
+    if matches!(name, b"" | b"." | b"..") || name.contains(&b'/') || name.contains(&0) {
+        return Err(libc::EINVAL);
+    }
+    Ok(())
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -68,6 +78,7 @@ pub enum Request {
     Read { ino: u64, offset: u64, size: u32 },
     Sync,
     Seek { ino: u64, offset: u64, whence: Seek },
+    Compact,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -91,6 +102,7 @@ pub enum Reply {
     Offset(u64),
 }
 
+#[derive(Serialize, Deserialize)]
 struct Node {
     ino: u64,
     dir: bool,
@@ -131,6 +143,7 @@ impl Node {
     }
 }
 
+#[derive(Serialize, Deserialize)]
 pub struct Tree {
     // Inodes are never reused. Keeping unlinked inodes alive preserves open
     // descriptors across mounts, at the cost of counting them against quota.
@@ -144,6 +157,55 @@ impl Tree {
             nodes: BTreeMap::from([(ROOT, Node::new(ROOT, ROOT, true, 0o700, 0))]),
             bytes: 0,
         }
+    }
+
+    /// Check the invariants normally enforced by apply() before accepting a
+    /// checkpoint. Walk from the root iteratively, even for very deep trees.
+    pub fn valid(&self) -> bool {
+        if self.nodes.is_empty() || self.nodes.len() as u64 > INODES {
+            return false;
+        }
+        let mut seen = BTreeSet::from([ROOT]);
+        let mut pending = vec![ROOT];
+        while let Some(ino) = pending.pop() {
+            let Ok(dir) = self.directory(ino) else {
+                return false;
+            };
+            let mut links = 2;
+            for (name, &id) in &dir.children {
+                let Some(child) = self.nodes.get(&id) else {
+                    return false;
+                };
+                if child.parent != ino || !seen.insert(id) || check_name(name).is_err() {
+                    return false;
+                }
+                if child.dir {
+                    links += 1;
+                    pending.push(id);
+                }
+            }
+            if dir.links != links {
+                return false;
+            }
+        }
+        let mut bytes = 0;
+        for (expected, (&ino, node)) in (ROOT..).zip(&self.nodes) {
+            if ino != expected
+                || node.ino != ino
+                || node.mode > 0o777
+                || (ino == ROOT && node.parent != ROOT)
+                || (node.links != 0) != seen.contains(&ino)
+                || (!node.dir && node.links > 1)
+                || ((!node.dir || node.links == 0) && !node.children.is_empty())
+                || (node.dir && node.size != 0)
+                || node.size > CAPACITY - bytes
+                || !node.data.valid(node.size)
+            {
+                return false;
+            }
+            bytes += node.size;
+        }
+        self.bytes == bytes
     }
 
     fn node(&self, ino: u64) -> Result<&Node> {
@@ -170,14 +232,12 @@ impl Tree {
     }
 
     fn lookup(&self, entry: &Entry) -> Result<Option<u64>> {
-        let name = entry.name.as_slice();
-        if name.len() > 255 {
-            return Err(libc::ENAMETOOLONG);
-        }
-        if matches!(name, b"" | b"." | b"..") || name.contains(&b'/') || name.contains(&0) {
-            return Err(libc::EINVAL);
-        }
-        Ok(self.directory(entry.parent)?.children.get(name).copied())
+        check_name(&entry.name)?;
+        Ok(self
+            .directory(entry.parent)?
+            .children
+            .get(&entry.name)
+            .copied())
     }
 
     pub fn query(&self, request: Request) -> Result<Reply> {
@@ -218,7 +278,7 @@ impl Tree {
                 bytes: self.bytes,
                 inodes: self.nodes.len() as u64,
             }),
-            Request::Change(_) => Err(libc::EINVAL),
+            Request::Change(_) | Request::Compact => Err(libc::EINVAL),
         }
     }
 

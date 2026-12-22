@@ -1,3 +1,5 @@
+mod checkpoint;
+
 use crate::fs::{
     Attr, BLOCK_SIZE, CAPACITY, Change, Entry, MAX_IO, ROOT, Reply, Request, Seek, Tree,
 };
