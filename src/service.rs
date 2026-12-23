@@ -16,7 +16,9 @@ pulsarfs primary DIR PAIR REPLICA_SOCKET
 pulsarfs mount API_SOCKET MOUNTPOINT
 pulsarfs docker API_SOCKET MOUNTPOINT [PLUGIN_SOCKET]
 pulsarfs (sync|compact) API_SOCKET
-pulsarfs (create|mkdir|ls|cat|stat|rm|rmdir) API_SOCKET PATH
+pulsarfs (create|mkdir|ls|cat|rm|rmdir) API_SOCKET PATH
+pulsarfs stat API_SOCKET PATH [ino|links]
+pulsarfs ln API_SOCKET EXISTING NEW
 pulsarfs write API_SOCKET PATH OFFSET TEXT
 pulsarfs append API_SOCKET PATH TEXT
 pulsarfs truncate API_SOCKET PATH SIZE
@@ -248,12 +250,17 @@ pub fn run(args: Vec<OsString>) -> io::Result<()> {
         ("sync", []) => return call(socket, Request::Sync).map(|_| ()),
         ("compact", []) => return call(socket, Request::Compact).map(|_| ()),
         ("cat", [path]) => return cat(socket, resolve(socket, path.as_bytes())?),
-        ("stat", [path]) => {
+        ("stat", [path] | [path, _]) => {
             let request = Request::Stat(resolve(socket, path.as_bytes())?);
             let Reply::Attr(attr) = call(socket, request)? else {
                 return Err(invalid("expected attribute"));
             };
-            return writeln!(io::stdout(), "size={} blocks={}", attr.size, attr.blocks);
+            return match rest.get(1).map(|s| s.as_bytes()) {
+                None => writeln!(io::stdout(), "size={} blocks={}", attr.size, attr.blocks),
+                Some(b"ino") => writeln!(io::stdout(), "{}", attr.ino),
+                Some(b"links") => writeln!(io::stdout(), "{}", attr.links),
+                _ => Err(invalid(HELP)),
+            };
         }
         ("seek", [path, offset, whence]) => {
             let whence = match text(whence)? {
@@ -312,6 +319,10 @@ pub fn run(args: Vec<OsString>) -> io::Result<()> {
             ino: resolve(socket, path.as_bytes())?,
             offset: number(offset)?,
             length: number(length)?,
+        },
+        ("ln", [from, to]) => Change::Link {
+            ino: resolve(socket, from.as_bytes())?,
+            entry: entry(socket, to)?,
         },
         ("mv", [from, to]) => Change::Rename {
             from: entry(socket, from)?,

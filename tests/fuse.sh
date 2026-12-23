@@ -56,6 +56,17 @@ printf Z | dd of="$b/docs/note" bs=1 seek=1 conv=notrunc,fsync 2>/dev/null
 test "$(cat "$a/docs/note")" = aZphabeta
 truncate -s 3 "$a/docs/note"
 test "$(cat "$b/docs/note")" = aZp
+# Create the link on one mount, then change it through the other.
+ln "$a/docs/note" "$a/alias"
+test "$(stat -c '%i %h' "$b/alias")" = "$(stat -c %i "$a/docs/note") 2"
+chmod 640 "$b/alias"
+test "$(stat -c %a "$a/docs/note")" = 640
+printf q >> "$b/alias"
+test "$(cat "$a/docs/note")" = aZpq
+"$bin" compact "$api"
+rm "$b/alias"
+test "$(stat -c %h "$a/docs/note")" = 1
+test ! -e "$a/alias"
 mv "$b/docs/note" "$b/moved"
 test ! -e "$a/docs/note"
 rmdir "$a/docs"
@@ -64,7 +75,7 @@ exec 3< "$a/moved"
 rm "$b/moved"
 printf new > "$b/moved"
 "$bin" compact "$api"
-test "$(cat <&3)" = aZp
+test "$(cat <&3)" = aZpq
 exec 3<&-
 test "$(cat "$a/moved")" = new
 if command -v flock >/dev/null && flock -n "$b/moved" true; then

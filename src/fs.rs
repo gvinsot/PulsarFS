@@ -4,12 +4,15 @@ mod blocks;
 pub use blocks::BLOCK_SIZE;
 use blocks::Blocks;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 pub const ROOT: u64 = 1;
 pub const MAX_IO: usize = 1024 * 1024;
 pub const CAPACITY: u64 = 64 * 1024 * 1024;
 pub const INODES: u64 = 4096;
+// In addition to one name per inode. Even with 255-byte names in a single
+// directory, the complete listing must fit in one RPC frame.
+pub const EXTRA_LINKS: u64 = 2048;
 pub type Result<T> = std::result::Result<T, i32>;
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -61,6 +64,10 @@ pub enum Change {
         offset: u64,
         length: u64,
     },
+    Link {
+        ino: u64,
+        entry: Entry,
+    },
 }
 
 #[derive(Debug, Copy, Clone, Serialize, Deserialize)]
@@ -110,6 +117,8 @@ struct Node {
     mode: u16,
     mtime: u64,
     links: u32,
+    // Only directories have a unique parent. For regular files this field
+    // records the last attachment and is never used for path traversal.
     parent: u64,
     children: BTreeMap<Vec<u8>, u64>,
     data: Blocks,
@@ -159,13 +168,28 @@ impl Tree {
         }
     }
 
+    // Derive the budget from the bounded inode table on link creation.
+    // Unlink and rename release slots without a separate persistent counter.
+    fn extra_links(&self) -> u64 {
+        self.nodes
+            .values()
+            .filter(|node| !node.dir)
+            .map(|node| u64::from(node.links.saturating_sub(1)))
+            .sum()
+    }
+
     /// Check the invariants normally enforced by apply() before accepting a
     /// checkpoint. Walk from the root iteratively, even for very deep trees.
     pub fn valid(&self) -> bool {
-        if self.nodes.is_empty() || self.nodes.len() as u64 > INODES {
+        if self.nodes.is_empty()
+            || self.nodes.len() as u64 > INODES
+            || self.extra_links() > EXTRA_LINKS
+        {
             return false;
         }
-        let mut seen = BTreeSet::from([ROOT]);
+        // Count names independently of the stored link counts. Only files
+        // can appear more than once, even across different directories.
+        let mut names = BTreeMap::from([(ROOT, 1u32)]);
         let mut pending = vec![ROOT];
         while let Some(ino) = pending.pop() {
             let Ok(dir) = self.directory(ino) else {
@@ -176,12 +200,19 @@ impl Tree {
                 let Some(child) = self.nodes.get(&id) else {
                     return false;
                 };
-                if child.parent != ino || !seen.insert(id) || check_name(name).is_err() {
+                if check_name(name).is_err() {
                     return false;
                 }
+                let count = names.entry(id).or_default();
+                *count += 1;
                 if child.dir {
+                    if child.parent != ino || *count != 1 {
+                        return false;
+                    }
                     links += 1;
                     pending.push(id);
+                } else if *count > child.links {
+                    return false;
                 }
             }
             if dir.links != links {
@@ -194,8 +225,12 @@ impl Tree {
                 || node.ino != ino
                 || node.mode > 0o777
                 || (ino == ROOT && node.parent != ROOT)
-                || (node.links != 0) != seen.contains(&ino)
-                || (!node.dir && node.links > 1)
+                || !self
+                    .nodes
+                    .get(&node.parent)
+                    .is_some_and(|parent| parent.dir)
+                || (node.dir && (node.links != 0) != names.contains_key(&ino))
+                || (!node.dir && node.links != names.get(&ino).copied().unwrap_or(0))
                 || ((!node.dir || node.links == 0) && !node.children.is_empty())
                 || (node.dir && node.size != 0)
                 || node.size > CAPACITY - bytes
@@ -328,7 +363,7 @@ impl Tree {
         if !n.children.is_empty() {
             return Err(libc::ENOTEMPTY);
         }
-        n.links = 0;
+        n.links = if dir { 0 } else { n.links - 1 };
         self.detach(entry, dir, now);
         Ok(())
     }
@@ -346,6 +381,25 @@ impl Tree {
                 }
                 self.nodes
                     .insert(ino, Node::new(ino, entry.parent, dir, mode, now));
+                self.attach(entry, ino, now);
+                Ok(Reply::Attr(self.nodes[&ino].attr()))
+            }
+            Change::Link { ino, entry } => {
+                let source = self.node(ino)?;
+                if source.links == 0 {
+                    // Retained open inodes cannot be brought back by a stale lookup.
+                    return Err(libc::ENOENT);
+                }
+                if source.dir {
+                    return Err(libc::EPERM);
+                }
+                if self.lookup(&entry)?.is_some() {
+                    return Err(libc::EEXIST);
+                }
+                if self.extra_links() >= EXTRA_LINKS {
+                    return Err(libc::ENOSPC);
+                }
+                self.nodes.get_mut(&ino).unwrap().links += 1;
                 self.attach(entry, ino, now);
                 Ok(Reply::Attr(self.nodes[&ino].attr()))
             }
@@ -439,4 +493,26 @@ impl Tree {
             }
         }
     }
+}
+
+#[test]
+fn checkpoint_rejects_wrong_link_counts_and_directory_aliases() {
+    let mut tree = Tree::new();
+    let entry = |name: u8| Entry {
+        parent: ROOT,
+        name: vec![name],
+    };
+    for (ino, dir) in [(2, false), (3, true)] {
+        tree.nodes.insert(ino, Node::new(ino, ROOT, dir, 0o700, 1));
+        tree.attach(entry(ino as u8), ino, 1);
+    }
+    assert!(tree.valid());
+    tree.attach(entry(b'f'), 2, 2);
+    assert!(!tree.valid()); // Two names, one recorded link.
+    tree.nodes.get_mut(&2).unwrap().links = 3;
+    assert!(!tree.valid());
+    tree.nodes.get_mut(&2).unwrap().links = 2;
+    assert!(tree.valid());
+    tree.attach(entry(b'd'), 3, 3);
+    assert!(!tree.valid());
 }

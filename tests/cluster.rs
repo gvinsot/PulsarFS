@@ -233,6 +233,56 @@ fn compact_both_journals_restart_and_restore_an_older_replica() {
 }
 
 #[test]
+fn hard_links_survive_replay_checkpoint_transfer_and_replacement() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let b = replica(root);
+    let a = primary(root);
+    let old_marker = fs::read(root.join("b/format")).unwrap();
+    ok(root, &["mkdir", "d"]);
+    ok(root, &["create", "f"]);
+    ok(root, &["ln", "f", "d/alias"]);
+    assert!(!run(root, &["ln", "f", "d/alias"]).status.success());
+    assert!(!run(root, &["ln", "d", "other"]).status.success());
+    assert_eq!(logs(root, "a").len(), 3);
+    assert_eq!(logs(root, "a"), logs(root, "b"));
+    drop(a);
+    drop(b);
+
+    let b = replica(root);
+    let a = primary(root);
+    let ino = ok(root, &["stat", "f", "ino"]);
+    assert_eq!(ok(root, &["stat", "d/alias", "ino"]), ino);
+    assert_eq!(ok(root, &["stat", "f", "links"]), b"2\n");
+    ok(root, &["append", "d/alias", "shared"]);
+    assert_eq!(ok(root, &["cat", "f"]), b"shared");
+    ok(root, &["compact"]);
+    drop(a);
+    drop(b);
+
+    // B must install the checkpoint containing both names before it can
+    // replay a rename that replaces one of them with an unrelated inode.
+    fs::write(root.join("b/format"), old_marker).unwrap();
+    let b = replica(root);
+    let a = primary(root);
+    ok(root, &["create", "other"]);
+    ok(root, &["mv", "other", "d/alias"]);
+    assert_eq!(ok(root, &["stat", "f", "links"]), b"1\n");
+    assert_eq!(ok(root, &["stat", "f", "ino"]), ino);
+    assert_ne!(ok(root, &["stat", "d/alias", "ino"]), ino);
+    ok(root, &["rm", "d/alias"]);
+    ok(root, &["rmdir", "d"]);
+    ok(root, &["compact"]);
+    drop(a);
+    drop(b);
+
+    let _b = replica(root);
+    let _a = primary(root);
+    assert_eq!(ok(root, &["cat", "f"]), b"shared");
+    assert_eq!(ok(root, &["ls", "/"]), b"f\n");
+}
+
+#[test]
 fn wrong_pair_never_gets_a_copy_and_duplicate_process_cannot_take_over() {
     let tmp = tempdir().unwrap();
     let root = tmp.path();

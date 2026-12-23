@@ -152,6 +152,21 @@ impl Filesystem for Mount {
         self.respond_entry(Op::Lookup(entry(parent, name)), reply);
     }
 
+    fn link(
+        &self,
+        _: &Request,
+        ino: INodeNo,
+        newparent: INodeNo,
+        newname: &OsStr,
+        reply: ReplyEntry,
+    ) {
+        let change = Change::Link {
+            ino: ino.0,
+            entry: entry(newparent, newname),
+        };
+        self.respond_entry(Op::Change(change), reply);
+    }
+
     fn getattr(&self, _: &Request, ino: INodeNo, _: Option<FileHandle>, reply: ReplyAttr) {
         match self.attr(Op::Stat(ino.0)) {
             Ok(attr) => reply.attr(&TTL, &attr),

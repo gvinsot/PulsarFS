@@ -39,7 +39,8 @@ When A processes an `O_APPEND` request, it writes the data at the end of the fil
 You can create, list, rename, and delete files and directories.
 You can read, write, truncate, and synchronize files.
 You can also change file permissions.
-PulsarFS supports [sparse files](#sparse-files) on both mounts.
+PulsarFS supports [hard links](#hard-links) and [sparse files](#sparse-files)
+on both mounts.
 
 FUSE uses direct I/O for file data.
 The cache lifetime for attributes is zero.
@@ -86,6 +87,34 @@ printf '\n'
 pulsarfs sync "$api"
 pulsarfs --help
 ```
+
+### Hard links
+
+A [hard link](https://man7.org/linux/man-pages/man2/link.2.html) gives an
+existing file another name. Both names refer to the same inode. A change to
+the data or permissions through one name is visible through the other.
+
+Use the file from the previous example to try this feature.
+
+```sh
+pulsarfs mkdir "$api" /docs
+pulsarfs ln "$api" /note /docs/alias
+pulsarfs stat "$api" /note ino
+pulsarfs stat "$api" /docs/alias ino    # Same inode number
+pulsarfs stat "$api" /note links        # 2
+pulsarfs rm "$api" /docs/alias
+pulsarfs stat "$api" /note links        # 1
+pulsarfs rmdir "$api" /docs
+```
+
+On Linux, use `ln` with both paths on the same mount. The new name appears
+on both mounts. The destination must be a new name. You cannot create a
+hard link to a directory.
+
+The volume can hold up to 2,048 additional file names across all directories.
+Each file counts only once toward the inode and data limits. Removing one
+of several names frees a name slot. After you remove the last name, open
+file descriptors still work and the inode still counts against the quota.
 
 ### Sparse files
 
@@ -302,14 +331,17 @@ old mount point and remove the stale plugin socket.
 
 Stop the clients, unmount the file systems and stop both services before
 you replace the executable files. Use the same version on both computers,
-including the Docker drivers. The socket protocol (`PFS2`) rejects
-connections from `PFS1` clients.
+including the Docker drivers. The socket protocol (`PFS3`) rejects
+`PFS1` and `PFS2` connections. This check prevents the primary from
+recording a hard link that an older replica cannot process.
 
 This version can replay existing journals without conversion.
 Versions without hole punching cannot replay a hole punch record.
-**After the first compaction of a nonempty journal, older versions cannot
-open that volume.** To keep the option to return to an older version,
-back up both volume directories while the services are stopped.
+Versions without hard links cannot replay a link record or load a
+checkpoint that contains multiple names for one file.
+Versions without checkpoint support cannot open a volume after the first
+compaction of a nonempty journal. **To keep the option to return to an
+older version, back up both volume directories while the services are stopped.**
 
 ### Compact the journals
 
@@ -400,8 +432,8 @@ sh tests/fuse.sh target/release/pulsarfs
 
 The Rust tests include concurrent access, a missing acknowledgment, and a
 restart of the two services.
-They also include sparse files, journal corruption, interrupted compaction
-and recovery of B from a backup older than the checkpoint on A.
+They also include hard links, sparse files, journal corruption, interrupted
+compaction and recovery of B from a backup older than the checkpoint on A.
 The last command uses two temporary mounts. It requires FUSE
 and `fallocate` from util-linux. If Python 3 is available, the test also
 checks `SEEK_DATA` and `SEEK_HOLE` on a mount.
@@ -436,7 +468,7 @@ PulsarFS keeps only one file timestamp, the modification time.
 Only the user who mounted the file system can use that mount.
 A user with access to the sockets controls the volume.
 
-The proposed changes add distributed locks, links, and support for multiple users.
+The proposed changes add distributed locks, symbolic links, and support for multiple users.
 
 ### 3. Application tests
 

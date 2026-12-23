@@ -9,9 +9,9 @@ use std::time::Duration;
 
 pub const MAX_FRAME: usize = 2 * 1024 * 1024;
 pub const MAINTENANCE_TIMEOUT: u64 = 120;
-// Attribute replies now include allocated sectors. Reject mixed versions
-// before executing a mutation whose reply the caller cannot decode.
-const MAGIC: &[u8; 4] = b"PFS2";
+// Reject older replicas before the primary publishes a hard link record
+// that the peer cannot replay.
+const MAGIC: &[u8; 4] = b"PFS3";
 
 pub fn invalid(reason: impl ToString) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, reason.to_string())
