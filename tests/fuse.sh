@@ -78,6 +78,25 @@ printf new > "$b/moved"
 test "$(cat <&3)" = aZpq
 exec 3<&-
 test "$(cat "$a/moved")" = new
+# Each mount resolves the same relative target in its own directory tree.
+mkdir "$a/links"
+ln -s ../moved "$a/links/current"
+test -L "$b/links/current"
+test "$(readlink "$b/links/current")" = ../moved
+test "$(stat -c '%s %a' "$b/links/current")" = "8 777"
+"$bin" symlink "$api" links /shortcut
+printf '!' >> "$b/shortcut/current"
+test "$(cat "$a/moved")" = 'new!'
+mv "$a/moved" "$a/renamed"
+test -L "$b/links/current"
+test ! -e "$b/links/current"
+"$bin" compact "$api"
+test "$("$bin" readlink "$api" /shortcut/current)" = ../moved
+mv "$b/renamed" "$b/moved"
+test "$(cat "$a/shortcut/current")" = 'new!'
+rm "$a/shortcut" "$b/links/current"
+rmdir "$a/links"
+test "$(cat "$b/moved")" = 'new!'
 if command -v flock >/dev/null && flock -n "$b/moved" true; then
     echo "Unexpected mount-local lock" >&2
     exit 1

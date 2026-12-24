@@ -2,8 +2,9 @@
 //! can never be mistaken for an empty journal. The role stays in the header.
 //! The body is identical on both nodes and includes all historical digests
 //! for checking a restored replica before sending it any file contents.
-//! PulsarFS/2 layout after the header: checksum || postcard(history, tree).
-//! Changes to the serialized tree layout require a new format version.
+//! Both checkpoint formats store checksum || postcard(history, tree).
+//! PulsarFS/3 extends the old file/directory flag with a symbolic link tag
+//! and target. Trees without symbolic links retain the PulsarFS/2 layout.
 use super::{Digest, Volume, checksum};
 use crate::fs::Tree;
 use crate::rpc::{decode, invalid};
@@ -14,15 +15,30 @@ use std::io::{self, Read, Write};
 // Bound both disk reads and aggregate network transfers, independent of framing.
 pub const MAX_CHECKPOINT: usize = 128 * 1024 * 1024;
 
+pub(super) struct Checkpoint {
+    seq: u64,
+    digest: Digest,
+    header: String,
+}
+
 impl Volume {
     pub fn base(&self) -> u64 {
-        self.checkpoint.map_or(0, |(seq, _)| seq)
+        self.checkpoint.as_ref().map_or(0, |c| c.seq)
+    }
+
+    fn checkpoint(&self, seq: u64, digest: Digest, tree: &Tree) -> Checkpoint {
+        let version = if tree.has_symlinks() { 3 } else { 2 };
+        Checkpoint {
+            seq,
+            digest,
+            header: format!("PulsarFS/{version} {}", self.identity),
+        }
     }
 
     fn read_format(&self) -> io::Result<(Vec<u8>, Vec<u8>)> {
         let mut file = File::open(self.dir.join("format"))?;
-        // Both versions have the same header length for this pair and role.
-        let mut header = vec![0; self.header.len()];
+        // All versions have the same header length for this pair and role.
+        let mut header = vec![0; "PulsarFS/1 ".len() + self.identity.len()];
         file.read_exact(&mut header)?;
         let len = file.metadata()?.len().saturating_sub(header.len() as u64);
         if len > MAX_CHECKPOINT as u64 {
@@ -41,11 +57,12 @@ impl Volume {
         if header == legacy.as_bytes() && image.is_empty() {
             return Ok(());
         }
-        if header != self.header.as_bytes() {
+        let (digest, history, tree) = self.decode_image(&image)?;
+        let checkpoint = self.checkpoint((history.len() - 1) as u64, digest, &tree);
+        if header != checkpoint.header.as_bytes() {
             return Err(invalid("wrong volume format, pair or role"));
         }
-        let (digest, history, tree) = self.decode_image(&image)?;
-        self.checkpoint = Some(((history.len() - 1) as u64, digest));
+        self.checkpoint = Some(checkpoint);
         self.history = history;
         self.tree = tree;
         Ok(())
@@ -78,11 +95,17 @@ impl Volume {
     /// while the service was running.
     pub fn image(&self) -> io::Result<Vec<u8>> {
         self.head()?;
+        // The journal suffix may already contain the first symbolic link.
+        // Verify against the published header, independent of the live tree.
+        let checkpoint = self
+            .checkpoint
+            .as_ref()
+            .ok_or_else(|| invalid("missing checkpoint"))?;
         let (header, bytes) = self.read_format()?;
-        if header != self.header.as_bytes() {
+        if header != checkpoint.header.as_bytes() {
             return Err(invalid("missing checkpoint header"));
         }
-        if Some(self.verify_image(&bytes)?) != self.checkpoint.map(|(_, digest)| digest) {
+        if self.verify_image(&bytes)? != checkpoint.digest {
             return Err(invalid("checkpoint changed during replay"));
         }
         Ok(bytes)
@@ -91,12 +114,12 @@ impl Volume {
     /// Publish the new recovery point before unlinking the covered records.
     /// After an I/O failure, reopen the volume to resolve the rename and
     /// finish any interrupted cleanup before allowing further operations.
-    fn publish(&mut self, image: &[u8], seq: u64, digest: Digest) -> io::Result<()> {
+    fn publish(&mut self, image: &[u8], checkpoint: Checkpoint) -> io::Result<()> {
         let last = self.head()?.seq;
         self.poisoned = true;
         let temp = self.dir.join(".pending");
         let mut file = File::create_new(&temp)?;
-        file.write_all(self.header.as_bytes())?;
+        file.write_all(checkpoint.header.as_bytes())?;
         file.write_all(image)?;
         file.sync_all()?;
         fs::rename(temp, self.dir.join("format"))?;
@@ -105,7 +128,7 @@ impl Volume {
             fs::remove_file(self.path(covered))?;
         }
         self.lock.sync_all()?;
-        self.checkpoint = Some((seq, digest));
+        self.checkpoint = Some(checkpoint);
         self.poisoned = false;
         Ok(())
     }
@@ -132,12 +155,13 @@ impl Volume {
         }
         let digest = checksum(&self.history[0], &image[32..]);
         image[..32].copy_from_slice(&digest);
-        self.publish(&image, seq, digest)
+        self.publish(&image, self.checkpoint(seq, digest, &self.tree))
     }
 
     pub fn install(&mut self, image: &[u8]) -> io::Result<()> {
         let (digest, history, tree) = self.decode_image(image)?;
-        self.publish(image, (history.len() - 1) as u64, digest)?;
+        let checkpoint = self.checkpoint((history.len() - 1) as u64, digest, &tree);
+        self.publish(image, checkpoint)?;
         self.history = history;
         self.tree = tree;
         Ok(())

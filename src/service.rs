@@ -1,4 +1,4 @@
-use crate::fs::{Change, Entry, MAX_IO, ROOT, Reply, Request, Seek};
+use crate::fs::{Attr, Change, Entry, MAX_IO, ROOT, Reply, Request, Seek};
 use crate::journal::{Head, MAX_CHECKPOINT, Volume};
 use crate::rpc::{
     MAINTENANCE_TIMEOUT, MAX_FRAME, call, configure, decode, encode, invalid, receive, send,
@@ -19,6 +19,8 @@ pulsarfs (sync|compact) API_SOCKET
 pulsarfs (create|mkdir|ls|cat|rm|rmdir) API_SOCKET PATH
 pulsarfs stat API_SOCKET PATH [ino|links]
 pulsarfs ln API_SOCKET EXISTING NEW
+pulsarfs symlink API_SOCKET TARGET NEW
+pulsarfs readlink API_SOCKET PATH
 pulsarfs write API_SOCKET PATH OFFSET TEXT
 pulsarfs append API_SOCKET PATH TEXT
 pulsarfs truncate API_SOCKET PATH SIZE
@@ -185,25 +187,28 @@ fn number(input: &OsStr) -> io::Result<u64> {
     text(input)?.parse().map_err(invalid)
 }
 
+fn lookup_path(socket: &Path, path: &[u8], follow: bool) -> io::Result<Attr> {
+    let request = Request::Resolve {
+        path: path.to_vec(),
+        follow,
+    };
+    let Reply::Attr(attr) = call(socket, request)? else {
+        return Err(invalid("expected attribute"));
+    };
+    Ok(attr)
+}
+
 fn resolve(socket: &Path, path: &[u8]) -> io::Result<u64> {
-    let mut ino = ROOT;
-    for name in path.split(|&b| b == b'/').filter(|s| !s.is_empty()) {
-        let entry = Entry {
-            parent: ino,
-            name: name.to_vec(),
-        };
-        let Reply::Attr(attr) = call(socket, Request::Lookup(entry))? else {
-            return Err(invalid("expected attribute"));
-        };
-        ino = attr.ino;
-    }
-    Ok(ino)
+    Ok(lookup_path(socket, path, true)?.ino)
 }
 
 fn entry(socket: &Path, path: &OsStr) -> io::Result<Entry> {
     let mut parts = path.as_bytes().rsplitn(2, |&b| b == b'/');
     let name = parts.next().unwrap().to_vec();
-    let parent = resolve(socket, parts.next().unwrap_or_default())?;
+    let parent = match parts.next() {
+        None | Some(b"") => ROOT,
+        Some(path) => resolve(socket, path)?,
+    };
     Ok(Entry { parent, name })
 }
 
@@ -250,11 +255,17 @@ pub fn run(args: Vec<OsString>) -> io::Result<()> {
         ("sync", []) => return call(socket, Request::Sync).map(|_| ()),
         ("compact", []) => return call(socket, Request::Compact).map(|_| ()),
         ("cat", [path]) => return cat(socket, resolve(socket, path.as_bytes())?),
-        ("stat", [path] | [path, _]) => {
-            let request = Request::Stat(resolve(socket, path.as_bytes())?);
-            let Reply::Attr(attr) = call(socket, request)? else {
-                return Err(invalid("expected attribute"));
+        ("readlink", [path]) => {
+            let link = lookup_path(socket, path.as_bytes(), false)?;
+            let Reply::Data(target) = call(socket, Request::Readlink(link.ino))? else {
+                return Err(invalid("expected link target"));
             };
+            let mut out = io::stdout().lock();
+            out.write_all(&target)?;
+            return out.write_all(b"\n");
+        }
+        ("stat", [path] | [path, _]) => {
+            let attr = lookup_path(socket, path.as_bytes(), false)?;
             return match rest.get(1).map(|s| s.as_bytes()) {
                 None => writeln!(io::stdout(), "size={} blocks={}", attr.size, attr.blocks),
                 Some(b"ino") => writeln!(io::stdout(), "{}", attr.ino),
@@ -321,8 +332,12 @@ pub fn run(args: Vec<OsString>) -> io::Result<()> {
             length: number(length)?,
         },
         ("ln", [from, to]) => Change::Link {
-            ino: resolve(socket, from.as_bytes())?,
+            ino: lookup_path(socket, from.as_bytes(), false)?.ino,
             entry: entry(socket, to)?,
+        },
+        ("symlink", [target, to]) => Change::Symlink {
+            entry: entry(socket, to)?,
+            target: target.as_bytes().to_vec(),
         },
         ("mv", [from, to]) => Change::Rename {
             from: entry(socket, from)?,

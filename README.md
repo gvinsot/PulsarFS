@@ -39,8 +39,8 @@ When A processes an `O_APPEND` request, it writes the data at the end of the fil
 You can create, list, rename, and delete files and directories.
 You can read, write, truncate, and synchronize files.
 You can also change file permissions.
-PulsarFS supports [hard links](#hard-links) and [sparse files](#sparse-files)
-on both mounts.
+PulsarFS supports [hard links](#hard-links), [symbolic links](#symbolic-links)
+and [sparse files](#sparse-files) on both mounts.
 
 FUSE uses direct I/O for file data.
 The cache lifetime for attributes is zero.
@@ -115,6 +115,34 @@ The volume can hold up to 2,048 additional file names across all directories.
 Each file counts only once toward the inode and data limits. Removing one
 of several names frees a name slot. After you remove the last name, open
 file descriptors still work and the inode still counts against the quota.
+
+### Symbolic links
+
+A [symbolic link](https://man7.org/linux/man-pages/man7/symlink.7.html)
+stores a path. Both computers store the same path, even if the target
+does not exist. A relative path starts in the directory that contains the
+link. For example, use the `/note` file from the local test.
+
+```sh
+pulsarfs mkdir "$api" /links
+pulsarfs symlink "$api" ../note /links/current
+pulsarfs readlink "$api" /links/current    # ../note
+pulsarfs cat "$api" /links/current         # Hello
+pulsarfs rm "$api" /links/current          # Keeps /note
+pulsarfs rmdir "$api" /links
+```
+
+Use `ln -s` and `readlink` on a mount. **Use relative paths within the
+shared tree if the mount points differ.** On a mount, Linux resolves an
+absolute path from the root of the calling process. A link can lead outside
+the mount. Only follow links from writers you trust.
+
+The command-line client resolves paths inside the volume. An absolute
+target starts at the volume root. A path can follow up to 40 links.
+`stat`, `readlink`, `ln`, `mv` and `rm` act on the final link itself.
+File operations such as `cat` and `write` follow the link to its target.
+Each symbolic link uses one inode. Its target counts toward the logical
+data limit and must contain 1 to 4,095 bytes without a NUL byte.
 
 ### Sparse files
 
@@ -331,11 +359,15 @@ old mount point and remove the stale plugin socket.
 
 Stop the clients, unmount the file systems and stop both services before
 you replace the executable files. Use the same version on both computers,
-including the Docker drivers. The socket protocol (`PFS3`) rejects
-`PFS1` and `PFS2` connections. This check prevents the primary from
-recording a hard link that an older replica cannot process.
+including the Docker drivers. The socket protocol (`PFS4`) rejects
+earlier versions before the primary records a change that an older
+replica cannot process.
 
-This version can replay existing journals without conversion.
+This version can read existing journals and checkpoints without conversion.
+After you create a symbolic link, older versions cannot replay its record
+or load a checkpoint that contains it (`PulsarFS/3`). This also applies
+after you remove the link because the checkpoint keeps deleted inodes.
+Volumes that have never had symbolic links keep the `PulsarFS/2` checkpoint format.
 Versions without hole punching cannot replay a hole punch record.
 Versions without hard links cannot replay a link record or load a
 checkpoint that contains multiple names for one file.
@@ -432,8 +464,9 @@ sh tests/fuse.sh target/release/pulsarfs
 
 The Rust tests include concurrent access, a missing acknowledgment, and a
 restart of the two services.
-They also include hard links, sparse files, journal corruption, interrupted
-compaction and recovery of B from a backup older than the checkpoint on A.
+They also include hard links, symbolic links, path traversal limits, sparse
+files, journal corruption, interrupted compaction and recovery of B from
+a backup older than the checkpoint on A.
 The last command uses two temporary mounts. It requires FUSE
 and `fallocate` from util-linux. If Python 3 is available, the test also
 checks `SEEK_DATA` and `SEEK_HOLE` on a mount.
@@ -468,7 +501,7 @@ PulsarFS keeps only one file timestamp, the modification time.
 Only the user who mounted the file system can use that mount.
 A user with access to the sockets controls the volume.
 
-The proposed changes add distributed locks, symbolic links, and support for multiple users.
+The proposed changes add distributed locks and support for multiple users.
 
 ### 3. Application tests
 

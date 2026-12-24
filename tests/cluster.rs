@@ -283,6 +283,63 @@ fn hard_links_survive_replay_checkpoint_transfer_and_replacement() {
 }
 
 #[test]
+fn symbolic_links_survive_replay_and_checkpoint_transfer() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let b = replica(root);
+    let a = primary(root);
+    let old_marker = fs::read(root.join("b/format")).unwrap();
+    ok(root, &["mkdir", "docs"]);
+    ok(root, &["symlink", "/docs", "dir"]);
+    ok(root, &["symlink", "../note", "dir/current"]);
+    assert_eq!(ok(root, &["readlink", "docs/current"]), b"../note\n");
+    assert_eq!(ok(root, &["stat", "dir/current"]), b"size=7 blocks=0\n");
+    assert!(!run(root, &["cat", "dir/current"]).status.success());
+    assert!(
+        !run(root, &["symlink", "other", "dir/current"])
+            .status
+            .success()
+    );
+    assert_eq!(logs(root, "a").len(), 3);
+    assert_eq!(logs(root, "a"), logs(root, "b"));
+    drop(a);
+    drop(b);
+
+    let b = replica(root);
+    let a = primary(root);
+    ok(root, &["create", "note"]);
+    ok(root, &["append", "dir/current", "shared"]);
+    assert_eq!(ok(root, &["cat", "note"]), b"shared");
+    ok(root, &["ln", "dir/current", "docs/alias"]);
+    assert_eq!(ok(root, &["stat", "docs/current", "links"]), b"2\n");
+    assert_eq!(ok(root, &["stat", "note", "links"]), b"1\n");
+    ok(root, &["compact"]);
+    ok(root, &["mv", "docs/current", "dir/last"]);
+    drop(a);
+    drop(b);
+
+    // Restore B from before the links existed. It needs both the checkpoint
+    // and the subsequent rename to apply the next unlink.
+    fs::write(root.join("b/format"), old_marker).unwrap();
+    fs::remove_file(root.join("b/0000000000000007.log")).unwrap();
+    let b = replica(root);
+    let a = primary(root);
+    assert_eq!(ok(root, &["readlink", "dir/last"]), b"../note\n");
+    assert_eq!(ok(root, &["cat", "docs/alias"]), b"shared");
+    assert_eq!(logs(root, "a"), logs(root, "b"));
+    ok(root, &["rm", "dir/last"]);
+    ok(root, &["rm", "dir"]);
+    drop(a);
+    drop(b);
+
+    let _b = replica(root);
+    let _a = primary(root);
+    assert_eq!(ok(root, &["ls", "/"]), b"docs\nnote\n");
+    assert_eq!(ok(root, &["readlink", "docs/alias"]), b"../note\n");
+    assert_eq!(ok(root, &["cat", "note"]), b"shared");
+}
+
+#[test]
 fn wrong_pair_never_gets_a_copy_and_duplicate_process_cannot_take_over() {
     let tmp = tempdir().unwrap();
     let root = tmp.path();

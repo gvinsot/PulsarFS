@@ -1,5 +1,6 @@
 //! Deterministic inode state machine shared by both volumes and journal replay.
 mod blocks;
+mod path;
 
 pub use blocks::BLOCK_SIZE;
 use blocks::Blocks;
@@ -68,6 +69,10 @@ pub enum Change {
         ino: u64,
         entry: Entry,
     },
+    Symlink {
+        entry: Entry,
+        target: Vec<u8>,
+    },
 }
 
 #[derive(Debug, Copy, Clone, Serialize, Deserialize)]
@@ -86,12 +91,21 @@ pub enum Request {
     Sync,
     Seek { ino: u64, offset: u64, whence: Seek },
     Compact,
+    Readlink(u64),
+    Resolve { path: Vec<u8>, follow: bool },
+}
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Kind {
+    File,
+    Directory,
+    Symlink,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Attr {
     pub ino: u64,
-    pub dir: bool,
+    pub kind: Kind,
     pub size: u64,
     pub blocks: u64,
     pub mode: u16,
@@ -102,22 +116,31 @@ pub struct Attr {
 #[derive(Debug, Serialize, Deserialize)]
 pub enum Reply {
     Attr(Attr),
-    Entries(Vec<(Vec<u8>, u64, bool)>),
+    Entries(Vec<(Vec<u8>, u64, Kind)>),
     Data(Vec<u8>),
     Usage { bytes: u64, inodes: u64 },
     Done,
     Offset(u64),
 }
 
+// Postcard encodes the first two tags as 0 and 1, exactly like the old
+// directory flag. Keep the target inline and out of directory listings.
+#[derive(Serialize, Deserialize)]
+enum NodeKind {
+    File,
+    Directory,
+    Symlink(Vec<u8>),
+}
+
 #[derive(Serialize, Deserialize)]
 struct Node {
     ino: u64,
-    dir: bool,
+    kind: NodeKind,
     size: u64,
     mode: u16,
     mtime: u64,
     links: u32,
-    // Only directories have a unique parent. For regular files this field
+    // Only directories have a unique parent. For other inodes this field
     // records the last attachment and is never used for path traversal.
     parent: u64,
     children: BTreeMap<Vec<u8>, u64>,
@@ -125,24 +148,65 @@ struct Node {
 }
 
 impl Node {
-    fn new(ino: u64, parent: u64, dir: bool, mode: u16, mtime: u64) -> Self {
+    fn new(ino: u64, parent: u64, kind: NodeKind, mode: u16, mtime: u64) -> Self {
+        let size = match &kind {
+            NodeKind::Symlink(target) => target.len() as u64,
+            _ => 0,
+        };
         Self {
             ino,
-            dir,
             mode: mode & 0o777,
-            size: 0,
+            size,
             mtime,
-            links: if dir { 2 } else { 1 },
+            links: if matches!(kind, NodeKind::Directory) {
+                2
+            } else {
+                1
+            },
+            kind,
             parent,
             children: BTreeMap::new(),
             data: Blocks::default(),
         }
     }
 
+    fn kind(&self) -> Kind {
+        match self.kind {
+            NodeKind::File => Kind::File,
+            NodeKind::Directory => Kind::Directory,
+            NodeKind::Symlink(_) => Kind::Symlink,
+        }
+    }
+
+    fn is_dir(&self) -> bool {
+        matches!(self.kind, NodeKind::Directory)
+    }
+
+    fn check_file(&self) -> Result<()> {
+        match self.kind {
+            NodeKind::File => Ok(()),
+            NodeKind::Directory => Err(libc::EISDIR),
+            NodeKind::Symlink(_) => Err(libc::ELOOP),
+        }
+    }
+
+    fn valid_data(&self) -> bool {
+        match &self.kind {
+            NodeKind::File => self.data.valid(self.size),
+            NodeKind::Directory => self.size == 0 && self.data.valid(0),
+            NodeKind::Symlink(target) => {
+                path::check_target(target).is_ok()
+                    && self.mode == 0o777
+                    && self.size == target.len() as u64
+                    && self.data.valid(0)
+            }
+        }
+    }
+
     fn attr(&self) -> Attr {
         Attr {
             ino: self.ino,
-            dir: self.dir,
+            kind: self.kind(),
             size: self.size,
             blocks: self.data.sectors(),
             mode: self.mode,
@@ -163,9 +227,15 @@ pub struct Tree {
 impl Tree {
     pub fn new() -> Self {
         Self {
-            nodes: BTreeMap::from([(ROOT, Node::new(ROOT, ROOT, true, 0o700, 0))]),
+            nodes: BTreeMap::from([(ROOT, Node::new(ROOT, ROOT, NodeKind::Directory, 0o700, 0))]),
             bytes: 0,
         }
+    }
+
+    pub fn has_symlinks(&self) -> bool {
+        self.nodes
+            .values()
+            .any(|n| matches!(n.kind, NodeKind::Symlink(_)))
     }
 
     // Derive the budget from the bounded inode table on link creation.
@@ -173,7 +243,7 @@ impl Tree {
     fn extra_links(&self) -> u64 {
         self.nodes
             .values()
-            .filter(|node| !node.dir)
+            .filter(|node| !node.is_dir())
             .map(|node| u64::from(node.links.saturating_sub(1)))
             .sum()
     }
@@ -187,8 +257,8 @@ impl Tree {
         {
             return false;
         }
-        // Count names independently of the stored link counts. Only files
-        // can appear more than once, even across different directories.
+        // Count names independently of the stored link counts. Files and
+        // symbolic links can appear more than once across directories.
         let mut names = BTreeMap::from([(ROOT, 1u32)]);
         let mut pending = vec![ROOT];
         while let Some(ino) = pending.pop() {
@@ -205,7 +275,7 @@ impl Tree {
                 }
                 let count = names.entry(id).or_default();
                 *count += 1;
-                if child.dir {
+                if child.is_dir() {
                     if child.parent != ino || *count != 1 {
                         return false;
                     }
@@ -225,16 +295,12 @@ impl Tree {
                 || node.ino != ino
                 || node.mode > 0o777
                 || (ino == ROOT && node.parent != ROOT)
-                || !self
-                    .nodes
-                    .get(&node.parent)
-                    .is_some_and(|parent| parent.dir)
-                || (node.dir && (node.links != 0) != names.contains_key(&ino))
-                || (!node.dir && node.links != names.get(&ino).copied().unwrap_or(0))
-                || ((!node.dir || node.links == 0) && !node.children.is_empty())
-                || (node.dir && node.size != 0)
+                || !self.nodes.get(&node.parent).is_some_and(Node::is_dir)
+                || (node.is_dir() && (node.links != 0) != names.contains_key(&ino))
+                || (!node.is_dir() && node.links != names.get(&ino).copied().unwrap_or(0))
+                || ((!node.is_dir() || node.links == 0) && !node.children.is_empty())
                 || node.size > CAPACITY - bytes
-                || !node.data.valid(node.size)
+                || !node.valid_data()
             {
                 return false;
             }
@@ -249,15 +315,13 @@ impl Tree {
 
     fn file(&self, ino: u64) -> Result<&Node> {
         let n = self.node(ino)?;
-        if n.dir {
-            return Err(libc::EISDIR);
-        }
+        n.check_file()?;
         Ok(n)
     }
 
     fn directory(&self, ino: u64) -> Result<&Node> {
         let n = self.node(ino)?;
-        if !n.dir {
+        if !n.is_dir() {
             return Err(libc::ENOTDIR);
         }
         if n.links == 0 {
@@ -282,14 +346,23 @@ impl Tree {
                 Ok(Reply::Attr(self.nodes[&ino].attr()))
             }
             Request::Stat(ino) => Ok(Reply::Attr(self.node(ino)?.attr())),
+            Request::Resolve { path, follow } => {
+                Ok(Reply::Attr(self.resolve(&path, follow)?.attr()))
+            }
+            Request::Readlink(ino) => match &self.node(ino)?.kind {
+                NodeKind::Symlink(target) => Ok(Reply::Data(target.clone())),
+                _ => Err(libc::EINVAL),
+            },
             Request::List(ino) => {
                 let n = self.directory(ino)?;
-                let mut entries =
-                    vec![(b".".to_vec(), ino, true), (b"..".to_vec(), n.parent, true)];
+                let mut entries = vec![
+                    (b".".to_vec(), ino, Kind::Directory),
+                    (b"..".to_vec(), n.parent, Kind::Directory),
+                ];
                 entries.extend(
                     n.children
                         .iter()
-                        .map(|(name, &id)| (name.clone(), id, self.nodes[&id].dir)),
+                        .map(|(name, &id)| (name.clone(), id, self.nodes[&id].kind())),
                 );
                 Ok(Reply::Entries(entries))
             }
@@ -319,9 +392,7 @@ impl Tree {
 
     fn resize(&mut self, ino: u64, size: u64, now: u64) -> Result<()> {
         let n = self.nodes.get_mut(&ino).ok_or(libc::ENOENT)?;
-        if n.dir {
-            return Err(libc::EISDIR);
-        }
+        n.check_file()?;
         if size > CAPACITY {
             return Err(libc::EFBIG);
         }
@@ -341,7 +412,7 @@ impl Tree {
     fn attach(&mut self, entry: Entry, ino: u64, now: u64) {
         let n = self.nodes.get_mut(&ino).unwrap();
         n.parent = entry.parent;
-        let dir = n.dir;
+        let dir = n.is_dir();
         let parent = self.nodes.get_mut(&entry.parent).unwrap();
         parent.children.insert(entry.name, ino);
         parent.links += u32::from(dir);
@@ -357,7 +428,7 @@ impl Tree {
 
     fn remove(&mut self, entry: &Entry, ino: u64, dir: bool, now: u64) -> Result<()> {
         let n = self.nodes.get_mut(&ino).unwrap();
-        if dir != n.dir {
+        if dir != n.is_dir() {
             return Err(if dir { libc::ENOTDIR } else { libc::EISDIR });
         }
         if !n.children.is_empty() {
@@ -368,21 +439,35 @@ impl Tree {
         Ok(())
     }
 
+    fn create(&mut self, entry: Entry, kind: NodeKind, mode: u16, now: u64) -> Result<Reply> {
+        if self.lookup(&entry)?.is_some() {
+            return Err(libc::EEXIST);
+        }
+        let ino = self.nodes.len() as u64 + 1;
+        let node = Node::new(ino, entry.parent, kind, mode, now);
+        if ino > INODES || node.size > CAPACITY - self.bytes {
+            return Err(libc::ENOSPC);
+        }
+        self.bytes += node.size;
+        self.nodes.insert(ino, node);
+        self.attach(entry, ino, now);
+        Ok(Reply::Attr(self.nodes[&ino].attr()))
+    }
+
     /// Check all fallible preconditions before changing the tree.
     pub fn apply(&mut self, change: Change, now: u64) -> Result<Reply> {
         match change {
             Change::Create { entry, dir, mode } => {
-                if self.lookup(&entry)?.is_some() {
-                    return Err(libc::EEXIST);
-                }
-                let ino = self.nodes.len() as u64 + 1;
-                if ino > INODES {
-                    return Err(libc::ENOSPC);
-                }
-                self.nodes
-                    .insert(ino, Node::new(ino, entry.parent, dir, mode, now));
-                self.attach(entry, ino, now);
-                Ok(Reply::Attr(self.nodes[&ino].attr()))
+                let kind = if dir {
+                    NodeKind::Directory
+                } else {
+                    NodeKind::File
+                };
+                self.create(entry, kind, mode, now)
+            }
+            Change::Symlink { entry, target } => {
+                path::check_target(&target)?;
+                self.create(entry, NodeKind::Symlink(target), 0o777, now)
             }
             Change::Link { ino, entry } => {
                 let source = self.node(ino)?;
@@ -390,7 +475,7 @@ impl Tree {
                     // Retained open inodes cannot be brought back by a stale lookup.
                     return Err(libc::ENOENT);
                 }
-                if source.dir {
+                if source.is_dir() {
                     return Err(libc::EPERM);
                 }
                 if self.lookup(&entry)?.is_some() {
@@ -424,9 +509,7 @@ impl Tree {
                 length,
             } => {
                 let n = self.nodes.get_mut(&ino).ok_or(libc::ENOENT)?;
-                if n.dir {
-                    return Err(libc::EISDIR);
-                }
+                n.check_file()?;
                 if length == 0 {
                     return Err(libc::EINVAL);
                 }
@@ -451,6 +534,9 @@ impl Tree {
                 }
                 let n = self.nodes.get_mut(&ino).ok_or(libc::ENOENT)?;
                 if let Some(mode) = mode {
+                    if matches!(n.kind, NodeKind::Symlink(_)) {
+                        return Err(libc::EOPNOTSUPP);
+                    }
                     n.mode = mode & 0o777;
                 }
                 if let Some(time) = mtime {
@@ -476,7 +562,7 @@ impl Tree {
                 if target == Some(ino) {
                     return Ok(Reply::Done);
                 }
-                let dir = self.nodes[&ino].dir;
+                let dir = self.nodes[&ino].is_dir();
                 let mut ancestor = to.parent;
                 while ancestor != ROOT {
                     if ancestor == ino {
@@ -496,14 +582,30 @@ impl Tree {
 }
 
 #[test]
+fn checkpoint_rejects_malformed_symlink_inodes() {
+    let mut link = Node::new(2, ROOT, NodeKind::Symlink(vec![b'f']), 0o777, 1);
+    assert!(link.valid_data());
+    link.kind = NodeKind::Symlink(vec![0]);
+    assert!(!link.valid_data());
+    link.kind = NodeKind::Symlink(b"ok".to_vec());
+    assert!(!link.valid_data()); // Wrong size.
+    link.size = 2;
+    link.mode = 0o644;
+    assert!(!link.valid_data());
+    link.mode = 0o777;
+    link.data.write(0, b"x");
+    assert!(!link.valid_data());
+}
+
+#[test]
 fn checkpoint_rejects_wrong_link_counts_and_directory_aliases() {
     let mut tree = Tree::new();
     let entry = |name: u8| Entry {
         parent: ROOT,
         name: vec![name],
     };
-    for (ino, dir) in [(2, false), (3, true)] {
-        tree.nodes.insert(ino, Node::new(ino, ROOT, dir, 0o700, 1));
+    for (ino, kind) in [(2, NodeKind::File), (3, NodeKind::Directory)] {
+        tree.nodes.insert(ino, Node::new(ino, ROOT, kind, 0o700, 1));
         tree.attach(entry(ino as u8), ino, 1);
     }
     assert!(tree.valid());

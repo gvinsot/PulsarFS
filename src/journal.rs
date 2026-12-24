@@ -28,8 +28,8 @@ struct Record {
 pub struct Volume {
     dir: PathBuf,
     lock: File,
-    header: String,
-    checkpoint: Option<(u64, Digest)>,
+    identity: String,
+    checkpoint: Option<checkpoint::Checkpoint>,
     history: Vec<Digest>,
     tree: Tree,
     poisoned: bool,
@@ -66,7 +66,8 @@ impl Volume {
             return Err(invalid("volume must be private (0700)"));
         }
         let marker = dir.join("format");
-        let format = format!("PulsarFS/1 {pair} {role}\n");
+        let identity = format!("{pair} {role}\n");
+        let format = format!("PulsarFS/1 {identity}");
         if fresh {
             let mut file = File::create_new(&marker)?;
             file.write_all(format.as_bytes())?;
@@ -78,7 +79,7 @@ impl Volume {
         let mut volume = Self {
             dir: dir.into(),
             lock,
-            header: format!("PulsarFS/2 {pair} {role}\n"),
+            identity,
             checkpoint: None,
             history: vec![*blake3::hash(format!("PulsarFS/1 {pair}").as_bytes()).as_bytes()],
             tree: Tree::new(),

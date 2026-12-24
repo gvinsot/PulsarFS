@@ -1,6 +1,8 @@
 //! Thin Linux FUSE adapter. Keep page, name and attribute caches out of the
 //! coherence protocol until we have cross-mount invalidations.
-use crate::fs::{Attr, BLOCK_SIZE, CAPACITY, Change, Entry, INODES, Reply, Request as Op, Seek};
+use crate::fs::{
+    Attr, BLOCK_SIZE, CAPACITY, Change, Entry, INODES, Kind, Reply, Request as Op, Seek,
+};
 use crate::{rpc, service::timestamp};
 use fuser::*;
 use std::ffi::OsStr;
@@ -48,11 +50,11 @@ fn entry(parent: INodeNo, name: &OsStr) -> Entry {
     }
 }
 
-fn kind(dir: bool) -> FileType {
-    if dir {
-        FileType::Directory
-    } else {
-        FileType::RegularFile
+fn file_type(kind: Kind) -> FileType {
+    match kind {
+        Kind::Directory => FileType::Directory,
+        Kind::File => FileType::RegularFile,
+        Kind::Symlink => FileType::Symlink,
     }
 }
 
@@ -66,7 +68,7 @@ impl Mount {
             ino,
             size,
             blocks,
-            dir,
+            kind,
             mode,
             mtime,
             links,
@@ -79,7 +81,7 @@ impl Mount {
             ino: INodeNo(ino),
             size,
             blocks,
-            kind: kind(dir),
+            kind: file_type(kind),
             perm: mode,
             nlink: links,
             uid: self.uid,
@@ -150,6 +152,31 @@ impl Filesystem for Mount {
 
     fn lookup(&self, _: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
         self.respond_entry(Op::Lookup(entry(parent, name)), reply);
+    }
+
+    fn symlink(
+        &self,
+        _: &Request,
+        parent: INodeNo,
+        name: &OsStr,
+        target: &Path,
+        _: Owner,
+        _: &[SecurityContext<'_>],
+        reply: ReplyEntry,
+    ) {
+        let change = Change::Symlink {
+            entry: entry(parent, name),
+            target: target.as_os_str().as_bytes().to_vec(),
+        };
+        self.respond_entry(Op::Change(change), reply);
+    }
+
+    fn readlink(&self, _: &Request, ino: INodeNo, reply: ReplyData) {
+        match self.call(Op::Readlink(ino.0)) {
+            Ok(Reply::Data(target)) => reply.data(&target),
+            Err(e) => reply.error(e),
+            _ => reply.error(Errno::EIO),
+        }
     }
 
     fn link(
@@ -259,6 +286,7 @@ impl Filesystem for Mount {
     fn open(&self, _: &Request, ino: INodeNo, _: OpenFlags, _: bool, reply: ReplyOpen) {
         match self.attr(Op::Stat(ino.0)) {
             Ok(a) if a.kind == FileType::Directory => reply.error(Errno::EISDIR),
+            Ok(a) if a.kind == FileType::Symlink => reply.error(Errno::ELOOP),
             Ok(_) => reply.opened(FileHandle(ino.0), DIRECT),
             Err(e) => reply.error(e),
         }
@@ -274,11 +302,11 @@ impl Filesystem for Mount {
     ) {
         match self.call(Op::List(ino.0)) {
             Ok(Reply::Entries(entries)) => {
-                for (i, (name, id, dir)) in entries.iter().enumerate().skip(offset as usize) {
+                for (i, (name, id, kind)) in entries.iter().enumerate().skip(offset as usize) {
                     if reply.add(
                         INodeNo(*id),
                         i as u64 + 1,
-                        kind(*dir),
+                        file_type(*kind),
                         OsStr::from_bytes(name),
                     ) {
                         break;

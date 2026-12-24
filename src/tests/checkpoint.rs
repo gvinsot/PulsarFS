@@ -1,6 +1,53 @@
 use super::*;
 
 #[test]
+fn first_symlink_upgrades_only_the_checkpoint_that_contains_it() {
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path().join("v");
+    let open = || Volume::open(&dir, "test", "primary");
+    let marker = dir.join("format");
+    let mut v = open().unwrap();
+    commit(&mut v, create(ROOT, b"f", false));
+    v.compact().unwrap();
+    let old = v.image().unwrap();
+    assert!(
+        fs::read(&marker)
+            .unwrap()
+            .starts_with(b"PulsarFS/2 test primary\n")
+    );
+    commit(
+        &mut v,
+        Change::Symlink {
+            entry: entry(ROOT, b"s"),
+            target: b"./\xff".to_vec(),
+        },
+    );
+    drop(v);
+
+    let mut v = open().unwrap();
+    assert_eq!(v.image().unwrap(), old);
+    assert_eq!(data(v.query(Request::Readlink(3)).unwrap()), b"./\xff");
+    v.compact().unwrap();
+    let image = v.image().unwrap();
+    assert!(
+        fs::read(&marker)
+            .unwrap()
+            .starts_with(b"PulsarFS/3 test primary\n")
+    );
+    drop(v);
+    assert_eq!(
+        data(open().unwrap().query(Request::Readlink(3)).unwrap()),
+        b"./\xff"
+    );
+    fs::write(
+        &marker,
+        [b"PulsarFS/2 test primary\n".as_slice(), &image].concat(),
+    )
+    .unwrap();
+    assert!(open().is_err(), "symbolic link in a version 2 checkpoint");
+}
+
+#[test]
 fn checkpoint_preserves_open_inodes_sparse_blocks_metadata_and_quota() {
     let tmp = tempdir().unwrap();
     let dir = tmp.path().join("v");
@@ -56,7 +103,7 @@ fn checkpoint_preserves_open_inodes_sparse_blocks_metadata_and_quota() {
         v.query(Request::Lookup(entry(ROOT, b"\xff"))),
         Ok(Reply::Attr(Attr {
             ino: 3,
-            dir: true,
+            kind: crate::fs::Kind::Directory,
             ..
         }))
     ));

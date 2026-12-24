@@ -1,5 +1,6 @@
 mod checkpoint;
 mod links;
+mod symlinks;
 
 use crate::fs::{
     Attr, BLOCK_SIZE, CAPACITY, Change, Entry, MAX_IO, ROOT, Reply, Request, Seek, Tree,
@@ -378,7 +379,12 @@ fn missing_and_lost_ack_recover_without_duplicate_append() {
 
 #[test]
 fn framing_rejects_oversize_bad_version_and_trailing_bytes() {
-    for header in [b"PFS3\xff\xff\xff\xff", b"PFS2\0\0\0\0", b"PFS1\0\0\0\0"] {
+    for header in [
+        b"PFS4\xff\xff\xff\xff",
+        b"PFS3\0\0\0\0",
+        b"PFS2\0\0\0\0",
+        b"PFS1\0\0\0\0",
+    ] {
         let (mut client, server) = UnixStream::pair().unwrap();
         client.write_all(header).unwrap();
         assert!(rpc::receive(&server).is_err());
