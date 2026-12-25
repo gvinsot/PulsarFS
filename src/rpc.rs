@@ -9,9 +9,8 @@ use std::time::Duration;
 
 pub const MAX_FRAME: usize = 2 * 1024 * 1024;
 pub const MAINTENANCE_TIMEOUT: u64 = 120;
-// Reject older replicas before the primary publishes a symbolic link record
-// that the peer cannot replay.
-const MAGIC: &[u8; 4] = b"PFS4";
+// Reject older replicas before publishing records they cannot replay.
+const MAGIC: &[u8; 4] = b"PFS5";
 
 pub fn invalid(reason: impl ToString) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, reason.to_string())

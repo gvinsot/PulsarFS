@@ -2,14 +2,17 @@
 //! can never be mistaken for an empty journal. The role stays in the header.
 //! The body is identical on both nodes and includes all historical digests
 //! for checking a restored replica before sending it any file contents.
-//! Both checkpoint formats store checksum || postcard(history, tree).
+//! Versions 2 and 3 store checksum || postcard(history, tree).
 //! PulsarFS/3 extends the old file/directory flag with a symbolic link tag
-//! and target. Trees without symbolic links retain the PulsarFS/2 layout.
+//! and target. PulsarFS/4 prefixes the body with a zero byte (impossible
+//! for a nonempty history) and the number of retired inodes. This also
+//! identifies the format during transfer, which omits the role header.
 use super::{Digest, Volume, checksum};
 use crate::fs::Tree;
 use crate::rpc::{decode, invalid};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
+use std::num::NonZeroU64;
 
 // 64 MiB logical data, partial blocks, inode metadata and digest history.
 // Bound both disk reads and aggregate network transfers, independent of framing.
@@ -27,7 +30,13 @@ impl Volume {
     }
 
     fn checkpoint(&self, seq: u64, digest: Digest, tree: &Tree) -> Checkpoint {
-        let version = if tree.has_symlinks() { 3 } else { 2 };
+        let version = if tree.retired != 0 {
+            4
+        } else if tree.has_symlinks() {
+            3
+        } else {
+            2
+        };
         Checkpoint {
             seq,
             digest,
@@ -81,11 +90,18 @@ impl Volume {
 
     fn decode_image(&self, image: &[u8]) -> io::Result<(Digest, Vec<Digest>, Tree)> {
         let digest = self.verify_image(image)?;
-        let (history, tree): (Vec<Digest>, Tree) = decode(&image[32..])?;
+        let body = &image[32..];
+        let (history, tree): (Vec<Digest>, Tree) = if let Some(rest) = body.strip_prefix(&[0]) {
+            let (retired, history, mut tree): (NonZeroU64, _, Tree) = decode(rest)?;
+            tree.retired = retired.get();
+            (history, tree)
+        } else {
+            decode(body)?
+        };
         if history.len() <= self.history.len() || !history.starts_with(&self.history) {
             return Err(invalid("checkpoint does not extend local history"));
         }
-        if !tree.valid() {
+        if !tree.valid_successor(&self.tree, (history.len() - self.history.len()) as u64) {
             return Err(invalid("invalid checkpoint tree"));
         }
         Ok((digest, history, tree))
@@ -149,6 +165,10 @@ impl Volume {
             return Err(invalid("oversized checkpoint"));
         }
         let mut image = vec![0; 32];
+        if self.tree.retired != 0 {
+            image.push(0);
+            postcard::to_io(&self.tree.retired, &mut image).map_err(invalid)?;
+        }
         postcard::to_io(&(&self.history, &self.tree), &mut image).map_err(invalid)?;
         if image.len() > MAX_CHECKPOINT {
             return Err(invalid("oversized checkpoint"));

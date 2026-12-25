@@ -1,7 +1,8 @@
 //! End-to-end tests use separate, abruptly stopped processes and real volumes.
 //! No /dev/fuse, privilege or network access required.
 use std::fs;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::Barrier;
@@ -41,6 +42,14 @@ fn replica(root: &Path) -> Server {
 
 fn primary(root: &Path) -> Server {
     start(root, &["primary", "a", "lab", "b/replica.sock"])
+}
+
+fn reclaim(root: &Path, dir: &str, peer: &str) -> Output {
+    Command::new(BIN)
+        .current_dir(root)
+        .args(["reclaim", dir, "lab", peer])
+        .output()
+        .unwrap()
 }
 
 fn run(root: &Path, args: &[&str]) -> Output {
@@ -337,6 +346,113 @@ fn symbolic_links_survive_replay_and_checkpoint_transfer() {
     assert_eq!(ok(root, &["ls", "/"]), b"docs\nnote\n");
     assert_eq!(ok(root, &["readlink", "docs/alias"]), b"../note\n");
     assert_eq!(ok(root, &["cat", "note"]), b"shared");
+}
+
+#[test]
+fn reclaim_requires_exclusive_access_and_a_matching_replica() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let b = replica(root);
+    let a = primary(root);
+    ok(root, &["create", "f"]);
+    ok(root, &["rm", "f"]);
+    let before = logs(root, "a");
+    let active = reclaim(root, "a", "b/replica.sock");
+    assert!(!active.status.success());
+    assert!(String::from_utf8_lossy(&active.stderr).contains("volume already in use"));
+    assert!(!reclaim(root, "typo", "b/replica.sock").status.success());
+    assert!(!root.join("typo").exists());
+    // A client cannot bypass the lock with a raw PFS5 request. Postcard
+    // tags 0 and 8 encode Request::Change(Change::Reclaim).
+    let mut client = UnixStream::connect(root.join("a/api.sock")).unwrap();
+    client.write_all(b"PFS5\0\0\0\x02\0\x08").unwrap();
+    let mut response = Vec::new();
+    client.read_to_end(&mut response).unwrap();
+    let error = postcard::to_stdvec(&Err::<(), _>(libc::EPERM)).unwrap();
+    assert_eq!(response.strip_prefix(b"PFS5\0\0\0\x02").unwrap(), error);
+    drop(a);
+    drop(b);
+    assert!(!reclaim(root, "a", "b/replica.sock").status.success());
+    let _wrong = start(root, &["replica", "c", "other"]);
+    assert!(!reclaim(root, "a", "c/replica.sock").status.success());
+    assert_eq!(logs(root, "a"), before);
+    assert_eq!(logs(root, "b"), before);
+    assert!(logs(root, "c").is_empty());
+}
+
+#[test]
+fn reclaim_survives_replay_retry_and_checkpoint_transfer() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let reclaim = || {
+        let out = reclaim(root, "a", "b/replica.sock");
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out.stdout
+    };
+    let b = replica(root);
+    let a = primary(root);
+    ok(root, &["create", "live"]);
+    ok(root, &["append", "live", "data"]);
+    ok(root, &["ln", "live", "alias"]);
+    ok(root, &["symlink", "alias", "link"]);
+    ok(root, &["create", "old"]);
+    ok(root, &["truncate", "old", "67108855"]);
+    ok(root, &["rm", "old"]);
+    ok(root, &["compact"]);
+    assert_eq!(
+        ok(root, &["quota"]),
+        b"bytes=67108864 inodes=4 unlinked_bytes=67108855 unlinked_inodes=1\n"
+    );
+    assert!(!run(root, &["append", "live", "!"]).status.success());
+    let old_marker = fs::read(root.join("b/format")).unwrap();
+    drop(a);
+    assert_eq!(reclaim(), b"reclaimed_bytes=67108855 reclaimed_inodes=1\n");
+    assert_eq!(logs(root, "a").len(), 1);
+    assert_eq!(logs(root, "a"), logs(root, "b"));
+    drop(b);
+
+    // Retry with only the primary's copy of the reclamation record.
+    fs::remove_file(root.join("b/0000000000000008.log")).unwrap();
+    let b = replica(root);
+    assert_eq!(reclaim(), b"reclaimed_bytes=0 reclaimed_inodes=0\n");
+    assert_eq!(logs(root, "a").len(), 1);
+    assert_eq!(logs(root, "a"), logs(root, "b"));
+    let a = primary(root);
+    assert_eq!(
+        ok(root, &["quota"]),
+        b"bytes=9 inodes=3 unlinked_bytes=0 unlinked_inodes=0\n"
+    );
+    ok(root, &["compact"]);
+    assert!(
+        fs::read(root.join("a/format"))
+            .unwrap()
+            .starts_with(b"PulsarFS/4 ")
+    );
+    drop(a);
+    drop(b);
+
+    // Restore B to the checkpoint with the unlinked file. Even though the
+    // highest inode disappeared, both allocators must skip its number.
+    fs::write(root.join("b/format"), old_marker).unwrap();
+    let _b = replica(root);
+    let _a = primary(root);
+    ok(root, &["create", "next"]);
+    assert_eq!(ok(root, &["stat", "next", "ino"]), b"5\n");
+    ok(root, &["append", "next", "ok"]);
+    ok(root, &["append", "link", "!"]);
+    assert_eq!(ok(root, &["cat", "live"]), b"data!");
+    assert_eq!(ok(root, &["stat", "alias", "links"]), b"2\n");
+    ok(root, &["compact"]);
+    let a = fs::read(root.join("a/format")).unwrap();
+    let b = fs::read(root.join("b/format")).unwrap();
+    assert_eq!(
+        a.strip_prefix(b"PulsarFS/4 lab primary\n").unwrap(),
+        b.strip_prefix(b"PulsarFS/4 lab replica\n").unwrap()
+    );
 }
 
 #[test]

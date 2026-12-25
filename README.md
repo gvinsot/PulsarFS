@@ -114,7 +114,8 @@ hard link to a directory.
 The volume can hold up to 2,048 additional file names across all directories.
 Each file counts only once toward the inode and data limits. Removing one
 of several names frees a name slot. After you remove the last name, open
-file descriptors still work and the inode still counts against the quota.
+file descriptors still work and the inode still counts against the quota
+until you [reclaim it during maintenance](#reclaim-deleted-files).
 
 ### Symbolic links
 
@@ -359,21 +360,61 @@ old mount point and remove the stale plugin socket.
 
 Stop the clients, unmount the file systems and stop both services before
 you replace the executable files. Use the same version on both computers,
-including the Docker drivers. The socket protocol (`PFS4`) rejects
+including the Docker drivers. The socket protocol (`PFS5`) rejects
 earlier versions before the primary records a change that an older
 replica cannot process.
 
 This version can read existing journals and checkpoints without conversion.
-After you create a symbolic link, older versions cannot replay its record
-or load a checkpoint that contains it (`PulsarFS/3`). This also applies
-after you remove the link because the checkpoint keeps deleted inodes.
-Volumes that have never had symbolic links keep the `PulsarFS/2` checkpoint format.
+After the first `reclaim` that frees an inode, older versions cannot replay
+its journal record or read subsequent checkpoints (`PulsarFS/4`).
+Until then, checkpoints keep the `PulsarFS/2` format for volumes without
+symbolic links and `PulsarFS/3` for volumes with symbolic links, including
+deleted links. Versions without symbolic links cannot replay a symbolic
+link record or read a `PulsarFS/3` checkpoint.
 Versions without hole punching cannot replay a hole punch record.
 Versions without hard links cannot replay a link record or load a
 checkpoint that contains multiple names for one file.
 Versions without checkpoint support cannot open a volume after the first
 compaction of a nonempty journal. **To keep the option to return to an
 older version, back up both volume directories while the services are stopped.**
+
+### Reclaim deleted files
+
+Run `pulsarfs quota "$api"` while both services are online. For example,
+after you create a 5-byte file on an empty volume and remove its last name,
+the command shows the following values.
+
+```text
+bytes=5 inodes=2 unlinked_bytes=5 unlinked_inodes=1
+```
+
+The totals include the root directory and all deleted inodes. The last two
+values show how much logical space you can recover. They include files
+replaced by a rename, deleted directories and deleted symbolic links.
+Files with at least one name stay on the volume.
+
+**Close all files and unmount every client on both computers before you
+reclaim space.** Stop containers and Docker drivers that use the volume.
+The primary cannot tell whether a disconnected mount still has an open
+file. After reclamation, a descriptor for a deleted file loses access to
+that file. PulsarFS never assigns its inode number to another file.
+
+1. Stop the primary on A. Keep the replica on B and the SSH tunnel running.
+2. On A, use the same arguments as for `primary`. For the local test, run
+   `pulsarfs reclaim "$lab/a" test "$lab/b/replica.sock"`.
+3. Restart the primary and run `pulsarfs quota "$api"` to check the totals.
+   Then start the mounts, drivers and applications again.
+
+The command takes the primary volume lock and synchronizes the replica.
+It records the deletion of all unlinked inodes as one change on both
+computers. The output shows the bytes and inodes freed by this run.
+If the connection fails, restore it and repeat the command before restarting
+the primary. A retry can report zero if the first attempt already recorded
+the change on A.
+
+Reclamation frees logical quota. Earlier journal records and checkpoints
+can still occupy disk space. To remove them, [compact the journals](#compact-the-journals)
+after you restart the primary.
 
 ### Compact the journals
 
@@ -465,8 +506,8 @@ sh tests/fuse.sh target/release/pulsarfs
 The Rust tests include concurrent access, a missing acknowledgment, and a
 restart of the two services.
 They also include hard links, symbolic links, path traversal limits, sparse
-files, journal corruption, interrupted compaction and recovery of B from
-a backup older than the checkpoint on A.
+files, quota reclamation, journal corruption, interrupted compaction and
+recovery of B from a backup older than the checkpoint on A.
 The last command uses two temporary mounts. It requires FUSE
 and `fallocate` from util-linux. If Python 3 is available, the test also
 checks `SEEK_DATA` and `SEEK_HOLE` on a mount.
@@ -489,7 +530,8 @@ PulsarFS keeps the directory tree and all allocated data blocks in memory.
 Each change adds a file to the journal on disk until you run
 [`pulsarfs compact`](#compact-the-journals).
 Open file descriptors give access to deleted inodes.
-These inodes count against the quota before and after a restart.
+These inodes count against the quota before and after a restart until
+you [reclaim them during maintenance](#reclaim-deleted-files).
 
 The next storage changes are to keep blocks on disk and to limit the size
 of the digest history.

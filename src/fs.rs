@@ -73,6 +73,8 @@ pub enum Change {
         entry: Entry,
         target: Vec<u8>,
     },
+    // Only the offline maintenance command can originate this record.
+    Reclaim,
 }
 
 #[derive(Debug, Copy, Clone, Serialize, Deserialize)]
@@ -93,6 +95,7 @@ pub enum Request {
     Compact,
     Readlink(u64),
     Resolve { path: Vec<u8>, follow: bool },
+    Quota,
 }
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -118,9 +121,18 @@ pub enum Reply {
     Attr(Attr),
     Entries(Vec<(Vec<u8>, u64, Kind)>),
     Data(Vec<u8>),
-    Usage { bytes: u64, inodes: u64 },
+    Usage {
+        bytes: u64,
+        inodes: u64,
+    },
     Done,
     Offset(u64),
+    Quota {
+        bytes: u64,
+        inodes: u64,
+        unlinked_bytes: u64,
+        unlinked_inodes: u64,
+    },
 }
 
 // Postcard encodes the first two tags as 0 and 1, exactly like the old
@@ -141,7 +153,8 @@ struct Node {
     mtime: u64,
     links: u32,
     // Only directories have a unique parent. For other inodes this field
-    // records the last attachment and is never used for path traversal.
+    // records the last attachment (or ROOT after reclamation) and is never
+    // used for path traversal.
     parent: u64,
     children: BTreeMap<Vec<u8>, u64>,
     data: Blocks,
@@ -218,10 +231,12 @@ impl Node {
 
 #[derive(Serialize, Deserialize)]
 pub struct Tree {
-    // Inodes are never reused. Keeping unlinked inodes alive preserves open
-    // descriptors across mounts, at the cost of counting them against quota.
     nodes: BTreeMap<u64, Node>,
     bytes: u64,
+    // Preserve the allocator high-water mark even if the newest file is
+    // reclaimed. Checkpoints store this separately to keep the v2/v3 layout.
+    #[serde(skip)]
+    pub(crate) retired: u64,
 }
 
 impl Tree {
@@ -229,6 +244,7 @@ impl Tree {
         Self {
             nodes: BTreeMap::from([(ROOT, Node::new(ROOT, ROOT, NodeKind::Directory, 0o700, 0))]),
             bytes: 0,
+            retired: 0,
         }
     }
 
@@ -236,6 +252,53 @@ impl Tree {
         self.nodes
             .values()
             .any(|n| matches!(n.kind, NodeKind::Symlink(_)))
+    }
+
+    fn issued(&self) -> Option<u64> {
+        self.retired.checked_add(self.nodes.len() as u64)
+    }
+
+    /// A replay can only advance the allocator, by at most one new inode
+    /// per record. This check also applies when loading from the empty tree.
+    pub fn valid_successor(&self, previous: &Self, records: u64) -> bool {
+        let (Some(issued), Some(before)) = (self.issued(), previous.issued()) else {
+            return false;
+        };
+        self.retired >= previous.retired
+            && issued >= before
+            && issued - before <= records
+            && self.valid()
+    }
+
+    fn quota(&self) -> Reply {
+        let mut unlinked_bytes = 0;
+        let mut unlinked_inodes = 0;
+        for node in self.nodes.values().filter(|n| n.links == 0) {
+            unlinked_bytes += node.size;
+            unlinked_inodes += 1;
+        }
+        Reply::Quota {
+            bytes: self.bytes,
+            inodes: self.nodes.len() as u64,
+            unlinked_bytes,
+            unlinked_inodes,
+        }
+    }
+
+    fn reclaim(&mut self) {
+        self.nodes.retain(|_, node| {
+            if node.links == 0 {
+                self.bytes -= node.size;
+                self.retired += 1;
+                return false;
+            }
+            // A surviving hard link's last attachment may have been in a
+            // directory that is itself being reclaimed.
+            if !node.is_dir() {
+                node.parent = ROOT;
+            }
+            true
+        });
     }
 
     // Derive the budget from the bounded inode table on link creation.
@@ -251,6 +314,9 @@ impl Tree {
     /// Check the invariants normally enforced by apply() before accepting a
     /// checkpoint. Walk from the root iteratively, even for very deep trees.
     pub fn valid(&self) -> bool {
+        let Some(issued) = self.issued() else {
+            return false;
+        };
         if self.nodes.is_empty()
             || self.nodes.len() as u64 > INODES
             || self.extra_links() > EXTRA_LINKS
@@ -290,8 +356,9 @@ impl Tree {
             }
         }
         let mut bytes = 0;
-        for (expected, (&ino, node)) in (ROOT..).zip(&self.nodes) {
-            if ino != expected
+        for (&ino, node) in &self.nodes {
+            // Without retired inodes this still requires consecutive IDs.
+            if !(ROOT..=issued).contains(&ino)
                 || node.ino != ino
                 || node.mode > 0o777
                 || (ino == ROOT && node.parent != ROOT)
@@ -386,6 +453,7 @@ impl Tree {
                 bytes: self.bytes,
                 inodes: self.nodes.len() as u64,
             }),
+            Request::Quota => Ok(self.quota()),
             Request::Change(_) | Request::Compact => Err(libc::EINVAL),
         }
     }
@@ -443,9 +511,12 @@ impl Tree {
         if self.lookup(&entry)?.is_some() {
             return Err(libc::EEXIST);
         }
-        let ino = self.nodes.len() as u64 + 1;
+        let ino = self
+            .issued()
+            .and_then(|n| n.checked_add(1))
+            .ok_or(libc::ENOSPC)?;
         let node = Node::new(ino, entry.parent, kind, mode, now);
-        if ino > INODES || node.size > CAPACITY - self.bytes {
+        if self.nodes.len() as u64 >= INODES || node.size > CAPACITY - self.bytes {
             return Err(libc::ENOSPC);
         }
         self.bytes += node.size;
@@ -457,6 +528,10 @@ impl Tree {
     /// Check all fallible preconditions before changing the tree.
     pub fn apply(&mut self, change: Change, now: u64) -> Result<Reply> {
         match change {
+            Change::Reclaim => {
+                self.reclaim();
+                Ok(Reply::Done)
+            }
             Change::Create { entry, dir, mode } => {
                 let kind = if dir {
                     NodeKind::Directory

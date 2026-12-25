@@ -44,6 +44,16 @@ fn checksum(previous: &Digest, bytes: &[u8]) -> Digest {
 
 impl Volume {
     pub fn open(dir: &Path, pair: &str, role: &str) -> io::Result<Self> {
+        Self::open_inner(dir, pair, role, true)
+    }
+
+    /// Take the same exclusive lock as the service. A typo in a maintenance
+    /// command must never initialize a new volume.
+    pub fn open_existing_primary(dir: &Path, pair: &str) -> io::Result<Self> {
+        Self::open_inner(dir, pair, "primary", false)
+    }
+
+    fn open_inner(dir: &Path, pair: &str, role: &str, create: bool) -> io::Result<Self> {
         if pair.is_empty()
             || pair.len() > 64
             || !pair
@@ -52,16 +62,23 @@ impl Volume {
         {
             return Err(invalid("invalid pair identifier"));
         }
-        let fresh = match fs::DirBuilder::new().mode(0o700).create(dir) {
-            Ok(()) => true,
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => false,
-            Err(e) => return Err(e),
-        };
+        let fresh = create
+            && match fs::DirBuilder::new().mode(0o700).create(dir) {
+                Ok(()) => true,
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => false,
+                Err(e) => return Err(e),
+            };
         let lock = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
             .open(dir)?;
-        lock.try_lock().map_err(io::Error::from)?;
+        lock.try_lock().map_err(|e| match e {
+            fs::TryLockError::WouldBlock => io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "volume already in use, stop the service before maintenance",
+            ),
+            fs::TryLockError::Error(e) => e,
+        })?;
         if lock.metadata()?.permissions().mode() & 0o077 != 0 {
             return Err(invalid("volume must be private (0700)"));
         }

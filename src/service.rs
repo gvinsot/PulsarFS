@@ -13,9 +13,10 @@ use std::time::SystemTime;
 
 const HELP: &str = "pulsarfs replica DIR PAIR
 pulsarfs primary DIR PAIR REPLICA_SOCKET
+pulsarfs reclaim DIR PAIR REPLICA_SOCKET  (unmount all clients and stop primary first)
 pulsarfs mount API_SOCKET MOUNTPOINT
 pulsarfs docker API_SOCKET MOUNTPOINT [PLUGIN_SOCKET]
-pulsarfs (sync|compact) API_SOCKET
+pulsarfs (sync|quota|compact) API_SOCKET
 pulsarfs (create|mkdir|ls|cat|rm|rmdir) API_SOCKET PATH
 pulsarfs stat API_SOCKET PATH [ino|links]
 pulsarfs ln API_SOCKET EXISTING NEW
@@ -162,9 +163,13 @@ fn serve(dir: &Path, pair: &str, peer: Option<&Path>) -> io::Result<()> {
             match peer {
                 None => replica(volume, &stream),
                 Some(peer) => {
-                    let request = decode(&receive(&stream)?)?;
-                    let result = execute(volume, peer, request)
-                        .map_err(|e| e.raw_os_error().unwrap_or(libc::EIO));
+                    let result = match decode(&receive(&stream)?)? {
+                        // Only the standalone command may originate this
+                        // record, never a request from a running mount.
+                        Request::Change(Change::Reclaim) => Err(libc::EPERM),
+                        request => execute(volume, peer, request)
+                            .map_err(|e| e.raw_os_error().unwrap_or(libc::EIO)),
+                    };
                     send(&stream, &encode(&result)?)
                 }
             }
@@ -175,6 +180,30 @@ fn serve(dir: &Path, pair: &str, peer: Option<&Path>) -> io::Result<()> {
         volume.head()?;
     }
     Ok(())
+}
+
+fn reclaim(dir: &Path, pair: &str, replica: &Path) -> io::Result<()> {
+    let mut volume = Volume::open_existing_primary(dir, pair)?;
+    let Reply::Quota {
+        unlinked_bytes,
+        unlinked_inodes,
+        ..
+    } = volume.query(Request::Quota)?
+    else {
+        return Err(invalid("expected quota"));
+    };
+    // A previous attempt may have published the record locally but lost
+    // the replica's ACK. A no-op retry still completes synchronization.
+    let request = if unlinked_inodes == 0 {
+        Request::Sync
+    } else {
+        Request::Change(Change::Reclaim)
+    };
+    execute(&mut volume, replica, request)?;
+    writeln!(
+        io::stdout(),
+        "reclaimed_bytes={unlinked_bytes} reclaimed_inodes={unlinked_inodes}"
+    )
 }
 
 fn text(input: &OsStr) -> io::Result<&str> {
@@ -245,6 +274,7 @@ pub fn run(args: Vec<OsString>) -> io::Result<()> {
     let change = match (cmd, rest) {
         ("primary", [pair, peer]) => return serve(socket, text(pair)?, Some(Path::new(peer))),
         ("replica", [pair]) => return serve(socket, text(pair)?, None),
+        ("reclaim", [pair, peer]) => return reclaim(socket, text(pair)?, Path::new(peer)),
         ("mount", [dir]) => return crate::mount::session(socket, Path::new(dir))?.run(),
         ("docker", [dir] | [dir, _]) => {
             let plugin = rest
@@ -253,6 +283,21 @@ pub fn run(args: Vec<OsString>) -> io::Result<()> {
             return crate::docker::serve(socket, Path::new(dir), plugin);
         }
         ("sync", []) => return call(socket, Request::Sync).map(|_| ()),
+        ("quota", []) => {
+            let Reply::Quota {
+                bytes,
+                inodes,
+                unlinked_bytes,
+                unlinked_inodes,
+            } = call(socket, Request::Quota)?
+            else {
+                return Err(invalid("expected quota"));
+            };
+            return writeln!(
+                io::stdout(),
+                "bytes={bytes} inodes={inodes} unlinked_bytes={unlinked_bytes} unlinked_inodes={unlinked_inodes}"
+            );
+        }
         ("compact", []) => return call(socket, Request::Compact).map(|_| ()),
         ("cat", [path]) => return cat(socket, resolve(socket, path.as_bytes())?),
         ("readlink", [path]) => {
