@@ -6,6 +6,7 @@ pub use blocks::BLOCK_SIZE;
 use blocks::Blocks;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::num::NonZeroU64;
 
 pub const ROOT: u64 = 1;
 pub const MAX_IO: usize = 1024 * 1024;
@@ -92,10 +93,11 @@ pub enum Request {
     Read { ino: u64, offset: u64, size: u32 },
     Sync,
     Seek { ino: u64, offset: u64, whence: Seek },
-    Compact,
+    Compact(Option<NonZeroU64>),
     Readlink(u64),
     Resolve { path: Vec<u8>, follow: bool },
     Quota,
+    History,
 }
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -132,6 +134,11 @@ pub enum Reply {
         inodes: u64,
         unlinked_bytes: u64,
         unlinked_inodes: u64,
+    },
+    History {
+        seq: u64,
+        checkpoint: u64,
+        first_digest: u64,
     },
 }
 
@@ -454,7 +461,7 @@ impl Tree {
                 inodes: self.nodes.len() as u64,
             }),
             Request::Quota => Ok(self.quota()),
-            Request::Change(_) | Request::Compact => Err(libc::EINVAL),
+            Request::Change(_) | Request::Compact(_) | Request::History => Err(libc::EINVAL),
         }
     }
 

@@ -381,7 +381,8 @@ fn missing_and_lost_ack_recover_without_duplicate_append() {
 #[test]
 fn framing_rejects_oversize_bad_version_and_trailing_bytes() {
     for header in [
-        b"PFS5\xff\xff\xff\xff",
+        b"PFS6\xff\xff\xff\xff",
+        b"PFS5\0\0\0\0",
         b"PFS4\0\0\0\0",
         b"PFS3\0\0\0\0",
         b"PFS2\0\0\0\0",

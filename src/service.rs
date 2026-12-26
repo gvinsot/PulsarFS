@@ -5,6 +5,7 @@ use crate::rpc::{
 };
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Write};
+use std::num::NonZeroU64;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::FileTypeExt;
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -16,7 +17,8 @@ pulsarfs primary DIR PAIR REPLICA_SOCKET
 pulsarfs reclaim DIR PAIR REPLICA_SOCKET  (unmount all clients and stop primary first)
 pulsarfs mount API_SOCKET MOUNTPOINT
 pulsarfs docker API_SOCKET MOUNTPOINT [PLUGIN_SOCKET]
-pulsarfs (sync|quota|compact) API_SOCKET
+pulsarfs (sync|quota|history) API_SOCKET
+pulsarfs compact API_SOCKET [--keep-digests COUNT]  (permanently drops older digests if set)
 pulsarfs (create|mkdir|ls|cat|rm|rmdir) API_SOCKET PATH
 pulsarfs stat API_SOCKET PATH [ino|links]
 pulsarfs ln API_SOCKET EXISTING NEW
@@ -36,9 +38,9 @@ pub fn timestamp(time: SystemTime) -> io::Result<u64> {
     duration.as_nanos().try_into().map_err(invalid)
 }
 
-// A journal record starts with a 32-byte digest. Short control frames are
-// unambiguous and a legacy replica rejects them as truncated records.
-const COMPACT: &[u8] = b"C";
+// Only short frames are control messages. A journal digest can start with
+// any byte, including the compact tag followed by a plausible count.
+const COMPACT: u8 = b'C';
 const INSTALL: &[u8] = b"I";
 
 fn receive_image(peer: &UnixStream) -> io::Result<Vec<u8>> {
@@ -61,7 +63,7 @@ pub(crate) fn replica(volume: &mut Volume, peer: &UnixStream) -> io::Result<()> 
         let bytes = receive(peer)?;
         match bytes.as_slice() {
             [] => return Ok(()),
-            COMPACT => volume.compact()?,
+            [COMPACT, limit @ ..] if bytes.len() < 32 => volume.compact(decode(limit)?)?,
             INSTALL => volume.install(&receive_image(peer)?)?,
             _ => {
                 volume.append(&bytes)?;
@@ -99,7 +101,8 @@ fn reconnect(volume: &Volume, path: &Path) -> io::Result<UnixStream> {
         replicate(volume, &peer, synced, &[])?;
         configure(&peer, 5)?;
     }
-    for seq in synced + 1..=volume.head()?.seq {
+    for previous in synced..volume.head()?.seq {
+        let seq = previous + 1;
         replicate(volume, &peer, seq, &volume.record(seq)?)?;
     }
     Ok(peer)
@@ -116,14 +119,15 @@ fn disconnected(err: io::Error) -> io::Error {
 pub(crate) fn execute(volume: &mut Volume, path: &Path, request: Request) -> io::Result<Reply> {
     let peer = reconnect(volume, path).map_err(disconnected)?;
     let result = match request {
-        Request::Compact => {
+        Request::Compact(keep) => {
             // Both services already have the same head. Compact independently
             // so the common case only transfers the command and acknowledgment.
             configure(&peer, MAINTENANCE_TIMEOUT)?;
-            replicate(volume, &peer, volume.head()?.seq, COMPACT).map_err(disconnected)?;
+            let command = encode(&(COMPACT, keep))?;
+            replicate(volume, &peer, volume.head()?.seq, &command).map_err(disconnected)?;
             // Local cleanup can outlast the replica's idle connection timeout.
             let _ = send(&peer, &[]);
-            return volume.compact().map(|()| Reply::Done);
+            return volume.compact(keep).map(|()| Reply::Done);
         }
         Request::Change(change) => {
             let bytes = volume.prepare(change, timestamp(SystemTime::now())?)?;
@@ -283,6 +287,20 @@ pub fn run(args: Vec<OsString>) -> io::Result<()> {
             return crate::docker::serve(socket, Path::new(dir), plugin);
         }
         ("sync", []) => return call(socket, Request::Sync).map(|_| ()),
+        ("history", []) => {
+            let Reply::History {
+                seq,
+                checkpoint,
+                first_digest,
+            } = call(socket, Request::History)?
+            else {
+                return Err(invalid("expected journal history"));
+            };
+            return writeln!(
+                io::stdout(),
+                "seq={seq} checkpoint={checkpoint} first_digest={first_digest}"
+            );
+        }
         ("quota", []) => {
             let Reply::Quota {
                 bytes,
@@ -298,7 +316,12 @@ pub fn run(args: Vec<OsString>) -> io::Result<()> {
                 "bytes={bytes} inodes={inodes} unlinked_bytes={unlinked_bytes} unlinked_inodes={unlinked_inodes}"
             );
         }
-        ("compact", []) => return call(socket, Request::Compact).map(|_| ()),
+        ("compact", []) => return call(socket, Request::Compact(None)).map(|_| ()),
+        ("compact", [flag, count]) if flag == "--keep-digests" => {
+            let keep = NonZeroU64::new(number(count)?)
+                .ok_or_else(|| invalid("--keep-digests requires a positive count"))?;
+            return call(socket, Request::Compact(Some(keep))).map(|_| ());
+        }
         ("cat", [path]) => return cat(socket, resolve(socket, path.as_bytes())?),
         ("readlink", [path]) => {
             let link = lookup_path(socket, path.as_bytes(), false)?;

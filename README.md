@@ -360,13 +360,16 @@ old mount point and remove the stale plugin socket.
 
 Stop the clients, unmount the file systems and stop both services before
 you replace the executable files. Use the same version on both computers,
-including the Docker drivers. The socket protocol (`PFS5`) rejects
+including the Docker drivers. The socket protocol (`PFS6`) rejects
 earlier versions before the primary records a change that an older
 replica cannot process.
 
 This version can read existing journals and checkpoints without conversion.
-After the first `reclaim` that frees an inode, older versions cannot replay
-its journal record or read subsequent checkpoints (`PulsarFS/4`).
+After you [discard old digests](#limit-the-digest-history), the volume uses
+`PulsarFS/5` checkpoints. Earlier versions cannot read these checkpoints.
+If you keep the full history, the first `reclaim` that frees an inode
+changes the next checkpoint to `PulsarFS/4`. Versions without reclamation
+support cannot replay that record or read the new checkpoint.
 Until then, checkpoints keep the `PulsarFS/2` format for volumes without
 symbolic links and `PulsarFS/3` for volumes with symbolic links, including
 deleted links. Versions without symbolic links cannot replay a symbolic
@@ -438,8 +441,8 @@ Each service also holds the new checkpoint in memory during the operation.
 3. After B confirms completion, A does the same steps. The next change
    uses the next sequence number.
 
-The checkpoint contains the directory tree, allocated blocks and a 32-byte
-digest for each change. Holes use no blocks. The checkpoint also keeps
+The checkpoint contains the directory tree, allocated blocks and the
+retained journal digests. Holes use no blocks. The checkpoint also keeps
 deleted inodes because applications can still use open files.
 Compaction does not free logical quota. A small journal can grow on disk
 after compaction. If the checkpoint would exceed 128 MiB, compaction fails
@@ -449,6 +452,46 @@ If the command fails, check that both services are running and have
 free disk space. Restart a stopped service and run the command again.
 You can safely repeat it even if only one service finished.
 Keep the `format` file with the remaining journal files in each backup.
+
+### Limit the digest history
+
+By default, `compact` keeps all available digests. Each change adds 32 bytes
+to the history, even if you overwrite the same file. You can limit the
+history in memory and in the checkpoints on both computers.
+
+**Discarding a digest is permanent.** A needs the digest at the last
+sequence number in a nonempty backup of B to check that backup. Record
+the sequence number when you make a backup. Before you set a limit, check
+the current sequence number on A with `pulsarfs history "$api"`.
+To keep a specific backup usable, pause writes while you check and compact.
+Subtract the backup sequence number from the current sequence number and
+add one. Keep at least that many digests.
+
+For example, at sequence 10,000, keep the last 1,024 digests.
+
+```sh
+pulsarfs compact "$api" --keep-digests 1024
+pulsarfs history "$api"
+# seq=10000 checkpoint=10000 first_digest=8977
+```
+
+- `seq` is the latest change. `checkpoint` is the last change in the
+  checkpoint, or zero if there is no checkpoint.
+- `first_digest` is the oldest change that A can verify. It is zero on
+  an empty volume. In this example, A can check a backup at sequence 8,977.
+  It refuses a nonempty backup at sequence 8,976 or earlier.
+
+Use a positive count. The limit applies only to this run. New changes
+add digests until you run the command with a limit again. A larger count
+cannot restore earlier digests. If a command fails, retry with the same
+count. Compaction does not change file contents or sequence numbers.
+
+If B is too old, A returns `EIO` and logs the two sequence numbers.
+Keep the old volume intact. Restore a more recent backup of B if available.
+If you have verified that A has the correct data, you can instead start B
+with a new volume directory and the same pair identifier. Point A at the
+new replica socket and run `pulsarfs sync "$api"`. An empty replica of
+the same pair can receive the checkpoint and all later records.
 
 ### How the primary processes a request
 
@@ -488,7 +531,8 @@ The service stops if a checkpoint or record is incorrect or a sequence
 number is missing between records.
 If B has more records than A, A stops automatic recovery.
 A also stops automatic recovery if the journals have different records
-at the same sequence number.
+at the same sequence number or if B is nonempty and its last sequence
+number precedes the [first retained digest](#limit-the-digest-history) on A.
 
 Keep the two volumes for diagnosis.
 Do not change the journal files while the services operate.
@@ -506,8 +550,8 @@ sh tests/fuse.sh target/release/pulsarfs
 The Rust tests include concurrent access, a missing acknowledgment, and a
 restart of the two services.
 They also include hard links, symbolic links, path traversal limits, sparse
-files, quota reclamation, journal corruption, interrupted compaction and
-recovery of B from a backup older than the checkpoint on A.
+files, quota reclamation, journal corruption, interrupted compaction,
+recovery from the oldest verifiable backup and refusal of older backups.
 The last command uses two temporary mounts. It requires FUSE
 and `fallocate` from util-linux. If Python 3 is available, the test also
 checks `SEEK_DATA` and `SEEK_HOLE` on a mount.
@@ -533,8 +577,8 @@ Open file descriptors give access to deleted inodes.
 These inodes count against the quota before and after a restart until
 you [reclaim them during maintenance](#reclaim-deleted-files).
 
-The next storage changes are to keep blocks on disk and to limit the size
-of the digest history.
+Use [limited compaction](#limit-the-digest-history) to reduce the digest
+history. The next storage change is to keep blocks on disk.
 
 ### 2. Linux compatibility
 

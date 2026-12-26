@@ -19,6 +19,43 @@ pub struct Head {
     digest: Digest,
 }
 
+/// Consecutive digests from `first` through the live head. Compaction may
+/// discard old checkpoint digests, but never those needed to replay the logs.
+struct History {
+    first: u64,
+    digests: Vec<Digest>,
+}
+
+impl History {
+    fn last(&self) -> u64 {
+        // Loading a checkpoint and appending records both check for overflow.
+        self.first + (self.digests.len() as u64 - 1)
+    }
+
+    fn since(&self, seq: u64) -> &[Digest] {
+        debug_assert!((self.first..=self.last()).contains(&seq));
+        &self.digests[(seq - self.first) as usize..]
+    }
+
+    fn retain_from(&mut self, first: u64) {
+        if first != self.first {
+            let skip = (first - self.first) as usize;
+            self.digests.drain(..skip);
+            self.digests.shrink_to_fit();
+            self.first = first;
+        }
+    }
+
+    /// Require the local head and every other digest available on both sides
+    /// to match. The image checksum separately binds an empty volume to its pair.
+    fn extends(&self, local: &Self) -> bool {
+        let last = local.last();
+        let start = self.first.max(local.first);
+        self.last() > last
+            && (last == 0 || (start <= last && self.since(start).starts_with(local.since(start))))
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 struct Record {
     time: u64,
@@ -30,7 +67,8 @@ pub struct Volume {
     lock: File,
     identity: String,
     checkpoint: Option<checkpoint::Checkpoint>,
-    history: Vec<Digest>,
+    seed: Digest,
+    history: History,
     tree: Tree,
     poisoned: bool,
 }
@@ -93,12 +131,17 @@ impl Volume {
             File::open(dir.canonicalize()?.parent().unwrap())?.sync_all()?;
         }
 
+        let seed = *blake3::hash(format!("PulsarFS/1 {pair}").as_bytes()).as_bytes();
         let mut volume = Self {
             dir: dir.into(),
             lock,
             identity,
             checkpoint: None,
-            history: vec![*blake3::hash(format!("PulsarFS/1 {pair}").as_bytes()).as_bytes()],
+            seed,
+            history: History {
+                first: 0,
+                digests: vec![seed],
+            },
             tree: Tree::new(),
             poisoned: false,
         };
@@ -131,10 +174,13 @@ impl Volume {
             }
         }
         // The entire suffix after the checkpoint must be consecutive.
-        for seq in base + 1..=base + count {
-            let bytes = volume.read(seq)?;
+        let last = base
+            .checked_add(count)
+            .ok_or_else(|| invalid("journal sequence overflow"))?;
+        for previous in base..last {
+            let bytes = volume.read(previous + 1)?;
             let digest = volume.apply(&bytes)?.0;
-            volume.history.push(digest);
+            volume.history.digests.push(digest);
         }
         // Seal any publish interrupted after link() and before the directory sync.
         volume.lock.sync_all()?;
@@ -161,15 +207,29 @@ impl Volume {
             return Err(io::Error::other("volume I/O failure, restart required"));
         }
         Ok(Head {
-            seq: (self.history.len() - 1) as u64,
-            digest: *self.history.last().unwrap(),
+            seq: self.history.last(),
+            digest: *self.history.digests.last().unwrap(),
         })
     }
 
     /// Never discard a divergent history, even if the other copy is longer.
     pub fn check_prefix(&self, head: &Head) -> io::Result<()> {
-        if head.seq > self.head()?.seq || self.history[head.seq as usize] != head.digest {
-            return Err(invalid("replica is ahead, divergent or from another pair"));
+        let last = self.head()?.seq;
+        if head.seq != 0 && head.seq < self.history.first {
+            return Err(invalid(format!(
+                "replica sequence {} predates the first retained digest ({})",
+                head.seq, self.history.first
+            )));
+        }
+        let expected = if head.seq == 0 {
+            self.seed
+        } else if head.seq <= last {
+            self.history.since(head.seq)[0]
+        } else {
+            return Err(invalid("replica is ahead"));
+        };
+        if expected != head.digest {
+            return Err(invalid("replica is divergent or from another pair"));
         }
         Ok(())
     }
@@ -179,20 +239,30 @@ impl Volume {
             return Err(invalid("record outside journal suffix"));
         }
         let bytes = self.read(seq)?;
-        let index = seq as usize;
+        let history = self.history.since(seq - 1);
         let (digest, body) = bytes
             .split_at_checked(32)
             .ok_or_else(|| invalid("truncated record"))?;
-        if digest != self.history[index]
-            || checksum(&self.history[index - 1], body) != self.history[index]
-        {
+        if digest != history[1] || checksum(&history[0], body) != history[1] {
             return Err(invalid("journal changed during replay"));
         }
         Ok(bytes)
     }
 
     pub fn query(&self, request: Request) -> io::Result<Reply> {
-        self.head()?;
+        let seq = self.head()?.seq;
+        if let Request::History = request {
+            return Ok(Reply::History {
+                seq,
+                checkpoint: self.base(),
+                // Sequence zero identifies the pair, not a change.
+                first_digest: if seq == 0 {
+                    0
+                } else {
+                    self.history.first.max(1)
+                },
+            });
+        }
         self.tree
             .query(request)
             .map_err(io::Error::from_raw_os_error)
@@ -225,6 +295,11 @@ impl Volume {
         if bytes.len() > MAX_FRAME {
             return Err(invalid("oversized record"));
         }
+        let seq = self
+            .head()?
+            .seq
+            .checked_add(1)
+            .ok_or_else(|| invalid("journal sequence overflow"))?;
         let (digest, reply) = self.apply(bytes)?;
         // Once the in-memory state changes, a local disk error must fence it
         // off from *all* requests until a fresh replay determines what made it.
@@ -233,10 +308,10 @@ impl Volume {
         let mut file = File::create_new(&temp)?;
         file.write_all(bytes)?;
         file.sync_all()?;
-        fs::hard_link(&temp, self.path(self.history.len() as u64))?;
+        fs::hard_link(&temp, self.path(seq))?;
         fs::remove_file(temp)?;
         self.lock.sync_all()?;
-        self.history.push(digest);
+        self.history.digests.push(digest);
         self.poisoned = false;
         Ok(reply)
     }

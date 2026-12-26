@@ -10,7 +10,7 @@ use std::time::Duration;
 pub const MAX_FRAME: usize = 2 * 1024 * 1024;
 pub const MAINTENANCE_TIMEOUT: u64 = 120;
 // Reject older replicas before publishing records they cannot replay.
-const MAGIC: &[u8; 4] = b"PFS5";
+const MAGIC: &[u8; 4] = b"PFS6";
 
 pub fn invalid(reason: impl ToString) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, reason.to_string())
@@ -66,7 +66,7 @@ pub fn call(socket: &Path, request: Request) -> io::Result<Reply> {
     let exchange = || -> io::Result<fs::Result<Reply>> {
         let stream = UnixStream::connect(socket)?;
         let timeout = match request {
-            Request::Compact | Request::Sync => MAINTENANCE_TIMEOUT,
+            Request::Compact(_) | Request::Sync => MAINTENANCE_TIMEOUT,
             _ => 15,
         };
         configure(&stream, timeout)?;

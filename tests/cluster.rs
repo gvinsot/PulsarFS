@@ -242,6 +242,92 @@ fn compact_both_journals_restart_and_restore_an_older_replica() {
 }
 
 #[test]
+fn limited_history_rejects_an_old_backup_then_recovers_at_the_boundary() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let b = replica(root);
+    let a = primary(root);
+    let marker = root.join("b/format");
+    let initial = fs::read(&marker).unwrap();
+    let history = || ok(root, &["history"]);
+    assert_eq!(history(), b"seq=0 checkpoint=0 first_digest=0\n");
+    ok(root, &["create", "f"]);
+    for data in ["a", "b", "c", "d"] {
+        ok(root, &["append", "f", data]);
+    }
+    let records = logs(root, "b");
+    for count in ["0", "-1", "x", "18446744073709551616"] {
+        assert!(
+            !run(root, &["compact", "--keep-digests", count])
+                .status
+                .success()
+        );
+    }
+    assert_eq!(history(), b"seq=5 checkpoint=0 first_digest=1\n");
+    assert_eq!(logs(root, "b"), records);
+    ok(root, &["compact"]);
+    let full = fs::read(&marker).unwrap();
+    assert!(full.starts_with(b"PulsarFS/2 "));
+    let compact = ["compact", "--keep-digests", "3"];
+    ok(root, &compact);
+    let limited = fs::read(&marker).unwrap();
+    assert!(limited.len() < full.len());
+    assert_eq!(
+        limited.strip_prefix(b"PulsarFS/5 lab replica\n").unwrap(),
+        fs::read(root.join("a/format"))
+            .unwrap()
+            .strip_prefix(b"PulsarFS/5 lab primary\n")
+            .unwrap()
+    );
+    ok(root, &compact);
+    ok(root, &["compact", "--keep-digests", "100"]);
+    assert_eq!(fs::read(&marker).unwrap(), limited);
+    assert_eq!(history(), b"seq=5 checkpoint=5 first_digest=3\n");
+    ok(root, &["append", "f", "!"]);
+    drop(a);
+    drop(b);
+
+    // Restore B to sequence 2. A cannot verify this backup and must not
+    // install its checkpoint, advance either journal or process the append.
+    fs::remove_file(root.join("b/0000000000000006.log")).unwrap();
+    fs::write(&marker, &initial).unwrap();
+    fs::write(root.join("b/0000000000000001.log"), &records[0]).unwrap();
+    fs::write(root.join("b/0000000000000002.log"), &records[1]).unwrap();
+    let b = replica(root);
+    let a = primary(root);
+    assert!(!run(root, &["append", "f", "lost"]).status.success());
+    assert_eq!(fs::read(&marker).unwrap(), initial);
+    assert_eq!(logs(root, "b"), &records[..2]);
+    assert_eq!(logs(root, "a").len(), 1);
+    drop(b);
+
+    // Sequence 3 is the oldest retained digest. A sends the checkpoint and
+    // record 6, then the next change must still be numbered 7 on both nodes.
+    fs::write(root.join("b/0000000000000003.log"), &records[2]).unwrap();
+    let b = replica(root);
+    assert_eq!(history(), b"seq=6 checkpoint=5 first_digest=3\n");
+    assert_eq!(fs::read(&marker).unwrap(), limited);
+    assert_eq!(ok(root, &["cat", "f"]), b"abcd!");
+    ok(root, &["append", "f", "?"]);
+    assert!(root.join("b/0000000000000007.log").exists());
+    assert_eq!(logs(root, "a"), logs(root, "b"));
+    ok(root, &compact);
+    drop(a);
+    drop(b);
+
+    // An empty replica of the same pair can always start from the checkpoint.
+    fs::rename(root.join("b"), root.join("backup")).unwrap();
+    let _b = replica(root);
+    let _a = primary(root);
+    assert_eq!(history(), b"seq=7 checkpoint=7 first_digest=5\n");
+    assert_eq!(ok(root, &["cat", "f"]), b"abcd!?");
+    assert_eq!(
+        fs::read(marker).unwrap(),
+        fs::read(root.join("backup/format")).unwrap()
+    );
+}
+
+#[test]
 fn hard_links_survive_replay_checkpoint_transfer_and_replacement() {
     let tmp = tempdir().unwrap();
     let root = tmp.path();
@@ -362,14 +448,14 @@ fn reclaim_requires_exclusive_access_and_a_matching_replica() {
     assert!(String::from_utf8_lossy(&active.stderr).contains("volume already in use"));
     assert!(!reclaim(root, "typo", "b/replica.sock").status.success());
     assert!(!root.join("typo").exists());
-    // A client cannot bypass the lock with a raw PFS5 request. Postcard
+    // A client cannot bypass the lock with a raw PFS6 request. Postcard
     // tags 0 and 8 encode Request::Change(Change::Reclaim).
     let mut client = UnixStream::connect(root.join("a/api.sock")).unwrap();
-    client.write_all(b"PFS5\0\0\0\x02\0\x08").unwrap();
+    client.write_all(b"PFS6\0\0\0\x02\0\x08").unwrap();
     let mut response = Vec::new();
     client.read_to_end(&mut response).unwrap();
     let error = postcard::to_stdvec(&Err::<(), _>(libc::EPERM)).unwrap();
-    assert_eq!(response.strip_prefix(b"PFS5\0\0\0\x02").unwrap(), error);
+    assert_eq!(response.strip_prefix(b"PFS6\0\0\0\x02").unwrap(), error);
     drop(a);
     drop(b);
     assert!(!reclaim(root, "a", "b/replica.sock").status.success());

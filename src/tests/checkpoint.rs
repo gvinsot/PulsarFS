@@ -1,4 +1,5 @@
 use super::*;
+use std::num::NonZeroU64;
 
 #[test]
 fn first_symlink_upgrades_only_the_checkpoint_that_contains_it() {
@@ -8,7 +9,7 @@ fn first_symlink_upgrades_only_the_checkpoint_that_contains_it() {
     let marker = dir.join("format");
     let mut v = open().unwrap();
     commit(&mut v, create(ROOT, b"f", false));
-    v.compact().unwrap();
+    v.compact(None).unwrap();
     let old = v.image().unwrap();
     assert!(
         fs::read(&marker)
@@ -27,7 +28,7 @@ fn first_symlink_upgrades_only_the_checkpoint_that_contains_it() {
     let mut v = open().unwrap();
     assert_eq!(v.image().unwrap(), old);
     assert_eq!(data(v.query(Request::Readlink(3)).unwrap()), b"./\xff");
-    v.compact().unwrap();
+    v.compact(None).unwrap();
     let image = v.image().unwrap();
     assert!(
         fs::read(&marker)
@@ -76,7 +77,7 @@ fn checkpoint_preserves_open_inodes_sparse_blocks_metadata_and_quota() {
         },
     );
     let head = v.head().unwrap();
-    v.compact().unwrap();
+    v.compact(None).unwrap();
     assert!(v.image().unwrap().len() < 2 * BLOCK_SIZE as usize);
     drop(v);
     let mut v = open();
@@ -120,7 +121,7 @@ fn checkpoint_preserves_open_inodes_sparse_blocks_metadata_and_quota() {
         Ok(Reply::Offset(BLOCK_SIZE))
     ));
     commit(&mut v, write(Some(1), b"open"));
-    v.compact().unwrap();
+    v.compact(None).unwrap();
     drop(v);
     assert_eq!(&data(open().query(read(0)).unwrap())[..5], b"\0open");
 }
@@ -135,14 +136,14 @@ fn interrupted_compaction_recovers_on_both_sides_of_the_rename() {
     commit(&mut v, write(None, b"once"));
     let second = v.record(2).unwrap();
     fs::write(dir.join(".pending"), b"incomplete").unwrap();
-    assert!(v.compact().is_err());
+    assert!(v.compact(None).is_err());
     assert!(v.head().is_err());
     drop(v);
 
     let mut v = open().unwrap();
     assert_eq!(v.base(), 0);
     assert_eq!(data(v.query(read(0)).unwrap()), b"once");
-    v.compact().unwrap();
+    v.compact(None).unwrap();
     let marker = dir.join("format");
     let checkpoint = fs::read(&marker).unwrap();
     commit(&mut v, write(None, b"!"));
@@ -174,7 +175,7 @@ fn checkpoint_rejects_corruption_and_cannot_replace_a_divergent_prefix() {
     let mut b = Volume::open(&tmp.path().join("b"), "test", "replica").unwrap();
     commit(&mut a, create(ROOT, b"a", false));
     commit(&mut a, write(None, b"data"));
-    a.compact().unwrap();
+    a.compact(None).unwrap();
     let mut image = a.image().unwrap();
     assert!(b.install(&image[..image.len() - 1]).is_err());
     commit(&mut b, create(ROOT, b"b", false));
@@ -211,7 +212,7 @@ fn replica_installs_a_multi_frame_checkpoint_then_replays_the_suffix() {
     for byte in [1, 2] {
         commit(&mut a, write(None, &vec![byte; MAX_IO]));
     }
-    a.compact().unwrap();
+    a.compact(None).unwrap();
     assert!(a.image().unwrap().len() > rpc::MAX_FRAME);
     commit(&mut a, write(None, b"tail"));
     let socket = tmp.path().join("replica.sock");
@@ -240,7 +241,7 @@ fn interrupted_checkpoint_transfer_keeps_the_old_replica() {
     b.append(&a.record(1).unwrap()).unwrap();
     let before = b.head().unwrap();
     commit(&mut a, write(None, b"data"));
-    a.compact().unwrap();
+    a.compact(None).unwrap();
     let (client, server) = UnixStream::pair().unwrap();
     let peer = thread::spawn(move || {
         assert!(service::replica(&mut b, &server).is_err());
@@ -258,27 +259,128 @@ fn interrupted_checkpoint_transfer_keeps_the_old_replica() {
 
 #[test]
 fn compact_retries_after_the_replica_loses_its_ack() {
+    retry_compact(None);
+    retry_compact(NonZeroU64::new(1));
+}
+
+fn retry_compact(keep: Option<NonZeroU64>) {
     let tmp = tempdir().unwrap();
     let mut a = Volume::open(&tmp.path().join("a"), "test", "primary").unwrap();
     let mut b = Volume::open(&tmp.path().join("b"), "test", "replica").unwrap();
     commit(&mut a, create(ROOT, b"f", false));
     b.append(&a.record(1).unwrap()).unwrap();
+    commit(&mut a, write(None, b"once"));
+    b.append(&a.record(2).unwrap()).unwrap();
     let socket = tmp.path().join("replica.sock");
     let listener = UnixListener::bind(&socket).unwrap();
     let peer = thread::spawn(move || {
         let client = listener.accept().unwrap().0;
         rpc::send(&client, &rpc::encode(&b.head().unwrap()).unwrap()).unwrap();
-        assert_eq!(rpc::receive(&client).unwrap(), b"C");
-        b.compact().unwrap();
+        assert_eq!(
+            rpc::receive(&client).unwrap(),
+            rpc::encode(&(b'C', keep)).unwrap()
+        );
+        b.compact(keep).unwrap();
         drop(client);
         let client = listener.accept().unwrap().0;
         service::replica(&mut b, &client).unwrap();
         b
     });
-    assert!(service::execute(&mut a, &socket, Request::Compact).is_err());
+    assert!(service::execute(&mut a, &socket, Request::Compact(keep)).is_err());
     assert!(a.record(1).is_ok());
-    service::execute(&mut a, &socket, Request::Compact).unwrap();
+    service::execute(&mut a, &socket, Request::Compact(keep)).unwrap();
     let b = peer.join().unwrap();
     assert_eq!(a.head().unwrap(), b.head().unwrap());
     assert_eq!(a.image().unwrap(), b.image().unwrap());
+}
+
+#[test]
+fn limited_checkpoint_requires_a_matching_retained_prefix_or_an_empty_replica() {
+    let tmp = tempdir().unwrap();
+    let replica = |name, pair| Volume::open(&tmp.path().join(name), pair, "replica").unwrap();
+    let mut a = Volume::open(&tmp.path().join("a"), "test", "primary").unwrap();
+    let mut b = replica("b", "test");
+    commit(&mut a, create(ROOT, b"f", false));
+    commit(&mut a, write(None, b"one"));
+    commit(&mut a, write(None, b"two"));
+    let second = a.record(2).unwrap();
+    b.append(&a.record(1).unwrap()).unwrap();
+    let before = b.head().unwrap();
+    a.compact(NonZeroU64::new(2)).unwrap();
+    let image = a.image().unwrap();
+
+    // Both endpoints must refuse an unprovable prefix, even if it is genuine.
+    assert!(a.check_prefix(&before).is_err());
+    assert!(b.install(&image).is_err());
+    assert_eq!(b.head().unwrap(), before);
+    assert!(b.record(1).is_ok());
+    b.append(&second).unwrap();
+    b.compact(NonZeroU64::new(1)).unwrap();
+    a.check_prefix(&b.head().unwrap()).unwrap();
+    b.install(&image).unwrap();
+    assert_eq!(b.head().unwrap(), a.head().unwrap());
+    assert!(b.install(&image).is_err(), "same sequence");
+
+    let mut other = replica("other", "test");
+    commit(&mut other, create(ROOT, b"f", false));
+    commit(&mut other, write(None, b"different"));
+    assert!(a.check_prefix(&other.head().unwrap()).is_err());
+    assert!(other.install(&image).is_err());
+    assert_eq!(data(other.query(read(0)).unwrap()), b"different");
+    let mut foreign = replica("foreign", "other");
+    assert!(a.check_prefix(&foreign.head().unwrap()).is_err());
+    assert!(foreign.install(&image).is_err());
+    let mut fresh = replica("fresh", "test");
+    a.check_prefix(&fresh.head().unwrap()).unwrap();
+    fresh.install(&image).unwrap();
+    assert_eq!(data(fresh.query(read(0)).unwrap()), b"onetwo");
+}
+
+#[test]
+fn limited_checkpoint_preserves_retired_inodes_and_symlinks() {
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path().join("a");
+    let open = || Volume::open(&dir, "test", "primary").unwrap();
+    let mut a = open();
+    commit(
+        &mut a,
+        Change::Symlink {
+            entry: entry(ROOT, b"link"),
+            target: b"next".to_vec(),
+        },
+    );
+    commit(&mut a, create(ROOT, b"old", false));
+    commit(
+        &mut a,
+        Change::Remove {
+            entry: entry(ROOT, b"old"),
+            dir: false,
+        },
+    );
+    commit(&mut a, Change::Reclaim);
+    a.compact(NonZeroU64::new(4)).unwrap();
+    let old = fs::read(dir.join("format")).unwrap();
+    assert!(old.starts_with(b"PulsarFS/4 "));
+    a.compact(NonZeroU64::new(1)).unwrap();
+    let limited = fs::read(dir.join("format")).unwrap();
+    assert!(limited.starts_with(b"PulsarFS/5 "));
+    assert!(limited.len() < old.len());
+    drop(a);
+
+    let mut a = open();
+    assert_eq!(data(a.query(Request::Readlink(2)).unwrap()), b"next");
+    commit(&mut a, create(ROOT, b"next", false));
+    assert!(matches!(a.query(Request::Stat(4)), Ok(Reply::Attr(_))));
+    assert!(a.record(5).is_ok());
+    a.compact(None).unwrap();
+    drop(a);
+    let a = open();
+    assert!(matches!(
+        a.query(Request::History),
+        Ok(Reply::History {
+            seq: 5,
+            checkpoint: 5,
+            first_digest: 4
+        })
+    ));
 }

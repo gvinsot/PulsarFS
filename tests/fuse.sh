@@ -74,7 +74,8 @@ test "$(ls "$b")" = moved
 exec 3< "$a/moved"
 rm "$b/moved"
 printf new > "$b/moved"
-"$bin" compact "$api"
+# Dropping old digests must not invalidate open files on either mount.
+"$bin" compact "$api" --keep-digests 1
 test "$(cat <&3)" = aZpq
 exec 3<&-
 test "$(cat "$a/moved")" = new
