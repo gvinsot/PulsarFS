@@ -4,7 +4,10 @@
 use crate::fs::{Reply, Request};
 use crate::journal::Volume;
 use crate::lease::Action as LeaseAction;
-use crate::mandate::{Action, Answer, Authority, Id, Message, RENEW, Voter, ask_all, failpoint};
+use crate::mandate::{
+    Action, Allowance, Answer, Authority, Id, Message, Origin, RENEW, STORE, Voter, ask, ask_all,
+    failpoint,
+};
 use crate::rpc::{PEER_TIMEOUT, configure, decode, encode, invalid, receive, send};
 use crate::service::{Link, Primary, bind, certify, follow};
 use std::io;
@@ -16,10 +19,6 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 const TICK: Duration = Duration::from_millis(200);
-
-// These voters have just answered, so only a slow disk can delay them. A lost
-// vote would require another election and even more writes.
-const STORE: Duration = Duration::from_secs(10);
 
 enum Event {
     Client(UnixStream, Request),
@@ -76,7 +75,7 @@ pub(crate) fn examine(
     for (proof, optional) in proofs.chain(own) {
         if proof.seq > head.seq {
             return Err(format!(
-                "this copy is too old: it ends at {}, but both copies confirmed {}. {keep}",
+                "this copy is too old: it ends at {}, but later changes up to {} are confirmed. {keep}",
                 head.seq, proof.seq
             ));
         }
@@ -110,6 +109,7 @@ impl Node {
         authority.publish(&volume);
         let link = Link::Elected {
             socket: peer.into(),
+            witness: witness.into(),
             authority: Arc::clone(&authority),
         };
         Ok(Self {
@@ -138,8 +138,12 @@ impl Node {
         );
         for (_, _, answer) in &survey {
             self.authority.saw(answer.term);
+            self.authority.note(answer);
         }
         let mut answers: Vec<_> = survey.into_iter().map(|(v, _, a)| (v, a)).collect();
+        if answers.is_empty() {
+            return Err(no_votes(&answers));
+        }
         examine(&self.primary.volume, &self.authority, &answers)?;
         let voters: Vec<_> = self
             .voters()
@@ -196,7 +200,7 @@ impl Node {
         if let Some(head) = volume.confirmed() {
             // Keep what this copy knows for a restart: the next line makes
             // its last record uncertain without such a proof.
-            self.authority.keep_proof(&head)?;
+            self.authority.keep_proof(&head, self.name, Origin::Known)?;
         }
         // From now on, the last record can be missing on the other copy.
         self.authority.set_authored(true).map_err(failed)?;
@@ -212,7 +216,11 @@ impl Node {
                 .into_iter()
                 .filter(|(voter, _)| *voter == Voter::Witness || voted(*voter))
                 .collect();
-            let stored = ask_all(&voters, &self.authority.prove(term, head), STORE);
+            let stored = ask_all(
+                &voters,
+                &self.authority.prove(term, head, Origin::Known),
+                STORE,
+            );
             if !stored.iter().any(|(v, _, a)| voted(*v) && a.granted) {
                 return Err("no voter could store the last confirmed change".into());
             }
@@ -263,11 +271,37 @@ impl Node {
                 | Request::OpenLocks
                 | Request::Lease(_, LeaseAction::Create { .. })
         );
+        if let Request::Degraded(allowance) = request {
+            return self.set_degraded(allowance);
+        }
         let reply = self.primary.request(request)?;
         if !durable {
             serving()?;
         }
         Ok(reply)
+    }
+
+    /// Only the witness stores the setting: nobody can use the degraded mode
+    /// without it, and it applies at once to whichever copy is primary.
+    fn set_degraded(&mut self, allowance: Option<Allowance>) -> io::Result<Reply> {
+        let failed = |code| io::Error::from_raw_os_error(code);
+        let term = self.authority.term().ok_or_else(|| failed(libc::EIO))?;
+        let message = self.authority.allow(term, allowance);
+        let answer = ask(&self.witness, &message, STORE).map_err(|_| failed(libc::EHOSTUNREACH))?;
+        self.authority.note(&answer);
+        if !answer.granted {
+            eprintln!("node: degraded mode not changed: {}", answer.reason);
+            return Err(failed(libc::EPERM));
+        }
+        Ok(Reply::Done)
+    }
+
+    /// Whether an attempt can complete the last change or reach both copies.
+    fn can_progress(&self) -> io::Result<bool> {
+        let head = self.primary.volume.head()?;
+        let alone = self.primary.volume.confirmed().as_ref() != Some(&head)
+            && self.authority.may_continue_alone(head.seq).is_ok();
+        Ok(alone || self.authority.peer_alive() && !self.authority.is_synced())
     }
 
     fn handle(&mut self, event: Event) {
@@ -279,7 +313,13 @@ impl Node {
                 encode(&result).and_then(|bytes| send(&stream, &bytes))
             }
             Event::Session(stream, message) => {
-                configure(&stream, PEER_TIMEOUT).and_then(|()| self.session(&stream, &message))
+                let result =
+                    configure(&stream, PEER_TIMEOUT).and_then(|()| self.session(&stream, &message));
+                match result {
+                    // The primary explains why it ended the session.
+                    Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => Ok(()),
+                    result => result,
+                }
             }
         };
         if let Err(e) = result {
@@ -292,10 +332,7 @@ impl Node {
         self.primary.volume.head()?;
         self.authority.publish(&self.primary.volume);
         if self.authority.is_serving() {
-            if self.authority.peer_alive()
-                && !self.authority.is_synced()
-                && Instant::now() >= self.retry_at
-            {
+            if Instant::now() >= self.retry_at && self.can_progress()? {
                 // Resume changes without waiting for a client.
                 let _ = self.primary.request(Request::Sync);
                 self.retry_at = Instant::now() + RENEW;

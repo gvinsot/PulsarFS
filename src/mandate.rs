@@ -9,9 +9,16 @@
 //! - A *proof* is the last change that a primary reported to be durable on
 //!   both copies. A copy that lacks it must never become primary.
 //!
-//! The replica checks the term of every message that changes its journal.
-//! Because each change needs both copies, a primary that lost its mandate
-//! cannot complete one, however long it was stopped.
+//! A change is complete in one of two ways, and a primary that lost its
+//! mandate can use neither, however long it was stopped.
+//!
+//! - Both copies store it. The replica checks the term of every message that
+//!   changes its journal.
+//! - In degraded mode, one copy stores the change and the witness stores its
+//!   proof, in this order and before the client gets an answer. The witness
+//!   checks the term again after it has stored the proof. So any later primary
+//!   that needs the vote of the witness has the change. A primary elected
+//!   without the witness needs the vote of the copy that made the change.
 use crate::journal::{Head, MANDATE, Volume};
 use crate::rpc::{configure, decode, encode, invalid, receive, send};
 use crate::service::bind;
@@ -27,7 +34,7 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 /// How long a voter keeps its promise after the last sign of the primary.
 pub const LEASE: Duration = Duration::from_secs(5);
@@ -36,6 +43,10 @@ pub const LEASE: Duration = Duration::from_secs(5);
 const MARGIN: Duration = Duration::from_millis(500);
 pub const RENEW: Duration = Duration::from_secs(1);
 const PROOF: &str = "proof";
+const ALLOWANCE: &str = "degraded";
+// Voters that have just answered are only delayed by a slow disk. A lost vote
+// would require another election and even more writes.
+pub const STORE: Duration = Duration::from_secs(10);
 
 /// Name of a copy.
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -79,6 +90,69 @@ pub enum Access {
     Write,
 }
 
+/// The operator accepts changes on a single copy within these limits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Allowance {
+    pub seconds: u64,
+    pub changes: Option<u64>,
+}
+
+/// Changes since `base` are stored on one copy only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+struct Alone {
+    node: Id,
+    base: u64,
+    // Seconds since 1970 on the clock of the witness, which must survive
+    // a restart of its host.
+    since: u64,
+}
+
+/// The degraded mode as the witness sees it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Report {
+    allowance: Option<Allowance>,
+    alone: Option<Alone>,
+    elapsed: u64,
+}
+
+impl Report {
+    fn new(allowance: Option<Allowance>, alone: Option<Alone>) -> Self {
+        let elapsed = alone.map_or(0, |alone| unix_time().saturating_sub(alone.since));
+        Self {
+            allowance,
+            alone,
+            elapsed,
+        }
+    }
+
+    /// Whether a single copy may store changes up to this one.
+    fn check(&self, seq: u64) -> Result<(), String> {
+        let Some(limit) = self.allowance else {
+            return Err("changes need both copies".into());
+        };
+        if self.elapsed >= limit.seconds {
+            return Err(format!(
+                "the degraded mode has reached its limit of {} seconds",
+                limit.seconds
+            ));
+        }
+        if let (Some(alone), Some(changes)) = (self.alone, limit.changes)
+            && seq.saturating_sub(alone.base) > changes
+        {
+            return Err(format!(
+                "the degraded mode has reached its limit of {changes} changes"
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn unix_time() -> u64 {
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |time| time.as_secs())
+}
+
 /// What a node tells its clients.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Status {
@@ -89,7 +163,21 @@ pub struct Status {
     pub seq: u64,
     pub confirmed: Option<u64>,
     pub access: Access,
+    /// Copies that are online and store each new change.
+    pub copies: u8,
+    /// Changes that would be lost with the disk of the primary.
+    pub unreplicated: u64,
+    pub degraded: Degraded,
     pub reason: String,
+}
+
+/// State of the degraded mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Degraded {
+    Off,
+    Allowed,
+    Active,
+    Expired,
 }
 
 impl fmt::Display for Status {
@@ -101,10 +189,16 @@ impl fmt::Display for Status {
             Access::Read => "read",
             Access::Write => "write",
         };
+        let degraded = match self.degraded {
+            Degraded::Off => "off",
+            Degraded::Allowed => "allowed",
+            Degraded::Active => "active",
+            Degraded::Expired => "expired",
+        };
         write!(
             f,
-            "role={} term={} primary={primary} seq={} confirmed={confirmed} access={access} reason={:?}",
-            self.role, self.term, self.seq, self.reason
+            "role={} term={} primary={primary} seq={} confirmed={confirmed} access={access} copies={} unreplicated={} degraded={degraded} reason={:?}",
+            self.role, self.term, self.seq, self.copies, self.unreplicated, self.reason
         )
     }
 }
@@ -114,12 +208,26 @@ pub enum Action {
     /// Ask for a vote. Without the flag, only ask what the answer would be:
     /// an isolated node must not raise the term again and again.
     Campaign(Head, bool),
-    Renew,
-    Prove(Head),
+    /// Extend the mandate of a primary whose journal ends here.
+    Renew(Option<Head>),
+    Prove(Head, Origin),
+    /// Allow or forbid the degraded mode. Only for the witness.
+    Allow(Option<Allowance>),
     /// Release the promise early.
     Resign,
     /// Start a replication session.
     Replicate(Head),
+}
+
+/// Where the change of a proof is stored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Origin {
+    /// A new primary shows this state. It adds no information about copies.
+    Known,
+    Both,
+    /// Only on the primary. The number is the last change that the primary
+    /// knows to be on both copies.
+    Alone(u64),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -136,6 +244,8 @@ pub struct Answer {
     pub term: u64,
     pub reason: String,
     pub proof: Option<Head>,
+    /// Only from the witness.
+    pub report: Option<Report>,
     /// End of the voter's own journal. Absent on a witness or a damaged copy.
     pub head: Option<Head>,
 }
@@ -178,17 +288,59 @@ struct State {
     seen: u64,
     head: Option<Head>,
     confirmed: Option<Head>,
+    // Last change that this primary stored on both copies.
+    both: Option<Head>,
     synced: bool,
+    // Last answer of the witness.
+    report: Option<Report>,
+    // Set from the first change on a single copy until the copies are equal.
+    alone: bool,
     reason: String,
     // Why this copy can no longer become primary, until a restart.
     fault: Option<String>,
+}
+
+impl State {
+    fn check_alone(&self, seq: u64) -> Result<(), String> {
+        let report = self.report.ok_or("changes need both copies")?;
+        report.check(seq)?;
+        if !self.lead.as_ref().is_some_and(|lead| recent(lead.witness)) {
+            return Err("the degraded mode needs the witness, which is offline".into());
+        }
+        Ok(())
+    }
 }
 
 pub struct Authority {
     dir: PathBuf,
     state: Mutex<State>,
     // Separate, because reports are frequent and must not delay a renewal.
-    proof: Mutex<Option<Head>>,
+    // Lock `state` first if both are necessary.
+    evidence: Mutex<Evidence>,
+}
+
+struct Evidence {
+    proof: Option<Head>,
+    // These stay empty on a copy.
+    alone: Option<Alone>,
+    allowance: Option<Allowance>,
+}
+
+impl Evidence {
+    fn load(dir: &Path) -> io::Result<Self> {
+        // Earlier versions only stored the first field.
+        let current = load::<(Head, Option<Alone>)>(dir, PROOF);
+        let proof = match current {
+            Ok(proof) => proof,
+            Err(_) => load::<Head>(dir, PROOF)?.map(|head| (head, None)),
+        };
+        let (proof, alone) = proof.unzip();
+        Ok(Self {
+            proof,
+            alone: alone.flatten(),
+            allowance: load::<Option<Allowance>>(dir, ALLOWANCE)?.flatten(),
+        })
+    }
 }
 
 fn now() -> Duration {
@@ -221,10 +373,13 @@ fn store(dir: &Path, name: &str, value: &impl Serialize) -> io::Result<()> {
     File::open(dir)?.sync_all()
 }
 
+fn recent(sent: Option<Duration>) -> bool {
+    sent.is_some_and(|sent| sent + LEASE - MARGIN > now())
+}
+
 impl Lead {
     fn renewed(&self) -> bool {
-        let last = self.peer.max(self.witness);
-        last.is_some_and(|sent| sent + LEASE - MARGIN > now())
+        recent(self.peer.max(self.witness))
     }
 }
 
@@ -262,11 +417,14 @@ impl Authority {
                 lead: None,
                 head: None,
                 confirmed: None,
+                both: None,
                 synced: false,
+                report: None,
+                alone: false,
                 reason: "waiting for a primary".into(),
                 fault: None,
             }),
-            proof: Mutex::new(load(dir, PROOF)?),
+            evidence: Mutex::new(Evidence::load(dir)?),
         })
     }
 
@@ -278,6 +436,8 @@ impl Authority {
         state.ballot = ballot;
         state.lead = None;
         state.synced = false;
+        state.report = None;
+        state.alone = false;
         state.reason.clear();
         Ok(())
     }
@@ -307,14 +467,7 @@ impl Authority {
                 {
                     return Err(format!("the mandate of {primary} can still be valid"));
                 }
-                if let Some(proof) = &*self.proof.lock().unwrap()
-                    && proof.seq > head.seq
-                {
-                    return Err(format!(
-                        "copy {node} is too old: it ends at {}, both copies confirmed {}",
-                        head.seq, proof.seq
-                    ));
-                }
+                self.covers(node, head)?;
                 if let Some(own) = &state.head
                     && own.seq > head.seq
                 {
@@ -325,12 +478,22 @@ impl Authority {
                     state.expires = now() + LEASE;
                 }
             }
-            Action::Renew | Action::Prove(_) | Action::Replicate(_) => {
+            Action::Renew(_) | Action::Prove(..) | Action::Allow(_) | Action::Replicate(_) => {
                 if term < current || (term == current && state.ballot.primary != Some(node)) {
                     return Err(format!("the mandate of term {term} has ended"));
                 }
                 // Two other votes decided: this voter missed the election.
                 if term > current {
+                    if state.ballot.member.is_none() {
+                        // The old primary may just have proved a change that
+                        // neither the new one nor its voter knew about.
+                        match &message.action {
+                            Action::Renew(Some(head)) | Action::Prove(head, _) => {
+                                self.covers(node, head)?;
+                            }
+                            _ => return Err("the primary must show its journal first".into()),
+                        }
+                    }
                     self.adopt(state, term, node).map_err(failed)?;
                 }
                 state.expires = now() + LEASE;
@@ -349,42 +512,96 @@ impl Authority {
         Ok(())
     }
 
-    /// Store the last change known to be on both copies. It never goes back.
-    pub fn keep_proof(&self, head: &Head) -> Result<(), String> {
-        let mut proof = self.proof.lock().unwrap();
-        match &*proof {
-            Some(known) if known == head => return Ok(()),
-            Some(known) if known.seq >= head.seq => {
-                return Err(format!("change {} is already confirmed", known.seq));
-            }
-            _ => (),
+    /// Refuse a journal that lacks the last proven change.
+    fn covers(&self, node: Id, head: &Head) -> Result<(), String> {
+        let evidence = self.evidence.lock().unwrap();
+        let Some(proof) = evidence.proof.as_ref().filter(|p| p.seq > head.seq) else {
+            return Ok(());
+        };
+        let holder = match evidence.alone {
+            Some(alone) => format!("only copy {} has the confirmed changes up to", alone.node),
+            None => "both copies confirmed".into(),
+        };
+        Err(format!(
+            "copy {node} is too old: it ends at {}, {holder} {}",
+            head.seq, proof.seq
+        ))
+    }
+
+    /// Store the last change known to be complete. It never goes back.
+    pub fn keep_proof(&self, head: &Head, node: Id, origin: Origin) -> Result<(), String> {
+        let evidence = &mut *self.evidence.lock().unwrap();
+        let known = evidence.proof.as_ref();
+        let newer = known != Some(head);
+        if newer && known.is_some_and(|known| known.seq >= head.seq) {
+            let known = known.map_or(0, |known| known.seq);
+            return Err(format!("change {known} is already confirmed"));
         }
-        store(&self.dir, PROOF, head).map_err(|e| format!("cannot store the proof: {e}"))?;
-        *proof = Some(head.clone());
+        let mut alone = evidence.alone;
+        match origin {
+            Origin::Known => (),
+            Origin::Both => alone = None,
+            Origin::Alone(_) if !newer => (),
+            Origin::Alone(base) => {
+                let next = Alone {
+                    node,
+                    base: alone.map_or(base.max(known.map_or(0, |k| k.seq)), |a| a.base),
+                    since: alone.map_or_else(unix_time, |a| a.since),
+                };
+                Report::new(evidence.allowance, Some(next)).check(head.seq)?;
+                alone = Some(next);
+            }
+        }
+        if newer || alone != evidence.alone {
+            store(&self.dir, PROOF, &(head, alone))
+                .map_err(|e| format!("cannot store the proof: {e}"))?;
+            evidence.proof = Some(head.clone());
+            evidence.alone = alone;
+        }
+        Ok(())
+    }
+
+    fn set_allowance(&self, allowance: Option<Allowance>) -> Result<(), String> {
+        let mut evidence = self.evidence.lock().unwrap();
+        store(&self.dir, ALLOWANCE, &allowance)
+            .map_err(|e| format!("cannot store the degraded mode: {e}"))?;
+        evidence.allowance = allowance;
         Ok(())
     }
 
     /// Decide as a voter. A granted answer is durable.
     pub fn answer(&self, message: &Message) -> Answer {
-        let mut result = self.judge(message);
-        if let (Ok(()), Action::Prove(head)) = (&result, &message.action) {
-            result = self.keep_proof(head);
-        }
-        let proof = self.proof.lock().unwrap().clone();
+        let result = self.judge(message).and_then(|()| match &message.action {
+            Action::Prove(head, origin) => {
+                self.keep_proof(head, message.node, *origin)?;
+                // An election may have used the previous proof meanwhile.
+                self.judge(message)
+            }
+            Action::Allow(allowance) => {
+                if self.state.lock().unwrap().ballot.member.is_some() {
+                    return Err("only the witness decides about the degraded mode".into());
+                }
+                self.set_allowance(*allowance)
+            }
+            _ => Ok(()),
+        });
         let state = self.state.lock().unwrap();
+        let evidence = self.evidence.lock().unwrap();
         // Only the other copy of this pair may learn about its state.
         let known = message.pair == state.ballot.pair && state.ballot.member != Some(message.node);
+        let witness = state.ballot.member.is_none();
         Answer {
             granted: result.is_ok(),
             term: if known { state.ballot.term } else { 0 },
             reason: result.err().unwrap_or_default(),
-            proof: proof.filter(|_| known),
+            proof: evidence.proof.clone().filter(|_| known),
+            report: (known && witness).then(|| Report::new(evidence.allowance, evidence.alone)),
             head: state.head.clone().filter(|_| known),
         }
     }
 
     pub fn proof(&self) -> Option<Head> {
-        self.proof.lock().unwrap().clone()
+        self.evidence.lock().unwrap().proof.clone()
     }
 
     fn message(&self, term: u64, action: Action) -> Message {
@@ -401,8 +618,12 @@ impl Authority {
         self.message(term, Action::Campaign(head, binding))
     }
 
-    pub fn prove(&self, term: u64, head: Head) -> Message {
-        self.message(term, Action::Prove(head))
+    pub fn prove(&self, term: u64, head: Head, origin: Origin) -> Message {
+        self.message(term, Action::Prove(head, origin))
+    }
+
+    pub fn allow(&self, term: u64, allowance: Option<Allowance>) -> Message {
+        self.message(term, Action::Allow(allowance))
     }
 
     pub fn resign(&self, term: u64) -> Message {
@@ -486,10 +707,59 @@ impl Authority {
     /// Whether the other copy recently confirmed the mandate.
     pub fn peer_alive(&self) -> bool {
         let state = self.state.lock().unwrap();
-        state
-            .lead
+        state.lead.as_ref().is_some_and(|lead| recent(lead.peer))
+    }
+
+    /// Remember what the witness said about the degraded mode.
+    pub fn note(&self, answer: &Answer) {
+        if answer.report.is_some() {
+            self.state.lock().unwrap().report = answer.report;
+        }
+    }
+
+    /// Whether the operator and the witness accept changes up to this one on
+    /// a single copy. The witness checks again before it stores the proof.
+    pub fn may_continue_alone(&self, seq: u64) -> Result<(), String> {
+        let state = self.state.lock().unwrap();
+        state.check_alone(seq)
+    }
+
+    /// Complete the last local change without the other copy.
+    pub fn commit_alone(&self, volume: &mut Volume, witness: &Path) -> io::Result<()> {
+        let term = self
+            .term()
+            .ok_or_else(|| io::Error::other("the mandate has ended"))?;
+        // From here on, this voter refuses a candidate without the change.
+        self.publish(volume);
+        let head = volume.head()?;
+        let base = self
+            .state
+            .lock()
+            .unwrap()
+            .both
             .as_ref()
-            .is_some_and(|lead| lead.peer.is_some_and(|sent| sent + LEASE - MARGIN > now()))
+            .map_or(0, |h| h.seq);
+        let message = self.prove(term, head, Origin::Alone(base));
+        let answer = ask(witness, &message, STORE)
+            .map_err(|e| io::Error::other(format!("the witness does not answer: {e}")))?;
+        self.note(&answer);
+        if !answer.granted {
+            return Err(io::Error::other(answer.reason));
+        }
+        let mut state = self.state.lock().unwrap();
+        if state.lead.is_none() || state.ballot.term != term {
+            // This copy voted for the other one before it had the change.
+            return Err(io::Error::other("the mandate has ended"));
+        }
+        if !state.alone {
+            state.alone = true;
+            eprintln!(
+                "node: WARNING: changes are stored on this copy only. \
+                 They are lost if its disk fails before the other copy returns"
+            );
+        }
+        drop(state);
+        volume.confirm()
     }
 
     /// Whether the other copy is primary, is alive, and has this term.
@@ -551,9 +821,14 @@ impl Authority {
         }
     }
 
-    pub fn set_synced(&self, result: Result<(), &io::Error>) {
+    /// Report whether both copies end at the given change.
+    pub fn set_synced(&self, result: Result<Head, &io::Error>) {
         let mut state = self.state.lock().unwrap();
         state.synced = result.is_ok();
+        let result = result.map(|head| {
+            state.both = Some(head);
+            state.alone = false;
+        });
         let reason = result.map_or_else(|e| e.to_string(), |()| String::new());
         if state.reason != reason {
             // Clients can retry often: only log what changed.
@@ -577,29 +852,59 @@ impl Authority {
         let known = self.knows_primary();
         let state = self.state.lock().unwrap();
         let confirmed = state.confirmed.as_ref().map(|head| head.seq);
+        let end = state.head.as_ref().map_or(0, |head| head.seq);
+        let synced = serving && state.synced && peer_alive;
+        let alone = state.check_alone(end + 1);
+        let marked = state.report.and_then(|report| report.alone);
+        let unreplicated = match marked {
+            Some(alone) if !synced && !known => end.saturating_sub(alone.base),
+            _ => 0,
+        };
+        let peer = if state.reason.is_empty() {
+            "the other copy is offline"
+        } else {
+            &state.reason
+        };
         let (access, reason) = if !serving {
             (Access::None, state.reason.clone())
-        } else if state.synced && peer_alive {
+        } else if synced {
             (Access::Write, String::new())
+        } else if confirmed == Some(end) && alone.is_ok() {
+            let reason = format!(
+                "{peer}, new changes are stored on this copy only: \
+                 they are lost if its disk fails before the other copy returns"
+            );
+            (Access::Write, reason)
         } else if let Some(seq) = confirmed {
-            let end = state.head.as_ref().map_or(seq, |head| head.seq);
-            let mut reason = if state.reason.is_empty() {
-                "the other copy is offline".into()
-            } else {
-                state.reason.clone()
-            };
-            reason += ", changes need both copies";
+            let mut reason = peer.to_string();
+            if let Err(limit) = &alone
+                && !reason.contains(limit)
+            {
+                reason += &format!(", {limit}");
+            }
             if end > seq {
                 reason += &format!(", change {end} is hidden: it may be missing there");
             }
             (Access::Read, reason)
         } else {
-            let end = state.head.as_ref().map_or(0, |head| head.seq);
             let reason = format!(
                 "uncertain history: change {end} may be missing on the other copy. \
                  Start the other copy to resolve it, and keep both journals"
             );
             (Access::None, reason)
+        };
+        let allowed = state
+            .report
+            .is_some_and(|report| report.allowance.is_some());
+        let expired = state.report.is_some_and(|r| r.check(end + 1).is_err());
+        let degraded = if known || !allowed {
+            Degraded::Off
+        } else if synced || marked.is_none() {
+            Degraded::Allowed
+        } else if expired {
+            Degraded::Expired
+        } else {
+            Degraded::Active
         };
         let role = if state.fault.is_some() {
             "damaged"
@@ -618,9 +923,16 @@ impl Authority {
             } else {
                 state.ballot.primary.filter(|_| known)
             },
-            seq: state.head.as_ref().map_or(0, |head| head.seq),
+            seq: end,
             confirmed,
             access,
+            copies: match access {
+                _ if !serving => 0,
+                _ if synced => 2,
+                _ => 1,
+            },
+            unreplicated,
+            degraded,
             reason,
         }
     }
@@ -653,8 +965,9 @@ impl Authority {
             loop {
                 if let Some(term) = authority.lead_term() {
                     let sent = now();
-                    let message = authority.message(term, Action::Renew);
+                    let message = authority.message(term, Action::Renew(authority.head()));
                     if let Ok(answer) = ask(&path, &message, RENEW) {
+                        authority.note(&answer);
                         authority.renewed(voter, term, sent, &answer);
                     }
                 }
@@ -666,18 +979,22 @@ impl Authority {
             let mut reported = None;
             loop {
                 thread::sleep(RENEW);
-                let confirmed = authority.state.lock().unwrap().confirmed.clone();
-                if let (Some(term), Some(head)) = (authority.term(), confirmed)
+                let both = authority.state.lock().unwrap().both.clone();
+                if let (Some(term), Some(head)) = (authority.term(), both)
                     && authority.is_serving()
                     && reported.as_ref() != Some(&head)
                 {
-                    let message = authority.prove(term, head.clone());
-                    if ask(&path, &message, 10 * RENEW).is_ok_and(|a| a.granted) {
+                    let message = authority.prove(term, head.clone(), Origin::Both);
+                    if ask(&path, &message, STORE).is_ok_and(|a| a.granted) {
                         reported = Some(head);
                     }
                 }
             }
         });
+    }
+
+    fn head(&self) -> Option<Head> {
+        self.state.lock().unwrap().head.clone()
     }
 
     /// Unlike `term`, also after the promises ended. A voter still accepts a

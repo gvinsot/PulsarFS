@@ -1,6 +1,7 @@
 //! Two copies and a witness as separate processes. The tests stop them at
 //! exact steps, and check what the elected copy shows and accepts.
 use std::fs::{self, File};
+use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::thread;
@@ -87,8 +88,9 @@ impl Cluster {
             "c" => ["witness", "c", "lab"].map(String::from).to_vec(),
             _ => {
                 let peer = if name == "a" { "b" } else { "a" };
-                let peer = format!("{peer}/peer.sock");
-                ["node", name, "lab", name, &peer, "c/witness.sock"]
+                self.connect(name, peer);
+                let links = [format!("{name}-{peer}"), format!("{name}-c")];
+                ["node", name, "lab", name, &links[0], &links[1]]
                     .map(String::from)
                     .to_vec()
             }
@@ -106,6 +108,29 @@ impl Cluster {
             .spawn()
             .unwrap();
         *self.slot(name) = Some(Server(child));
+    }
+
+    /// Each copy reaches the others through links, like through tunnels.
+    fn connect(&self, name: &str, peer: &str) {
+        for (link, target) in [
+            (format!("{name}-{peer}"), format!("{peer}/peer.sock")),
+            (format!("{name}-c"), "c/witness.sock".into()),
+        ] {
+            if !self.path(&link).is_symlink() {
+                symlink(target, self.path(&link)).unwrap();
+            }
+        }
+    }
+
+    /// Cut all connections of a copy, which keeps running.
+    fn isolate(&self, name: &'static str) {
+        for link in [
+            format!("{name}-c"),
+            format!("{name}-{}", other(name)),
+            format!("{}-{name}", other(name)),
+        ] {
+            fs::remove_file(self.path(&link)).unwrap();
+        }
     }
 
     /// Like a power failure of the process: SIGKILL.
@@ -636,4 +661,318 @@ fn fixed_roles_can_be_converted_but_not_mixed() {
             .unwrap();
         assert!(!out.status.success(), "{args:?}");
     }
+}
+
+fn field<'a>(status: &'a str, name: &str) -> &'a str {
+    let start = status.find(&format!(" {name}=")).unwrap() + name.len() + 2;
+    status[start..].split(' ').next().unwrap()
+}
+
+/// Lose one copy with the degraded mode, and restart the other one alone.
+fn continue_without(lost: &'static str, leads: bool) {
+    let survivor = other(lost);
+    let mut c = Cluster::led_by(if leads { lost } else { survivor });
+    let primary = if leads { lost } else { survivor };
+    c.ok(primary, &["create", "f"]);
+    c.ok(primary, &["degraded", "allow", "1h"]);
+    c.ok(primary, &["append", "f", "one"]);
+    c.wait(primary, "copies=2 unreplicated=0 degraded=allowed");
+    c.stop(lost);
+    if leads {
+        c.wait(survivor, "access=write");
+    }
+    // A primary continues at once, without an error for the client.
+    c.ok(survivor, &["append", "f", "two"]);
+    c.ok(survivor, &["sync"]);
+    c.ok(survivor, &["mkdir", "d"]);
+    assert_eq!(c.ok(survivor, &["cat", "f"]), "onetwo");
+    c.refused(survivor, &["compact"]);
+    let status = c.wait(survivor, "degraded=active");
+    assert!(status.contains("access=write copies=1"), "{status}");
+    assert!(field(&status, "unreplicated").parse::<u64>().unwrap() >= 2);
+    assert!(status.contains("lost if its disk fails"), "{status}");
+
+    // The last change survives, even directly before the crash.
+    c.ok(survivor, &["append", "f", "three"]);
+    c.stop(survivor);
+    c.start(survivor);
+    c.wait(survivor, "access=write");
+    assert_eq!(c.ok(survivor, &["cat", "f"]), "onetwothree");
+    assert_eq!(c.ok(survivor, &["ls", "/"]), "d\nf\n");
+    c.ok(survivor, &["append", "f", "four"]);
+
+    c.start(lost);
+    c.wait(survivor, "copies=2 unreplicated=0 degraded=allowed");
+    assert_eq!(c.writable(), survivor);
+    c.ok(survivor, &["append", "f", "five"]);
+    assert_eq!(c.ok(survivor, &["cat", "f"]), "onetwothreefourfive");
+    assert_eq!(c.journal("a"), c.journal("b"));
+}
+
+#[test]
+fn degraded_mode_continues_without_primary_a() {
+    continue_without("a", true);
+}
+
+#[test]
+fn degraded_mode_continues_without_primary_b() {
+    continue_without("b", true);
+}
+
+#[test]
+fn degraded_mode_continues_without_replica_a() {
+    continue_without("a", false);
+}
+
+#[test]
+fn degraded_mode_continues_without_replica_b() {
+    continue_without("b", false);
+}
+
+/// Write on one copy only, then offer the other one to the witness.
+fn return_outdated(stale: &'static str) {
+    let current = other(stale);
+    let mut c = Cluster::led_by(current);
+    c.ok(current, &["create", "f"]);
+    c.ok(current, &["append", "f", "one"]);
+    c.ok(current, &["degraded", "allow", "1h"]);
+    c.stop(stale);
+    c.ok(current, &["append", "f", "two"]);
+    // No time for a periodic report: the change itself must store the proof.
+    c.stop(current);
+    c.stop("c");
+    let before = c.journal(stale);
+    c.start("c");
+    c.start(stale);
+    let status = c.wait(stale, "too old");
+    assert!(status.contains("access=none"), "{status}");
+    let end = Instant::now() + Duration::from_secs(8);
+    while Instant::now() < end {
+        assert!(!c.status(stale).contains("role=primary"), "{}", c.logs());
+        c.refused(stale, &["cat", "f"]);
+        c.refused(stale, &["append", "f", "x"]);
+        thread::sleep(Duration::from_millis(200));
+    }
+    assert_eq!(c.journal(stale), before);
+    c.start(current);
+    c.wait(current, "copies=2");
+    assert_eq!(c.ok(current, &["cat", "f"]), "onetwo");
+    c.ok(current, &["sync"]);
+    assert_eq!(c.journal("a"), c.journal("b"));
+}
+
+#[test]
+fn outdated_copy_a_cannot_replace_copy_b() {
+    return_outdated("a");
+}
+
+#[test]
+fn outdated_copy_b_cannot_replace_copy_a() {
+    return_outdated("b");
+}
+
+#[test]
+fn a_single_copy_stops_without_the_witness_or_the_permission() {
+    let mut c = Cluster::new();
+    let primary = c.writable();
+    let lost = other(primary);
+    c.ok(primary, &["create", "f"]);
+    c.refused(lost, &["degraded", "allow", "1h"]);
+    c.ok(primary, &["degraded", "allow", "1h"]);
+    c.stop(lost);
+    c.ok(primary, &["append", "f", "one"]);
+    c.stop("c");
+    let cut = Instant::now();
+    // Not even within the remaining time of the mandate.
+    c.refused(primary, &["append", "f", "two"]);
+    c.refused(primary, &["sync"]);
+    let status = c.wait(primary, "access=none");
+    assert!(cut.elapsed() < Duration::from_secs(8));
+    c.refused(primary, &["append", "f", "three"]);
+    c.refused(primary, &["cat", "f"]);
+    c.wait(primary, "witness: no answer");
+    assert_ne!(field(&status, "unreplicated"), "0", "{status}");
+
+    c.start("c");
+    c.wait(primary, "access=write");
+    // The uncertain change was stored once. The later one was refused.
+    assert_eq!(c.ok(primary, &["cat", "f"]), "onetwo");
+
+    c.ok(primary, &["degraded", "deny"]);
+    let before = c.journal(primary);
+    c.refused(primary, &["append", "f", "x"]);
+    c.refused(primary, &["sync"]);
+    assert_eq!(c.journal(primary), before);
+    let status = c.wait(primary, "degraded=off");
+    assert!(status.contains("access=read"), "{status}");
+    assert!(status.contains("changes need both copies"), "{status}");
+    // The setting survives a restart, and so do the changes made before.
+    c.stop("c");
+    c.stop(primary);
+    c.start("c");
+    c.start(primary);
+    c.wait(primary, "access=read");
+    assert_eq!(c.ok(primary, &["cat", "f"]), "onetwo");
+    c.refused(primary, &["append", "f", "x"]);
+    c.start(lost);
+    c.wait(primary, "copies=2 unreplicated=0 degraded=off");
+    c.ok(primary, &["append", "f", "three"]);
+    assert_eq!(c.journal("a"), c.journal("b"));
+}
+
+#[test]
+fn degraded_mode_stops_at_its_limits() {
+    let mut c = Cluster::new();
+    let primary = c.writable();
+    let lost = other(primary);
+    c.ok(primary, &["create", "f"]);
+    for limit in [&["0"][..], &["1h", "0"], &["x"], &["1h", "2", "3"]] {
+        let args = [&["degraded", "allow"], limit].concat();
+        c.refused(primary, &args);
+    }
+    c.ok(primary, &["degraded", "allow", "1h", "2"]);
+    for _ in 0..2 {
+        c.stop(lost);
+        c.ok(primary, &["append", "f", "1"]);
+        c.ok(primary, &["append", "f", "2"]);
+        let before = c.journal(primary);
+        c.refused(primary, &["append", "f", "3"]);
+        assert_eq!(c.journal(primary), before);
+        let status = c.wait(primary, "degraded=expired");
+        assert!(status.contains("limit of 2 changes"), "{status}");
+        assert!(status.contains("access=read copies=1 unreplicated=2"));
+        c.ok(primary, &["cat", "f"]);
+        // Equal copies start a new count.
+        c.start(lost);
+        c.wait(primary, "copies=2 unreplicated=0 degraded=allowed");
+        thread::sleep(Duration::from_secs(3));
+    }
+    c.ok(primary, &["degraded", "allow", "4s"]);
+    c.stop(lost);
+    c.ok(primary, &["append", "f", "3"]);
+    let status = c.wait(primary, "degraded=expired");
+    assert!(status.contains("limit of 4 seconds"), "{status}");
+    c.refused(primary, &["append", "f", "4"]);
+    // The operator can extend it.
+    c.ok(primary, &["degraded", "allow", "1h"]);
+    c.ok(primary, &["append", "f", "4"]);
+    assert_eq!(c.ok(primary, &["cat", "f"]), "121234");
+}
+
+/// Stop a single copy before or after the witness has the proof.
+#[cfg(debug_assertions)]
+#[test]
+fn interrupted_changes_on_a_single_copy_are_stored_once() {
+    thread::scope(|scope| {
+        for step in ["published", "witnessed"] {
+            scope.spawn(move || {
+                let mut c = Cluster::new();
+                let primary = c.writable();
+                c.ok(primary, &["create", "f"]);
+                c.ok(primary, &["degraded", "allow", "1h"]);
+                c.stop(other(primary));
+                c.ok(primary, &["append", "f", "one"]);
+                c.arm(primary, step);
+                c.refused(primary, &["append", "f", "two"]);
+                c.crashed(primary);
+                c.start(primary);
+                c.wait(primary, "access=write");
+                let mut expected = c.ok(primary, &["cat", "f"]);
+                assert!(["one", "onetwo"].contains(&expected.as_str()));
+                // The second step can also stop before the append itself.
+                assert!(step == "witnessed" || expected == "onetwo");
+                c.ok(primary, &["append", "f", "three"]);
+                expected += "three";
+                c.start(other(primary));
+                c.wait(primary, "copies=2");
+                assert_eq!(c.ok(primary, &["cat", "f"]), expected);
+                assert_eq!(c.journal("a"), c.journal("b"));
+            });
+        }
+    });
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn a_different_history_is_kept_and_never_elected() {
+    let mut c = Cluster::new();
+    let old = c.writable();
+    let new = other(old);
+    c.ok(old, &["create", "f"]);
+    c.ok(old, &["degraded", "allow", "1h"]);
+    c.ok(old, &["append", "f", "one"]);
+    c.arm(old, "published");
+    c.refused(old, &["append", "f", "lost"]);
+    c.crashed(old);
+    c.wait(new, "access=write");
+    c.ok(new, &["append", "f", "two"]);
+    // The old copy ends with a change that nobody confirmed.
+    let branch = c.journal(old);
+    c.start(old);
+    let status = c.wait(new, "divergent");
+    assert!(status.contains("access=write copies=1"), "{status}");
+    c.ok(new, &["append", "f", "three"]);
+    assert_eq!(c.ok(new, &["cat", "f"]), "onetwothree");
+    c.stop(new);
+    c.wait(old, "too old");
+    c.refused(old, &["cat", "f"]);
+    assert_eq!(c.journal(old), branch);
+
+    // The operator keeps the old directory and starts with an empty one.
+    c.stop(old);
+    fs::rename(c.path(old), c.path("kept")).unwrap();
+    c.start(new);
+    c.start(old);
+    c.wait(new, "copies=2 unreplicated=0");
+    assert_eq!(c.ok(new, &["cat", "f"]), "onetwothree");
+    assert_eq!(c.journal("a"), c.journal("b"));
+    assert_eq!(c.journal("kept"), branch);
+}
+
+/// The only current copy keeps running, but cannot reach anybody.
+fn isolate_current(current: &'static str) {
+    let stale = other(current);
+    let mut c = Cluster::led_by(current);
+    c.ok(current, &["create", "f"]);
+    c.ok(current, &["degraded", "allow", "1h"]);
+    c.stop(stale);
+    c.ok(current, &["append", "f", "one"]);
+    c.isolate(current);
+    c.refused(current, &["append", "f", "two"]);
+    let before = c.journal(stale);
+    // The outdated copy only reaches the witness.
+    symlink("c/witness.sock", c.path("link")).unwrap();
+    fs::rename(c.path("link"), c.path(&format!("{stale}-c"))).unwrap();
+    symlink("nowhere", c.path(&format!("{stale}-{current}"))).unwrap();
+    c.start(stale);
+    c.wait(stale, "too old");
+    c.wait(current, "access=none");
+    let end = Instant::now() + Duration::from_secs(8);
+    while Instant::now() < end {
+        assert!(c.primaries().is_empty(), "{}", c.logs());
+        for name in [stale, current] {
+            c.refused(name, &["cat", "f"]);
+            c.refused(name, &["append", "f", "x"]);
+        }
+        thread::sleep(Duration::from_millis(200));
+    }
+    assert_eq!(c.journal(stale), before);
+
+    fs::remove_file(c.path(&format!("{stale}-{current}"))).unwrap();
+    c.connect(stale, current);
+    c.connect(current, stale);
+    c.wait(current, "copies=2 unreplicated=0");
+    // The change during the interruption was uncertain, and exists once.
+    assert_eq!(c.ok(current, &["cat", "f"]), "onetwo");
+    assert_eq!(c.journal("a"), c.journal("b"));
+}
+
+#[test]
+fn an_isolated_copy_a_stops_and_copy_b_stays_outdated() {
+    isolate_current("a");
+}
+
+#[test]
+fn an_isolated_copy_b_stops_and_copy_a_stays_outdated() {
+    isolate_current("b");
 }

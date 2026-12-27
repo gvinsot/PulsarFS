@@ -1,7 +1,7 @@
 use crate::fs::{Attr, Change, Entry, Ids, Limits, MAX_IO, MODE, New, ROOT, Reply, Request, Seek};
 use crate::journal::{Head, Volume};
 use crate::lease::{Action, Leases, Session, Token};
-use crate::mandate::{Access, Authority, Id, Status, failpoint};
+use crate::mandate::{Access, Allowance, Authority, Degraded, Id, Status, failpoint};
 use crate::rpc::{
     MAINTENANCE_TIMEOUT, MAX_FRAME, PEER_TIMEOUT, call, configure, decode, encode, invalid,
     receive, send,
@@ -28,6 +28,7 @@ pulsarfs primary DIR PAIR REPLICA_SOCKET
 pulsarfs node DIR PAIR (a|b) PEER_SOCKET WITNESS_SOCKET  (votes decide which copy is primary)
 pulsarfs witness DIR PAIR  (third vote, stores no files)
 pulsarfs status API_SOCKET
+pulsarfs degraded API_SOCKET (allow DURATION [CHANGES]|deny)  (changes on one copy, can lose data)
 pulsarfs reclaim DIR PAIR REPLICA_SOCKET  (offline: ignores open files, unmount all clients first)
 pulsarfs mount API_SOCKET MOUNTPOINT [--allow-other]  (default as root)
 pulsarfs docker API_SOCKET MOUNTPOINT [PLUGIN_SOCKET]
@@ -156,6 +157,7 @@ pub(crate) enum Link {
     /// The primary needs a valid mandate for each session.
     Elected {
         socket: PathBuf,
+        witness: PathBuf,
         authority: Arc<Authority>,
     },
 }
@@ -164,7 +166,9 @@ impl Link {
     fn connect(&self, volume: &mut Volume) -> io::Result<(UnixStream, Head)> {
         let (socket, elected) = match self {
             Link::Fixed(socket) => (socket, None),
-            Link::Elected { socket, authority } => (socket, Some(authority)),
+            Link::Elected {
+                socket, authority, ..
+            } => (socket, Some(authority)),
         };
         if elected.is_some_and(|a| !a.peer_alive()) {
             return Err(io::Error::new(
@@ -181,6 +185,7 @@ impl Link {
             return Ok((peer, head));
         };
         send(&peer, &authority.replicate(volume.head()?)?)?;
+        self.wait(&peer)?;
         let answer: crate::mandate::Answer = decode(&receive(&peer)?)?;
         let Some(head) = answer.head.filter(|_| answer.granted) else {
             return Err(io::Error::other(format!(
@@ -227,6 +232,30 @@ impl Link {
             Link::Fixed(_) => Ok(()),
             Link::Elected { authority, .. } => authority.wait(peer, || authority.peer_alive()),
         }
+    }
+
+    /// Continue without the other copy if the operator allows it. Complete
+    /// all local changes first, then accept `more` new ones.
+    fn continue_alone(&self, volume: &mut Volume, err: io::Error, more: u64) -> io::Result<()> {
+        let err = self.failed(err);
+        let Link::Elected {
+            authority, witness, ..
+        } = self
+        else {
+            return Err(err);
+        };
+        let head = volume.head()?;
+        if authority.may_continue_alone(head.seq + more).is_err() {
+            return Err(err);
+        }
+        if volume.confirmed().as_ref() != Some(&head) {
+            authority.commit_alone(volume, witness).map_err(|e| {
+                authority.set_synced(Err(&e));
+                err
+            })?;
+        }
+        failpoint("witnessed");
+        Ok(())
     }
 
     fn failed(&self, err: io::Error) -> io::Error {
@@ -292,7 +321,7 @@ fn synchronize(volume: &mut Volume, link: &Link) -> io::Result<UnixStream> {
     let peer = reconnect(volume, link)?;
     volume.confirm()?;
     if let Link::Elected { authority, .. } = link {
-        authority.set_synced(Ok(()));
+        authority.set_synced(Ok(volume.head()?));
     }
     Ok(peer)
 }
@@ -301,7 +330,16 @@ fn synchronize(volume: &mut Volume, link: &Link) -> io::Result<UnixStream> {
 /// touching local state. A lost ACK leaves an uncertain result: on the next
 /// request reconnect() resends the missing suffix, never the client operation.
 pub(crate) fn execute(volume: &mut Volume, link: &Link, request: Request) -> io::Result<Reply> {
-    let peer = synchronize(volume, link).map_err(|e| link.failed(e))?;
+    let peer = match synchronize(volume, link) {
+        Ok(peer) => Some(peer),
+        // The other copy must confirm a compaction.
+        Err(e) if matches!(request, Request::Compact(_)) => return Err(link.failed(e)),
+        Err(e) => {
+            let more = matches!(request, Request::Change(_) | Request::OpenLocks);
+            link.continue_alone(volume, e, more.into())?;
+            None
+        }
+    };
     let request = match request {
         Request::OpenLocks => {
             // A delayed cleanup must never match another mount, even if an
@@ -314,6 +352,7 @@ pub(crate) fn execute(volume: &mut Volume, link: &Link, request: Request) -> io:
     };
     let result = match request {
         Request::Compact(keep) => {
+            let peer = peer.ok_or_else(|| io::Error::from_raw_os_error(libc::EIO))?;
             // Both services already have the same head. Compact independently
             // so the common case only transfers the command and acknowledgment.
             configure(&peer, maintenance_timeout(volume))?;
@@ -328,17 +367,29 @@ pub(crate) fn execute(volume: &mut Volume, link: &Link, request: Request) -> io:
             let bytes = volume.prepare(change, timestamp(SystemTime::now())?)?;
             volume.append_unconfirmed(&bytes).and_then(|reply| {
                 failpoint("published");
-                replicate(volume, link, &peer, volume.head()?.seq, &bytes)
-                    .map_err(|e| link.failed(e))?;
+                let head = volume.head()?;
+                let sent = match &peer {
+                    Some(peer) => replicate(volume, link, peer, head.seq, &bytes),
+                    None => Err(io::Error::other("the other copy is offline")),
+                };
+                if let Err(e) = sent {
+                    link.continue_alone(volume, e, 0)?;
+                    return Ok(reply);
+                }
                 failpoint("replicated");
                 volume.confirm()?;
+                if let Link::Elected { authority, .. } = link {
+                    authority.set_synced(Ok(head));
+                }
                 Ok(reply)
             })
         }
         query => volume.query(query),
     };
     // Empty frame ends the session. The last durable ACK already decided the result.
-    let _ = send(&peer, &[]);
+    if let Some(peer) = peer {
+        let _ = send(&peer, &[]);
+    }
     result
 }
 
@@ -425,6 +476,9 @@ impl Primary {
             seq: self.volume.head()?.seq,
             confirmed,
             access,
+            copies: if access == Access::Write { 2 } else { 1 },
+            unreplicated: 0,
+            degraded: Degraded::Off,
             reason: reason.into(),
         })
     }
@@ -487,6 +541,8 @@ impl Primary {
             }
             Request::Lease(token, action) => self.lease(token, action),
             Request::Status => self.status().map(Reply::Status),
+            // Fixed roles have no witness that could keep the proof.
+            Request::Degraded(_) => Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP)),
             request => self.execute(request),
         }
     }
@@ -661,6 +717,23 @@ pub fn mode(input: &str) -> io::Result<u16> {
         .ok_or_else(|| invalid("expected an octal mode up to 7777"))
 }
 
+/// A number of seconds, or a number with a unit.
+fn duration(input: &str) -> io::Result<u64> {
+    let (digits, unit) = match input.as_bytes().last() {
+        Some(b's') => (&input[..input.len() - 1], 1),
+        Some(b'm') => (&input[..input.len() - 1], 60),
+        Some(b'h') => (&input[..input.len() - 1], 60 * 60),
+        Some(b'd') => (&input[..input.len() - 1], 24 * 60 * 60),
+        _ => (input, 1),
+    };
+    digits
+        .parse::<NonZeroU64>()
+        .map_err(invalid)?
+        .get()
+        .checked_mul(unit)
+        .ok_or_else(|| invalid("duration too long"))
+}
+
 fn limits(bytes: &OsStr, inodes: &OsStr) -> io::Result<Limits> {
     let limits = Limits {
         bytes: size(text(bytes)?)?,
@@ -794,6 +867,25 @@ pub fn run(args: Vec<OsString>) -> io::Result<()> {
                 return Err(invalid("expected status"));
             };
             return writeln!(io::stdout(), "{status}");
+        }
+        ("degraded", [action]) if action == "deny" => {
+            return call(socket, Request::Degraded(None)).map(|_| ());
+        }
+        ("degraded", [action, limit @ ..]) if action == "allow" && matches!(limit.len(), 1 | 2) => {
+            let changes = limit.get(1).map(|count| {
+                let count: NonZeroU64 = text(count)?.parse().map_err(invalid)?;
+                Ok::<_, io::Error>(count.get())
+            });
+            let allowance = Allowance {
+                seconds: duration(text(&limit[0])?)?,
+                changes: changes.transpose()?,
+            };
+            call(socket, Request::Degraded(Some(allowance)))?;
+            eprintln!(
+                "warning: while one copy is offline, changes are stored on a single disk. \
+                 They are lost if it fails before the other copy returns"
+            );
+            return Ok(());
         }
         ("reclaim", [pair, peer]) => return reclaim(socket, text(pair)?, Path::new(peer)),
         ("watch-locks", [id]) => {

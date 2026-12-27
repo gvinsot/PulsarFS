@@ -16,7 +16,7 @@ pub const MAINTENANCE_TIMEOUT: u64 = 120;
 // The primary bounds its own wait by the volume size, which clients do not know.
 const COMPACT_TIMEOUT: u64 = 24 * 60 * 60;
 // Reject older replicas before publishing records they cannot replay.
-const MAGIC: &[u8; 4] = b"PF10";
+const MAGIC: &[u8; 4] = b"PF11";
 
 pub fn invalid(reason: impl ToString) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, reason.to_string())

@@ -9,7 +9,8 @@ Each computer keeps a journal of file data and metadata on its local disk.
 > **Experimental version.** Use only test data.
 > If the replica stops, you can [read confirmed data](#if-the-computers-cannot-communicate) but not change files.
 > If the primary stops, no computer can read or write files, unless
-> [votes decide the roles](#automatic-promotion).
+> [votes decide the roles](#automatic-promotion). Changes on one copy require
+> [your permission](#continue-with-one-copy), because they can be lost.
 > Each volume has [its own limits](#volume-limits), by default 64 MiB of logical
 > data and 4,096 inodes. The inode limit includes the volume's directory.
 
@@ -431,18 +432,18 @@ find the primary, and connect to its socket.
 
 | `access` | Meaning |
 | --- | --- |
-| `write` | Both copies are online. Each change is stored on both before the answer. |
+| `write` | Changes are possible. With `copies=2`, each change is stored on both copies before the answer. With `copies=1`, the [degraded mode](#continue-with-one-copy) is active. |
 | `read` | The other copy is offline. Reads show the confirmed data. Changes return `EIO`. |
 | `none` | This copy is not the primary, or it cannot prove which data is confirmed. `reason` explains why. |
 
 A primary needs two of the three votes and renews them every second.
 A voter waits five seconds after the last renewal before it elects another copy.
 The primary stops half a second earlier. If only the witness
-is lost, changes continue. A copy without any other vote refuses all requests.
+is lost, changes continue on both copies. A copy without any other vote refuses all requests.
 
 Before a copy becomes primary, it compares its journal with the other copy, if
 online, and with the *proof* on the witness. The proof is the last change that
-the primary reported as stored on both copies. The copy also checks its
+the primary reported as complete. The copy also checks its
 journal files again. Two votes are not sufficient for a copy that is too old,
 damaged, or from another pair or history.
 
@@ -467,10 +468,70 @@ Limits of this version:
 
 - An election needs a proof on the witness or the other copy. Start all three
   services the first time, and both copies after you replace the witness.
-- The witness can lack changes from the last second, or from the time that it
-  was offline. It cannot detect the loss of these changes if you restore an old
+- With both copies online, the witness can lack changes from the last second, or
+  from the time that it was offline. It cannot detect the loss of these changes if you restore an old
   backup of a copy. **Only restore a copy while the other copy is online.**
 - You cannot run `pulsarfs reclaim` with elected roles.
+
+### Continue with one copy
+
+By default, changes need both copies. This is the strict mode. To let the
+remaining copy accept changes together with the witness, allow the degraded mode
+on the current primary. Set a time limit and, if necessary, a maximum number of changes.
+
+```sh
+pulsarfs degraded "$api" allow 4h          # s, m, h or d
+pulsarfs degraded "$api" allow 4h 10000    # At most 10,000 changes
+pulsarfs degraded "$api" deny              # Back to the strict mode
+```
+
+> **In degraded mode, new changes are on one disk only.** The witness stores no
+> files. If this disk fails before the other copy returns, all changes since the
+> loss of the other copy are lost, even after a successful `fsync`.
+
+The witness stores this setting for the pair, so that it stays valid after a restart or a
+promotion. You can only change it while the primary can contact the witness.
+
+| Operation | Strict mode, or both copies online | Degraded mode with one copy |
+| --- | --- | --- |
+| `write`, create, rename, delete, `chmod` and other changes | Success means that the change is on both disks. | Success means that the change is on the disk of the primary, and its proof on the disk of the witness. |
+| `fsync`, `pulsarfs sync` | Success means that all earlier changes are on both disks. | Success means that all earlier changes are on the disk of the primary, and their proof on the witness. |
+| `pulsarfs compact` | Needs both copies. | Not available. |
+
+After an error (`EIO`), the result of the change is uncertain, as in strict mode.
+The change can appear later, but only once.
+
+The proof identifies the current copy. The other copy cannot become primary while it
+lacks the last change, not even with the vote of the witness. Its `status`
+then shows `too old`. Start the current copy.
+
+Use these fields of `pulsarfs status` to monitor the primary:
+
+- `copies` is 2 while both copies store each change, and 1 if only the primary does.
+- `unreplicated` is the number of changes that would be lost with the disk of the
+  primary. It can include up to one second of changes that both copies already have.
+- `degraded` is `off`, `allowed`, `active` (one copy has changes that the other
+  one lacks) or `expired` (a limit has been reached).
+
+Changes stop with `EIO` in these cases. Reads continue in the first two.
+
+- You run `deny`. Changes made earlier stay valid.
+- A limit is reached. Time and changes count from the first change on one copy.
+  The time uses the clock of the witness, also while the services are stopped.
+  To continue, allow a higher limit. It still counts from the same change.
+- The witness does not answer. New changes stop at once, and reads
+  within five seconds. Both resume when the witness returns.
+
+When the other copy returns, the primary sends the missing changes and requires
+both copies again. You do not need a command. The limits then start again, but the
+degraded mode stays allowed for the next failure until you run `deny`.
+
+**A copy can return with a change that nobody confirmed**, if it was the primary
+and failed during that change. If the other copy has accepted changes since
+then, the histories differ. The primary then shows `divergent` and continues with
+one copy within the limits. To restore two copies, stop the returned copy,
+rename its directory to keep it, and start the same command with an empty
+location. It receives all data from the primary.
 
 ### Convert fixed roles
 
@@ -613,7 +674,7 @@ old mount point and remove the stale plugin socket.
 
 Stop the clients, unmount the file systems and stop both services before
 you replace the executable files. Use the same version on both computers,
-including the Docker drivers. The socket protocol (`PF10`) rejects
+including the Docker drivers. The socket protocol (`PF11`) rejects
 earlier versions before the primary records a change that an older
 replica cannot process.
 
@@ -885,7 +946,8 @@ The tests in `tests/failover.rs` run two copies and a witness. They stop the
 primary before and after replication and after the answer to the client, with
 each copy as primary, and measure the time until reads resume. They also
 interrupt each step of a promotion, suspend a primary during an election, and
-start old, empty and damaged copies. The tests that stop a process at an exact
+start old, empty and damaged copies. They also write on one copy in degraded mode,
+restart it, offer the outdated copy to the witness, stop the witness, and reach each limit. The tests that stop a process at an exact
 step need a debug build. In release builds, Cargo omits them. These tests use
 `/dev/shm` if it exists. Set `TMPDIR` to run them on a disk.
 The last command uses two temporary mounts. It checks lock conflicts,

@@ -8,7 +8,7 @@ mod volume;
 
 use crate::lease::{Action, Token};
 use crate::locks::{Lock, Table};
-use crate::mandate::Status;
+use crate::mandate::{Allowance, Status};
 use crate::rpc::{encode, invalid, read_value};
 pub use blocks::BLOCK_SIZE;
 use blocks::{Blocks, Saved};
@@ -223,6 +223,8 @@ pub enum Request {
     Volume(u64),
     /// Answered by every node, even without a primary.
     Status,
+    /// Allow changes on a single copy within limits, or require both copies.
+    Degraded(Option<Allowance>),
 }
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -827,7 +829,8 @@ impl Tree {
             | Request::Change(_)
             | Request::Compact(_)
             | Request::History
-            | Request::Status => Err(libc::EINVAL),
+            | Request::Status
+            | Request::Degraded(_) => Err(libc::EINVAL),
         }
     }
 
