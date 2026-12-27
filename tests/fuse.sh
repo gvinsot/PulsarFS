@@ -39,7 +39,8 @@ mkdir "$a" "$b"
 pids="$!"
 wait_for test -S "$work/replica/replica.sock"
 "$bin" primary "$work/primary" smoke "$work/replica/replica.sock" &
-pids="$pids $!"
+primary=$!
+pids="$pids $primary"
 wait_for test -S "$api"
 for dir in "$a" "$b"; do
     "$bin" mount "$api" "$dir" &
@@ -134,5 +135,45 @@ test "$(stat -c '%s %b' "$b/sparse")" = "12288 8"
 truncate -s 12288 "$work/expected"
 printf y | dd of="$work/expected" bs=1 seek=8192 conv=notrunc 2>/dev/null
 cmp "$work/expected" "$b/sparse"
+
+# Fill the volume, delete the file on B while A has it open, then reuse the
+# space on B after the last close. Close is asynchronous, so allow a delay.
+rm "$a/blob" "$a/sparse"
+quota() { "$bin" quota "$api"; }
+no_unlinked() { quota | grep -q ' unlinked_bytes=0 unlinked_inodes=0$'; }
+wait_for no_unlinked
+before=$(quota)
+free=$((67108864 - $(echo "$before" | sed 's/bytes=\([0-9]*\) .*/\1/')))
+for cycle in 1 2 3; do
+    head -c "$free" /dev/urandom > "$work/data"
+    cat "$work/data" > "$b/big"
+    exec 3< "$a/big"
+    exec 4< "$a/big"
+    rm "$b/big"
+    if [ "$cycle" = 2 ]; then
+        # A restarted primary must wait for both mounts to report open files.
+        kill "$primary"
+        wait "$primary" || true
+        "$bin" primary "$work/primary" smoke "$work/replica/replica.sock" &
+        primary=$!
+        pids="$pids $primary"
+        wait_for "$bin" sync "$api"
+    fi
+    exec 4<&-
+    cmp "$work/data" - <&3
+    quota | grep -q " unlinked_bytes=$free unlinked_inodes=1$"
+    exec 3<&-
+    if [ "$cycle" = 2 ]; then
+        n=0
+        until no_unlinked; do
+            n=$((n + 1))
+            if [ "$n" -gt 90 ]; then echo "Space was not freed" >&2; exit 1; fi
+            sleep 1
+        done
+    else
+        wait_for no_unlinked
+    fi
+    test "$(quota)" = "$before"
+done
 "$bin" sync "$api"
 echo "PulsarFS FUSE smoke test passed"

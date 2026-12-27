@@ -147,7 +147,8 @@ fn partition_refuses_changes_then_restart_replays_and_catches_up_a_prefix() {
     assert!(!run(root, &["cat", "result"]).status.success());
     drop(a);
     // Simulate restoring B from a backup at sequence 2.
-    for seq in 3..=5 {
+    // Record 6 frees the deleted directory.
+    for seq in 3..=6 {
         fs::remove_file(root.join(format!("b/{seq:016x}.log"))).unwrap();
     }
     let _a = primary(root);
@@ -502,21 +503,25 @@ fn reclaim_requires_exclusive_access_and_a_matching_replica() {
     let b = replica(root);
     let a = primary(root);
     ok(root, &["create", "f"]);
+    // A restarted primary waits for its clients before it frees older inodes.
+    drop(a);
+    let a = primary(root);
     ok(root, &["rm", "f"]);
+    ok(root, &["sync"]);
     let before = logs(root, "a");
     let active = reclaim(root, "a", "b/replica.sock");
     assert!(!active.status.success());
     assert!(String::from_utf8_lossy(&active.stderr).contains("volume already in use"));
     assert!(!reclaim(root, "typo", "b/replica.sock").status.success());
     assert!(!root.join("typo").exists());
-    // A client cannot bypass the lock with a raw PFS6 request. Postcard
+    // A client cannot bypass the lock with a raw PFS7 request. Postcard
     // tags 0 and 8 encode Request::Change(Change::Reclaim).
     let mut client = UnixStream::connect(root.join("a/api.sock")).unwrap();
-    client.write_all(b"PFS6\0\0\0\x02\0\x08").unwrap();
+    client.write_all(b"PFS7\0\0\0\x02\0\x08").unwrap();
     let mut response = Vec::new();
     client.read_to_end(&mut response).unwrap();
     let error = postcard::to_stdvec(&Err::<(), _>(libc::EPERM)).unwrap();
-    assert_eq!(response.strip_prefix(b"PFS6\0\0\0\x02").unwrap(), error);
+    assert_eq!(response.strip_prefix(b"PFS7\0\0\0\x02").unwrap(), error);
     drop(a);
     drop(b);
     assert!(!reclaim(root, "a", "b/replica.sock").status.success());
@@ -548,6 +553,9 @@ fn reclaim_survives_replay_retry_and_checkpoint_transfer() {
     ok(root, &["symlink", "alias", "link"]);
     ok(root, &["create", "old"]);
     ok(root, &["truncate", "old", "67108855"]);
+    // A restarted primary waits for its clients before it frees older inodes.
+    drop(a);
+    let a = primary(root);
     ok(root, &["rm", "old"]);
     ok(root, &["compact"]);
     assert_eq!(
@@ -599,6 +607,64 @@ fn reclaim_survives_replay_retry_and_checkpoint_transfer() {
     assert_eq!(
         a.strip_prefix(b"PulsarFS/4 lab primary\n").unwrap(),
         b.strip_prefix(b"PulsarFS/4 lab replica\n").unwrap()
+    );
+}
+
+#[test]
+fn deleted_file_stays_readable_until_closed_then_frees_both_copies() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let mut b = replica(root);
+    let mut a = primary(root);
+    let empty = b"bytes=0 inodes=1 unlinked_bytes=0 unlinked_inodes=0\n";
+    for _ in 0..2 {
+        ok(root, &["create", "big"]);
+        ok(root, &["write", "big", "67108860", "tail"]);
+        // `cat` keeps the file open while the pipe is full.
+        let mut reader = Command::new(BIN)
+            .current_dir(root)
+            .args(["cat", "a/api.sock", "big"])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut out = reader.stdout.take().unwrap();
+        let mut first = [1; 4096];
+        out.read_exact(&mut first).unwrap();
+        ok(root, &["rm", "big"]);
+        assert_eq!(
+            ok(root, &["quota"]),
+            b"bytes=67108864 inodes=2 unlinked_bytes=67108864 unlinked_inodes=1\n"
+        );
+        ok(root, &["create", "next"]);
+        assert!(!run(root, &["append", "next", "x"]).status.success());
+        let mut rest = Vec::new();
+        out.read_to_end(&mut rest).unwrap();
+        assert_eq!(rest.len(), 67108864 - first.len());
+        assert!(rest.ends_with(b"\0tail"));
+        assert!(reader.wait().unwrap().success());
+
+        // No command, restart or delay between the last close and the reuse.
+        ok(root, &["truncate", "next", "67108864"]);
+        ok(root, &["rm", "next"]);
+        assert_eq!(ok(root, &["quota"]), empty);
+        assert_eq!(logs(root, "a"), logs(root, "b"));
+        drop(a);
+        drop(b);
+        b = replica(root);
+        a = primary(root);
+        assert_eq!(ok(root, &["quota"]), empty);
+    }
+    ok(root, &["compact"]);
+    let (a, b) = ("PulsarFS/4 lab primary\n", "PulsarFS/4 lab replica\n");
+    assert_eq!(
+        fs::read(root.join("a/format"))
+            .unwrap()
+            .strip_prefix(a.as_bytes())
+            .unwrap(),
+        fs::read(root.join("b/format"))
+            .unwrap()
+            .strip_prefix(b.as_bytes())
+            .unwrap()
     );
 }
 

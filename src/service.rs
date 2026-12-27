@@ -1,20 +1,28 @@
 use crate::fs::{Attr, Change, Entry, MAX_IO, ROOT, Reply, Request, Seek};
 use crate::journal::{Head, MAX_CHECKPOINT, Volume};
+use crate::lease::{Action, Leases, Session, Token};
 use crate::rpc::{
     MAINTENANCE_TIMEOUT, MAX_FRAME, call, configure, decode, encode, invalid, receive, send,
 };
+use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Write};
 use std::num::NonZeroU64;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::FileTypeExt;
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{RecvTimeoutError, sync_channel};
+use std::thread;
 use std::time::{Duration, Instant, SystemTime};
+
+// Longest interval between checks for expired leases, and the most time that
+// a single request can take from the leases of waiting clients.
+const TICK: Duration = Duration::from_secs(1);
 
 const HELP: &str = "pulsarfs replica DIR PAIR
 pulsarfs primary DIR PAIR REPLICA_SOCKET
-pulsarfs reclaim DIR PAIR REPLICA_SOCKET  (unmount all clients and stop primary first)
+pulsarfs reclaim DIR PAIR REPLICA_SOCKET  (offline: ignores open files, unmount all clients first)
 pulsarfs mount API_SOCKET MOUNTPOINT
 pulsarfs docker API_SOCKET MOUNTPOINT [PLUGIN_SOCKET]
 pulsarfs (sync|quota|history) API_SOCKET
@@ -153,8 +161,9 @@ pub(crate) fn execute(volume: &mut Volume, path: &Path, request: Request) -> io:
 }
 
 // An unreachable host can block each attempt for several seconds. Changes and
-// sync always try the replica, but reads wait this long after a failure.
-const READ_RETRY: Duration = Duration::from_secs(15);
+// sync always try the replica, but reads and reclamation wait this long after
+// a failure.
+pub(crate) const OUTAGE_RETRY: Duration = Duration::from_secs(15);
 
 /// Synchronize before a read while the replica is available. During an outage,
 /// answer from the last state confirmed by both nodes. A divergent replica is
@@ -173,12 +182,150 @@ pub(crate) fn read(
             }
             Err(e) if e.kind() != io::ErrorKind::InvalidData && volume.has_confirmed() => {
                 eprintln!("replication: {e}, serving confirmed data");
-                *retry_at = Some(Instant::now() + READ_RETRY);
+                *retry_at = Some(Instant::now() + OUTAGE_RETRY);
             }
             Err(e) => return Err(disconnected(e)),
         }
     }
     volume.query_confirmed(request)
+}
+
+/// The only writer of the shared tree. Requests are handled one at a time.
+pub(crate) struct Primary {
+    volume: Volume,
+    replica: PathBuf,
+    leases: Leases,
+    // Set while reads are served without contacting the replica.
+    retry_at: Option<Instant>,
+    // Earliest lease time for the next attempt after a failed reclamation.
+    reclaim_at: Duration,
+}
+
+impl Primary {
+    pub(crate) fn new(volume: Volume, replica: &Path) -> io::Result<Self> {
+        Ok(Self {
+            leases: Leases::new(volume.issued()?),
+            volume,
+            replica: replica.into(),
+            retry_at: None,
+            reclaim_at: Duration::ZERO,
+        })
+    }
+
+    fn execute(&mut self, request: Request) -> io::Result<Reply> {
+        let reply = match request {
+            Request::Change(_) | Request::Compact(_) | Request::Sync => {
+                execute(&mut self.volume, &self.replica, request).inspect(|_| self.retry_at = None)
+            }
+            query => read(&mut self.volume, &self.replica, &mut self.retry_at, query),
+        }?;
+        if self.retry_at.is_none() {
+            // The replica is back: do not wait to free postponed inodes.
+            self.reclaim_at = Duration::ZERO;
+        }
+        Ok(reply)
+    }
+
+    fn lease(&mut self, token: Token, action: Action) -> io::Result<Reply> {
+        self.leases.admit(token, &action)?;
+        let request = match action {
+            Action::Open(ino) => Request::Stat(ino),
+            Action::Create { entry, mode } => Request::Change(Change::Create {
+                entry,
+                dir: false,
+                mode,
+            }),
+            // These work without the replica: they do not read the volume.
+            Action::Close(ino) => {
+                self.leases.close(token.session, ino);
+                return Ok(Reply::Done);
+            }
+            Action::Renew(open) => {
+                self.leases.replace(token.session, open);
+                return Ok(Reply::Done);
+            }
+            Action::End => {
+                self.leases.end(token.session);
+                return Ok(Reply::Done);
+            }
+        };
+        let reply = self.execute(request)?;
+        if let Reply::Attr(attr) = &reply {
+            self.leases.open(token.session, attr.ino);
+        }
+        Ok(reply)
+    }
+
+    pub(crate) fn request(&mut self, request: Request) -> io::Result<Reply> {
+        match request {
+            // Only this service and the standalone command may originate
+            // these records, never a request from a running mount.
+            Request::Change(Change::Reclaim | Change::Purge { .. }) => {
+                Err(io::Error::from_raw_os_error(libc::EPERM))
+            }
+            Request::Lease(token, action) => self.lease(token, action),
+            request => self.execute(request),
+        }
+    }
+
+    /// Free unlinked inodes that no client holds open, on both volumes. Call
+    /// this between requests, so that the next one can use the space.
+    pub(crate) fn reclaim(&mut self, elapsed: Duration) {
+        self.leases.advance(elapsed);
+        if self.leases.now() < self.reclaim_at
+            || self.retry_at.is_some_and(|time| Instant::now() < time)
+        {
+            return;
+        }
+        let inodes: BTreeSet<_> = self
+            .volume
+            .unlinked()
+            .filter(|&ino| self.leases.unused(ino))
+            .collect();
+        if !inodes.is_empty()
+            && let Err(e) = self.execute(Request::Change(Change::Purge { inodes }))
+        {
+            eprintln!("primary: reclamation postponed: {e}");
+            self.reclaim_at = self.leases.now() + OUTAGE_RETRY;
+        }
+    }
+
+    fn respond(&mut self, stream: &UnixStream) -> io::Result<()> {
+        configure(stream, 5)?;
+        let result = self
+            .request(decode(&receive(stream)?)?)
+            .map_err(|e| e.raw_os_error().unwrap_or(libc::EIO));
+        send(stream, &encode(&result)?)
+    }
+
+    pub(crate) fn run(mut self, listener: UnixListener) -> io::Result<()> {
+        // Accept in a separate thread to wake up for expired leases and
+        // postponed reclamation even when no client connects.
+        let (sender, streams) = sync_channel(0);
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                if sender.send(stream).is_err() {
+                    return;
+                }
+            }
+        });
+        let mut last = Instant::now();
+        loop {
+            match streams.recv_timeout(TICK) {
+                Ok(stream) => {
+                    if let Err(e) = self.respond(&stream?) {
+                        eprintln!("primary: {e}");
+                    }
+                }
+                Err(RecvTimeoutError::Timeout) => (),
+                Err(e) => return Err(io::Error::other(e)),
+            }
+            let now = Instant::now();
+            self.reclaim((now - last).min(TICK));
+            last = now;
+            self.volume.head()?;
+        }
+    }
 }
 
 fn serve(dir: &Path, pair: &str, peer: Option<&Path>) -> io::Result<()> {
@@ -198,31 +345,12 @@ fn serve(dir: &Path, pair: &str, peer: Option<&Path>) -> io::Result<()> {
     }
     let listener = UnixListener::bind(&path)?;
     eprintln!("{role} {} (seq {})", path.display(), volume.head()?.seq);
-    let mut retry_at = None;
+    if let Some(peer) = peer {
+        return Primary::new(volume, peer)?.run(listener);
+    }
     for incoming in listener.incoming() {
         let stream = incoming?;
-        let mut handle = |volume: &mut Volume| -> io::Result<()> {
-            configure(&stream, 5)?;
-            match peer {
-                None => replica(volume, &stream),
-                Some(peer) => {
-                    let result = match decode(&receive(&stream)?)? {
-                        // Only the standalone command may originate this
-                        // record, never a request from a running mount.
-                        Request::Change(Change::Reclaim) => {
-                            Err(io::Error::from_raw_os_error(libc::EPERM))
-                        }
-                        request @ (Request::Change(_) | Request::Compact(_) | Request::Sync) => {
-                            execute(volume, peer, request).inspect(|_| retry_at = None)
-                        }
-                        query => read(volume, peer, &mut retry_at, query),
-                    }
-                    .map_err(|e| e.raw_os_error().unwrap_or(libc::EIO));
-                    send(&stream, &encode(&result)?)
-                }
-            }
-        };
-        if let Err(e) = handle(&mut volume) {
+        if let Err(e) = configure(&stream, 5).and_then(|()| replica(&mut volume, &stream)) {
             eprintln!("{role}: {e}");
         }
         volume.head()?;
@@ -290,6 +418,9 @@ fn entry(socket: &Path, path: &OsStr) -> io::Result<Entry> {
 }
 
 fn cat(socket: &Path, ino: u64) -> io::Result<()> {
+    // Another client may delete the file before the last read.
+    let session = Session::new(socket)?;
+    session.open(ino)?;
     let mut out = io::stdout().lock();
     let mut offset = 0;
     loop {

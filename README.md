@@ -115,8 +115,8 @@ hard link to a directory.
 The volume can hold up to 2,048 additional file names across all directories.
 Each file counts only once toward the inode and data limits. Removing one
 of several names frees a name slot. After you remove the last name, open
-file descriptors still work and the inode still counts against the quota
-until you [reclaim it during maintenance](#reclaim-deleted-files).
+file descriptors still work. The inode counts against the quota until the
+last descriptor on either mount [is closed](#reclaim-deleted-files).
 
 ### Symbolic links
 
@@ -362,16 +362,17 @@ old mount point and remove the stale plugin socket.
 
 Stop the clients, unmount the file systems and stop both services before
 you replace the executable files. Use the same version on both computers,
-including the Docker drivers. The socket protocol (`PFS6`) rejects
+including the Docker drivers. The socket protocol (`PFS7`) rejects
 earlier versions before the primary records a change that an older
 replica cannot process.
 
 This version can read existing journals and checkpoints without conversion.
 After you [discard old digests](#limit-the-digest-history), the volume uses
 `PulsarFS/5` checkpoints. Earlier versions cannot read these checkpoints.
-If you keep the full history, the first `reclaim` that frees an inode
-changes the next checkpoint to `PulsarFS/4`. Versions without reclamation
-support cannot replay that record or read the new checkpoint.
+If you keep the full history, the first deleted inode that is freed
+changes the next checkpoint to `PulsarFS/4`. Versions without automatic
+reclamation cannot replay the record that frees it. Versions without any
+reclamation support cannot read the new checkpoint.
 Until then, checkpoints keep the `PulsarFS/2` format for volumes without
 symbolic links and `PulsarFS/3` for volumes with symbolic links, including
 deleted links. Versions without symbolic links cannot replay a symbolic
@@ -385,41 +386,56 @@ older version, back up both volume directories while the services are stopped.**
 
 ### Reclaim deleted files
 
-Run `pulsarfs quota "$api"` while both services are online. For example,
-after you create a 5-byte file on an empty volume and remove its last name,
-the command shows the following values.
+PulsarFS frees a deleted file automatically on both computers. This occurs
+when the file has no name and no mount has it open. You do not have to stop
+a service or unmount a file system. The same rule applies to files replaced
+by a rename, deleted directories and deleted symbolic links.
+
+For example, an application on A has a file open and you delete the file
+on B. The application can still read and write the file. The file counts
+against the quota until the application closes its last descriptor.
+Then the space is available on both mounts. Linux reports the close to
+PulsarFS in the background, so allow a short delay after `close` returns.
+
+Run `pulsarfs quota "$api"` to see the space that open files still hold.
+The totals include the root directory.
 
 ```text
 bytes=5 inodes=2 unlinked_bytes=5 unlinked_inodes=1
 ```
 
-The totals include the root directory and all deleted inodes. The last two
-values show how much logical space you can recover. They include files
-replaced by a rename, deleted directories and deleted symbolic links.
-Files with at least one name stay on the volume.
+Each mount tells the primary which files and directories it has open.
+It repeats the full list every 10 seconds. The following limits apply:
 
-**Close all files and unmount every client on both computers before you
-reclaim space.** Stop containers and Docker drivers that use the volume.
-The primary cannot tell whether a disconnected mount still has an open
-file. After reclamation, a descriptor for a deleted file loses access to
-that file. PulsarFS never assigns its inode number to another file.
+- **If a mount cannot contact the primary for 60 seconds, the primary
+  treats its files as closed.** A deleted file that was still open on that
+  mount can then be lost. The application gets the error `ESTALE`. Files
+  that have a name are not affected.
+- If a mount process crashes, its deleted files are freed after 60 seconds.
+  A normal unmount frees them immediately.
+- After the primary restarts, it waits 60 seconds before it frees files
+  created before the restart. Mounts use this time to report their open files.
+- If the replica is offline, the primary keeps the space in use. It tries
+  again after 15 seconds, or as soon as another request reaches the replica.
+- A working directory or an `O_PATH` descriptor does not keep a deleted
+  file or directory. PulsarFS never assigns an inode number again.
 
-1. Stop the primary on A. Keep the replica on B and the SSH tunnel running.
-2. On A, use the same arguments as for `primary`. For the local test, run
-   `pulsarfs reclaim "$lab/a" test "$lab/b/replica.sock"`.
-3. Restart the primary and run `pulsarfs quota "$api"` to check the totals.
-   Then start the mounts, drivers and applications again.
+You can also free all deleted files while the primary is stopped, for
+example to skip the wait after a restart. Unmount every client on both
+computers first, because this command ignores open files.
 
-The command takes the primary volume lock and synchronizes the replica.
-It records the deletion of all unlinked inodes as one change on both
-computers. The output shows the bytes and inodes freed by this run.
-If the connection fails, restore it and repeat the command before restarting
-the primary. A retry can report zero if the first attempt already recorded
-the change on A.
+```sh
+pulsarfs reclaim "$lab/a" test "$lab/b/replica.sock"
+```
+
+Use the same arguments as for `primary` and keep the replica online.
+The output shows the bytes and inodes freed by this run. If the connection
+fails, repeat the command before you restart the primary. A retry can
+report zero if the first attempt already recorded the change on A.
 
 Reclamation frees logical quota. Earlier journal records and checkpoints
 can still occupy disk space. To remove them, [compact the journals](#compact-the-journals)
-after you restart the primary.
+when the services are online.
 
 ### Compact the journals
 
@@ -445,7 +461,7 @@ Each service also holds the new checkpoint in memory during the operation.
 
 The checkpoint contains the directory tree, allocated blocks and the
 retained journal digests. Holes use no blocks. The checkpoint also keeps
-deleted inodes because applications can still use open files.
+deleted inodes that applications still have open.
 Compaction does not free logical quota. A small journal can grow on disk
 after compaction. If the checkpoint would exceed 128 MiB, compaction fails
 and the service keeps the existing journal.
@@ -570,10 +586,13 @@ sh tests/fuse.sh target/release/pulsarfs
 
 The Rust tests include concurrent access, a missing acknowledgment, reads
 during a replica outage, and a restart of the two services.
+They also send raw FUSE messages to two mounts of the same volume.
 They also include hard links, symbolic links, path traversal limits, sparse
 files, quota reclamation, journal corruption, interrupted compaction,
 recovery from the oldest verifiable backup and refusal of older backups.
-The last command uses two temporary mounts. It requires FUSE
+The last command uses two temporary mounts. It fills the volume, deletes the
+file while the other mount has it open and uses the space again. One cycle
+restarts the primary and waits about one minute. The command requires FUSE
 and `fallocate` from util-linux. If Python 3 is available, the test also
 checks `SEEK_DATA` and `SEEK_HOLE` on a mount.
 
@@ -594,9 +613,9 @@ This includes read operations, except [during an outage of B](#if-the-computers-
 PulsarFS keeps the directory tree and all allocated data blocks in memory.
 Each change adds a file to the journal on disk until you run
 [`pulsarfs compact`](#compact-the-journals).
-Open file descriptors give access to deleted inodes.
-These inodes count against the quota before and after a restart until
-you [reclaim them during maintenance](#reclaim-deleted-files).
+Open file descriptors give access to deleted inodes. These inodes count
+against the quota [until the last descriptor is closed](#reclaim-deleted-files).
+Each deletion adds a second record to the journal when the inode is freed.
 
 Use [limited compaction](#limit-the-digest-history) to reduce the digest
 history. The next storage change is to keep blocks on disk.

@@ -10,7 +10,7 @@ use std::time::Duration;
 pub const MAX_FRAME: usize = 2 * 1024 * 1024;
 pub const MAINTENANCE_TIMEOUT: u64 = 120;
 // Reject older replicas before publishing records they cannot replay.
-const MAGIC: &[u8; 4] = b"PFS6";
+const MAGIC: &[u8; 4] = b"PFS7";
 
 pub fn invalid(reason: impl ToString) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, reason.to_string())

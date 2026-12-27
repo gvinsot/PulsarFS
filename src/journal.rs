@@ -296,6 +296,18 @@ impl Volume {
         tree.query(request).map_err(io::Error::from_raw_os_error)
     }
 
+    /// Unlinked inodes that still count against the quota.
+    pub fn unlinked(&self) -> impl Iterator<Item = u64> {
+        self.tree.unlinked()
+    }
+
+    /// Highest inode number ever assigned.
+    pub fn issued(&self) -> io::Result<u64> {
+        self.tree
+            .issued()
+            .ok_or_else(|| invalid("inode number overflow"))
+    }
+
     pub fn prepare(&self, change: Change, time: u64) -> io::Result<Vec<u8>> {
         let body = encode(&Record { time, change })?;
         let mut bytes = checksum(&self.head()?.digest, &body).to_vec();

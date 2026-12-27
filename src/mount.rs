@@ -3,7 +3,7 @@
 use crate::fs::{
     Attr, BLOCK_SIZE, CAPACITY, Change, Entry, INODES, Kind, Reply, Request as Op, Seek,
 };
-use crate::{rpc, service::timestamp};
+use crate::{lease, rpc, service::timestamp};
 use fuser::*;
 use std::ffi::OsStr;
 use std::io;
@@ -17,8 +17,19 @@ const DIRECT: FopenFlags = FopenFlags::FOPEN_DIRECT_IO;
 
 struct Mount {
     socket: PathBuf,
+    session: lease::Session,
     uid: u32,
     gid: u32,
+}
+
+pub(crate) fn filesystem(socket: &Path) -> io::Result<impl Filesystem + use<>> {
+    let owner = std::fs::metadata("/proc/self")?;
+    Ok(Mount {
+        socket: socket.canonicalize()?,
+        session: lease::Session::new(socket)?,
+        uid: owner.uid(),
+        gid: owner.gid(),
+    })
 }
 
 pub fn session(socket: &Path, dir: &Path) -> io::Result<Session<impl Filesystem>> {
@@ -26,12 +37,6 @@ pub fn session(socket: &Path, dir: &Path) -> io::Result<Session<impl Filesystem>
     if dir.read_dir()?.next().is_some() {
         return Err(io::Error::other("mountpoint must be empty"));
     }
-    let owner = std::fs::metadata("/proc/self")?;
-    let fs = Mount {
-        socket: socket.canonicalize()?,
-        uid: owner.uid(),
-        gid: owner.gid(),
-    };
     let mut config = Config::default();
     config.mount_options = vec![
         MountOption::FSName("pulsarfs".into()),
@@ -40,7 +45,7 @@ pub fn session(socket: &Path, dir: &Path) -> io::Result<Session<impl Filesystem>
         MountOption::NoDev,
         MountOption::NoAtime,
     ];
-    Session::new(fs, dir, &config)
+    Session::new(filesystem(socket)?, dir, &config)
 }
 
 fn entry(parent: INodeNo, name: &OsStr) -> Entry {
@@ -58,13 +63,30 @@ fn file_type(kind: Kind) -> FileType {
     }
 }
 
+/// Another node can replace a file between the kernel's lookup and the use of
+/// its inode. ESTALE makes Linux look up the path again, ENOENT would not.
+fn stale(error: Errno) -> Errno {
+    if error.code() == libc::ENOENT {
+        Errno::ESTALE
+    } else {
+        error
+    }
+}
+
 impl Mount {
     fn call(&self, op: Op) -> Result<Reply, Errno> {
         rpc::call(&self.socket, op).map_err(Errno::from)
     }
 
     fn attr(&self, op: Op) -> Result<FileAttr, Errno> {
-        let Reply::Attr(Attr {
+        match self.call(op)? {
+            Reply::Attr(attr) => Ok(self.file_attr(attr)),
+            _ => Err(Errno::EIO),
+        }
+    }
+
+    fn file_attr(&self, attr: Attr) -> FileAttr {
+        let Attr {
             ino,
             size,
             blocks,
@@ -72,12 +94,9 @@ impl Mount {
             mode,
             mtime,
             links,
-        }) = self.call(op)?
-        else {
-            return Err(Errno::EIO);
-        };
+        } = attr;
         let time = UNIX_EPOCH + Duration::from_nanos(mtime);
-        Ok(FileAttr {
+        FileAttr {
             ino: INodeNo(ino),
             size,
             blocks,
@@ -93,7 +112,7 @@ impl Mount {
             blksize: BLOCK_SIZE as u32,
             rdev: 0,
             flags: 0,
-        })
+        }
     }
 
     fn empty(&self, op: Op, reply: ReplyEmpty) {
@@ -174,7 +193,7 @@ impl Filesystem for Mount {
     fn readlink(&self, _: &Request, ino: INodeNo, reply: ReplyData) {
         match self.call(Op::Readlink(ino.0)) {
             Ok(Reply::Data(target)) => reply.data(&target),
-            Err(e) => reply.error(e),
+            Err(e) => reply.error(stale(e)),
             _ => reply.error(Errno::EIO),
         }
     }
@@ -197,7 +216,7 @@ impl Filesystem for Mount {
     fn getattr(&self, _: &Request, ino: INodeNo, _: Option<FileHandle>, reply: ReplyAttr) {
         match self.attr(Op::Stat(ino.0)) {
             Ok(attr) => reply.attr(&TTL, &attr),
-            Err(e) => reply.error(e),
+            Err(e) => reply.error(stale(e)),
         }
     }
 
@@ -236,7 +255,7 @@ impl Filesystem for Mount {
         };
         match self.attr(Op::Change(change)) {
             Ok(attr) => reply.attr(&TTL, &attr),
-            Err(e) => reply.error(e),
+            Err(e) => reply.error(stale(e)),
         }
     }
 
@@ -272,24 +291,59 @@ impl Filesystem for Mount {
         _: &[SecurityContext<'_>],
         reply: ReplyCreate,
     ) {
-        let change = Change::Create {
-            entry: entry(parent, name),
-            dir: false,
-            mode: mode.bits(),
-        };
-        match self.attr(Op::Change(change)) {
-            Ok(attr) => reply.created(&TTL, &attr, Generation(0), FileHandle(attr.ino.0), DIRECT),
-            Err(e) => reply.error(e),
+        match self.session.create(entry(parent, name), mode.bits()) {
+            Ok(attr) => {
+                let attr = self.file_attr(attr);
+                reply.created(&TTL, &attr, Generation(0), FileHandle(attr.ino.0), DIRECT);
+            }
+            Err(e) => reply.error(e.into()),
         }
     }
 
     fn open(&self, _: &Request, ino: INodeNo, _: OpenFlags, _: bool, reply: ReplyOpen) {
-        match self.attr(Op::Stat(ino.0)) {
-            Ok(a) if a.kind == FileType::Directory => reply.error(Errno::EISDIR),
-            Ok(a) if a.kind == FileType::Symlink => reply.error(Errno::ELOOP),
-            Ok(_) => reply.opened(FileHandle(ino.0), DIRECT),
-            Err(e) => reply.error(e),
+        let error = match self.session.open(ino.0).map(|a| a.kind) {
+            Ok(Kind::File) => return reply.opened(FileHandle(ino.0), DIRECT),
+            Err(e) => return reply.error(stale(e.into())),
+            Ok(Kind::Directory) => Errno::EISDIR,
+            Ok(Kind::Symlink) => Errno::ELOOP,
+        };
+        self.session.close(ino.0);
+        reply.error(error);
+    }
+
+    // Linux sends this once per open, after the last descriptor or mapping
+    // that shares it is gone, even if the process was killed.
+    fn release(
+        &self,
+        _: &Request,
+        ino: INodeNo,
+        _: FileHandle,
+        _: OpenFlags,
+        _: Option<LockOwner>,
+        _: bool,
+        reply: ReplyEmpty,
+    ) {
+        self.session.close(ino.0);
+        reply.ok();
+    }
+
+    fn opendir(&self, _: &Request, ino: INodeNo, _: OpenFlags, reply: ReplyOpen) {
+        match self.session.open(ino.0) {
+            Ok(_) => reply.opened(FileHandle(ino.0), FopenFlags::empty()),
+            Err(e) => reply.error(stale(e.into())),
         }
+    }
+
+    fn releasedir(
+        &self,
+        _: &Request,
+        ino: INodeNo,
+        _: FileHandle,
+        _: OpenFlags,
+        reply: ReplyEmpty,
+    ) {
+        self.session.close(ino.0);
+        reply.ok();
     }
 
     fn readdir(
@@ -336,7 +390,7 @@ impl Filesystem for Mount {
             size,
         }) {
             Ok(Reply::Data(data)) => reply.data(&data),
-            Err(e) => reply.error(e),
+            Err(e) => reply.error(stale(e)),
             _ => reply.error(Errno::EIO),
         }
     }
@@ -361,7 +415,7 @@ impl Filesystem for Mount {
         };
         match self.call(Op::Change(change)) {
             Ok(Reply::Done) => reply.written(data.len() as u32),
-            Err(e) => reply.error(e),
+            Err(e) => reply.error(stale(e)),
             _ => reply.error(Errno::EIO),
         }
     }
@@ -380,14 +434,15 @@ impl Filesystem for Mount {
         if mode != punch {
             return reply.error(Errno::EOPNOTSUPP);
         }
-        self.empty(
-            Op::Change(Change::Punch {
-                ino: ino.0,
-                offset,
-                length,
-            }),
-            reply,
-        );
+        let change = Change::Punch {
+            ino: ino.0,
+            offset,
+            length,
+        };
+        match self.call(Op::Change(change)) {
+            Ok(_) => reply.ok(),
+            Err(e) => reply.error(stale(e)),
+        }
     }
 
     fn lseek(
@@ -409,7 +464,7 @@ impl Filesystem for Mount {
             whence,
         }) {
             Ok(Reply::Offset(position)) => reply.offset(position),
-            Err(e) => reply.error(e),
+            Err(e) => reply.error(stale(e)),
             _ => reply.error(Errno::EIO),
         }
     }

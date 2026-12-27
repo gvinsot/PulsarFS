@@ -2,10 +2,11 @@
 mod blocks;
 mod path;
 
+use crate::lease::{Action, Token};
 pub use blocks::BLOCK_SIZE;
 use blocks::Blocks;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU64;
 use std::sync::Arc;
 
@@ -18,7 +19,7 @@ pub const INODES: u64 = 4096;
 pub const EXTRA_LINKS: u64 = 2048;
 pub type Result<T> = std::result::Result<T, i32>;
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Entry {
     pub parent: u64,
     pub name: Vec<u8>,
@@ -77,6 +78,11 @@ pub enum Change {
     },
     // Only the offline maintenance command can originate this record.
     Reclaim,
+    // Only the primary originates this record, for unlinked inodes that no
+    // client holds open. The list keeps replay independent of open files.
+    Purge {
+        inodes: BTreeSet<u64>,
+    },
 }
 
 #[derive(Debug, Copy, Clone, Serialize, Deserialize)]
@@ -99,6 +105,7 @@ pub enum Request {
     Resolve { path: Vec<u8>, follow: bool },
     Quota,
     History,
+    Lease(Token, Action),
 }
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -267,7 +274,8 @@ impl Tree {
             .any(|n| matches!(n.kind, NodeKind::Symlink(_)))
     }
 
-    fn issued(&self) -> Option<u64> {
+    /// Highest inode number ever assigned.
+    pub fn issued(&self) -> Option<u64> {
         self.retired.checked_add(self.nodes.len() as u64)
     }
 
@@ -312,6 +320,32 @@ impl Tree {
             }
             true
         });
+    }
+
+    pub fn unlinked(&self) -> impl Iterator<Item = u64> {
+        self.nodes.values().filter(|n| n.links == 0).map(|n| n.ino)
+    }
+
+    fn purge(&mut self, inodes: &BTreeSet<u64>) -> Result<()> {
+        for &ino in inodes {
+            if self.node(ino)?.links != 0 {
+                return Err(libc::EBUSY);
+            }
+        }
+        for ino in inodes {
+            if let Some(node) = self.nodes.remove(ino) {
+                self.bytes -= node.size;
+                self.retired += 1;
+            }
+        }
+        // A hard link or an unlinked inode that is still open may have been
+        // last attached to a directory that is now gone.
+        for node in self.nodes.values_mut() {
+            if inodes.contains(&node.parent) {
+                Arc::make_mut(node).parent = ROOT;
+            }
+        }
+        Ok(())
     }
 
     // Derive the budget from the bounded inode table on link creation.
@@ -467,7 +501,9 @@ impl Tree {
                 inodes: self.nodes.len() as u64,
             }),
             Request::Quota => Ok(self.quota()),
-            Request::Change(_) | Request::Compact(_) | Request::History => Err(libc::EINVAL),
+            Request::Change(_) | Request::Compact(_) | Request::History | Request::Lease(..) => {
+                Err(libc::EINVAL)
+            }
         }
     }
 
@@ -555,6 +591,10 @@ impl Tree {
         match change {
             Change::Reclaim => {
                 self.reclaim();
+                Ok(Reply::Done)
+            }
+            Change::Purge { inodes } => {
+                self.purge(&inodes)?;
                 Ok(Reply::Done)
             }
             Change::Create { entry, dir, mode } => {
