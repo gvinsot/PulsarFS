@@ -7,7 +7,7 @@ mod undo;
 mod volume;
 
 use crate::lease::{Action, Token};
-use crate::locks::{Lock, Table};
+use crate::locks::{Info, Lock, Mounts, Table};
 use crate::mandate::{Allowance, Status};
 use crate::rpc::{encode, invalid, read_value};
 pub use blocks::BLOCK_SIZE;
@@ -36,6 +36,8 @@ pub const EXTRA_LINKS: u64 = 2048;
 // Approximate encoded size of one directory page. It must leave room for one
 // more entry in an RPC frame and keep the primary responsive between pages.
 const PAGE: usize = 256 * 1024;
+/// Directory in the root that holds the Docker volumes.
+pub const NAMESPACE: &str = ".pulsarfs-docker";
 const SETGID: u16 = libc::S_ISGID as u16;
 /// Permission bits, including set-user-ID, set-group-ID and sticky.
 pub const MODE: u16 = 0o7777;
@@ -175,6 +177,25 @@ pub enum Change {
         /// the owner or permissions records it.
         unowned: Option<Ids>,
     },
+    /// Exclude a session, or a Docker node with its session and references.
+    Fence(u128),
+    /// Bind a Docker node to an open session in place of the previous one.
+    Enroll {
+        node: u128,
+        previous: Option<u128>,
+        session: u128,
+        name: String,
+    },
+    /// Only the primary originates this record, from a `Report`.
+    Mounts {
+        node: u128,
+        mounts: Mounts,
+    },
+    /// A Docker driver without containers stops.
+    Leave {
+        node: u128,
+        session: u128,
+    },
 }
 
 #[derive(Debug, Copy, Clone, Serialize, Deserialize)]
@@ -227,6 +248,27 @@ pub enum Request {
     Degraded(Option<Allowance>),
     /// Start a two-frame exchange with an elected copy.
     Discover,
+    /// A request of a mount that has a session. Refused with ESTALE after
+    /// the session was excluded.
+    As(u128, Box<Request>),
+    /// The complete list of volumes that the containers of a node use. The
+    /// serial only orders the reports of one session.
+    Report {
+        serial: u64,
+        mounts: Mounts,
+    },
+    /// Sessions and Docker nodes, optionally only those that use one volume.
+    Sessions(Option<u64>),
+}
+
+impl Request {
+    /// The operation itself, with or without a session.
+    pub fn inner(&self) -> &Self {
+        match self {
+            Self::As(_, request) => request,
+            request => request,
+        }
+    }
 }
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -288,6 +330,10 @@ pub enum Reply {
     },
     /// The election changed before the operation reached the volume.
     Reroute,
+    /// Whether a report is recorded. If not, the primary cannot accept
+    /// changes now, and refuses to remove volumes until the next report.
+    Reported(bool),
+    Sessions(Vec<Info>),
 }
 
 // Postcard encodes the first two tags as 0 and 1, exactly like the old
@@ -542,6 +588,7 @@ impl Tree {
             return false;
         };
         if !self.locks.valid(|ino| self.file(ino).is_ok())
+            || !self.locks.valid_nodes(|ino| self.directory(ino).is_ok())
             || self.volumes.len() > MAX_VOLUMES
             || !self.volumes.contains_key(&ROOT)
         {
@@ -756,8 +803,37 @@ impl Tree {
             .copied())
     }
 
+    /// Containers of removed volumes no longer count.
+    pub fn existing(&self, mut mounts: Mounts) -> Mounts {
+        mounts.retain(|(ino, _)| self.directory(*ino).is_ok());
+        mounts
+    }
+
+    /// Whether a change takes away the name of a Docker volume.
+    pub fn removes_volume(&self, change: &Change) -> bool {
+        let namespace = self.nodes[&ROOT].children.get(NAMESPACE.as_bytes());
+        let volume = |entry: &Entry| {
+            namespace == Some(&entry.parent) && matches!(self.lookup(entry), Ok(Some(_)))
+        };
+        match change {
+            Change::Remove { entry, dir: true } => volume(entry),
+            Change::Rename { from, to, .. } => volume(from) || volume(to),
+            _ => false,
+        }
+    }
+
     pub fn query(&self, request: Request) -> Result<Reply> {
         match request {
+            Request::As(id, request) => {
+                if !self.locks.contains(id) {
+                    return Err(libc::ESTALE);
+                }
+                match *request {
+                    Request::As(..) => Err(libc::EINVAL),
+                    request => self.query(request),
+                }
+            }
+            Request::Sessions(volume) => Ok(Reply::Sessions(self.locks.list(volume))),
             Request::Lookup(entry) => {
                 let ino = self.lookup(&entry)?.ok_or(libc::ENOENT)?;
                 Ok(Reply::Attr(self.nodes[&ino].attr()))
@@ -834,6 +910,7 @@ impl Tree {
                 self.locks.conflict(id, lock).map(Reply::Conflict)
             }
             Request::Lease(..)
+            | Request::Report { .. }
             | Request::OpenLocks
             | Request::Change(_)
             | Request::Compact(_)
@@ -901,6 +978,9 @@ impl Tree {
         }
         if !n.children.is_empty() {
             return Err(libc::ENOTEMPTY);
+        }
+        if dir && self.locks.mounted(ino) {
+            return Err(libc::EBUSY);
         }
         let n = self.edit(ino).unwrap();
         let extra = n.extra_links();
@@ -1014,6 +1094,18 @@ impl Tree {
                 self.file(lock.owner.ino)?;
                 self.edit_locks().set(id, serial, lock, unlock)
             }
+            Change::Fence(id) => self.edit_locks().fence(id),
+            Change::Enroll {
+                node,
+                previous,
+                session,
+                name,
+            } => self.edit_locks().enroll(node, previous, session, name),
+            Change::Mounts { node, mounts } => {
+                let mounts = self.existing(mounts);
+                self.edit_locks().set_mounts(node, mounts)
+            }
+            Change::Leave { node, session } => self.edit_locks().leave(node, session),
             Change::Reclaim => {
                 *self.edit_locks() = Table::default();
                 self.reclaim();
@@ -1192,6 +1284,14 @@ impl Tree {
                 }
                 if target == Some(ino) {
                     return Ok(Reply::Done);
+                }
+                // Docker finds the volume of a running container by its name.
+                if self.locks.mounted(ino)
+                    || (from.parent == ROOT
+                        && from.name == NAMESPACE.as_bytes()
+                        && !self.locks.nodes.is_empty())
+                {
+                    return Err(libc::EBUSY);
                 }
                 let dir = self.nodes[&ino].is_dir();
                 let mut ancestor = to.parent;

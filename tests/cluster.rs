@@ -540,14 +540,14 @@ fn reclaim_requires_exclusive_access_and_a_matching_replica() {
     assert!(String::from_utf8_lossy(&active.stderr).contains("volume already in use"));
     assert!(!reclaim(root, "typo", "b/replica.sock").status.success());
     assert!(!root.join("typo").exists());
-    // A client cannot bypass the lock with a raw PF11 request. Postcard
+    // A client cannot bypass the lock with a raw PF12 request. Postcard
     // tags 0 and 8 encode Request::Change(Change::Reclaim).
     let mut client = UnixStream::connect(root.join("a/api.sock")).unwrap();
-    client.write_all(b"PF11\0\0\0\x02\0\x08").unwrap();
+    client.write_all(b"PF12\0\0\0\x02\0\x08").unwrap();
     let mut response = Vec::new();
     client.read_to_end(&mut response).unwrap();
     let error = postcard::to_stdvec(&Err::<(), _>(libc::EPERM)).unwrap();
-    assert_eq!(response.strip_prefix(b"PF11\0\0\0\x02").unwrap(), error);
+    assert_eq!(response.strip_prefix(b"PF12\0\0\0\x02").unwrap(), error);
     drop(a);
     drop(b);
     assert!(!reclaim(root, "a", "b/replica.sock").status.success());
@@ -912,4 +912,41 @@ fn a_full_volume_does_not_affect_another_after_compaction_and_restart() {
             .unwrap()
             .ends_with("inodes=5003 max_bytes=209715200 max_inodes=6000\n")
     );
+}
+
+#[test]
+fn operator_lists_and_excludes_one_session() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let _b = replica(root);
+    let _a = primary(root);
+    // Postcard tag 13 encodes Request::OpenLocks, as sent by a mount.
+    let open = || {
+        let mut client = UnixStream::connect(root.join("a/api.sock")).unwrap();
+        client.write_all(b"PF12\0\0\0\x01\x0d").unwrap();
+        client.read_to_end(&mut Vec::new()).unwrap();
+    };
+    let list = || {
+        let text = String::from_utf8(ok(root, &["sessions"])).unwrap();
+        text.lines().map(String::from).collect::<Vec<_>>()
+    };
+    assert!(list().is_empty());
+    open();
+    open();
+    let before = list();
+    assert_eq!(before.len(), 2);
+    let id = |line: &str| {
+        let session = line.strip_prefix("session=").unwrap();
+        session.split_once(' ').unwrap().0.to_string()
+    };
+    let rest = " node=none host=\"\" locks=0 mounts=0 last_seen=unknown verified=-";
+    assert_eq!(before[0], format!("session={}{rest}", id(&before[0])));
+
+    ok(root, &["fence", &id(&before[0])]);
+    assert_eq!(list(), before[1..]);
+    // A typing error must not look like a success.
+    for wrong in [id(&before[0]).as_str(), "0", "x", "none"] {
+        assert!(!feed(root, &["fence", wrong], b"").status.success());
+    }
+    assert_eq!(list(), before[1..]);
 }

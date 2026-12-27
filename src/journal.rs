@@ -3,6 +3,7 @@
 mod checkpoint;
 
 use crate::fs::{Change, Reply, Request, Store, Tree};
+use crate::locks::{Mounts, Table};
 use crate::rpc::{MAX_FRAME, decode, encode, invalid};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
@@ -357,6 +358,19 @@ impl Volume {
         !self.tree.locks.is_empty()
     }
 
+    /// Sessions and Docker nodes.
+    pub fn table(&self) -> &Table {
+        &self.tree.locks
+    }
+
+    pub fn existing(&self, mounts: Mounts) -> Mounts {
+        self.tree.existing(mounts)
+    }
+
+    pub fn removes_volume(&self, change: &Change) -> bool {
+        self.tree.removes_volume(change)
+    }
+
     pub fn query(&self, request: Request) -> io::Result<Reply> {
         let seq = self.head()?.seq;
         if self.tree.staged() || self.hidden {
@@ -383,6 +397,11 @@ impl Volume {
 
     pub fn has_confirmed(&self) -> bool {
         self.confirmed.is_some()
+    }
+
+    /// Whether the tree is exactly the state confirmed by both nodes.
+    pub fn has_confirmed_head(&self) -> bool {
+        !self.hidden && self.confirmed == Some(self.history.last())
     }
 
     /// Whether the tree lacks a change that the journal already contains.

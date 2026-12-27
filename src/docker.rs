@@ -1,24 +1,33 @@
 //! Docker's VolumeDriver v1 API. All nodes mount the same PulsarFS tree.
 //! Docker bind-mounts one directory per volume into each container.
-use crate::fs::{Change, Entry, Ids, Kind, Limits, New, Reply, Request as Op};
+//!
+//! The primary knows which containers of each node use a volume, and refuses
+//! to remove it. The driver always sends its complete list, which it also keeps
+//! on the local disk. This makes every operation safe to repeat, and repairs
+//! any lost message.
+mod local;
+
+use crate::fs::{Change, Entry, Ids, Kind, Limits, NAMESPACE, New, Reply, Request as Op};
 use crate::rpc::{Client, invalid};
 use crate::{mount, service};
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, State};
 use axum::http::Uri;
 use axum::{Json, Router, routing::post};
-use rustix::fs::{AtFlags, Mode, OFlags, mkdirat, openat, statat, unlinkat};
+use local::Local;
+use rustix::fs::{AtFlags, Mode, OFlags, mkdirat, openat, statat};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tokio::net::UnixListener;
 use tokio::signal::unix::{SignalKind, signal};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, oneshot};
 
 #[cfg(test)]
 mod tests;
@@ -43,7 +52,10 @@ fn valid_name(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
 }
 
-const NAMESPACE: &str = ".pulsarfs-docker";
+// Repeat the list of containers for a new primary, which otherwise refuses
+// to remove volumes. After a failure, do not wait that long.
+const REPORT: Duration = Duration::from_secs(10);
+const TICK: Duration = Duration::from_secs(2);
 
 /// Resolve relative to the mounted descriptor even if a concurrent unmount
 /// exposes a local directory. Existing namespaces require no write access.
@@ -118,19 +130,221 @@ struct Driver {
     root: PathBuf,
     // Pin the mount and detect a detached/replaced namespace before using a path.
     handle: File,
-    users: HashMap<String, HashSet<String>>,
+    local: Local,
+    enrolled: bool,
+    serial: u64,
+    // The primary may not have the current list.
+    dirty: bool,
+    reported: Instant,
+    // Log an outage only once.
+    failing: bool,
+}
+
+/// Docker shows this text to the user.
+fn explain(e: io::Error) -> io::Error {
+    match e.raw_os_error() {
+        Some(libc::ESTALE) => io::Error::other(
+            "this node was excluded from PulsarFS, stop its containers and restart the driver",
+        ),
+        Some(libc::EROFS) => io::Error::new(
+            io::ErrorKind::ReadOnlyFilesystem,
+            "PulsarFS cannot accept changes now",
+        ),
+        _ => e,
+    }
 }
 
 impl Driver {
-    fn open(api: Client, mountpoint: &Path, mount: &File) -> io::Result<Self> {
+    fn open(api: Client, mountpoint: &Path, mount: &File, local: Local) -> io::Result<Self> {
         let driver = Self {
             api,
             handle: namespace(mount)?,
             root: mountpoint.join(NAMESPACE),
-            users: HashMap::new(),
+            local,
+            enrolled: false,
+            serial: 0,
+            dirty: true,
+            reported: Instant::now(),
+            failing: false,
         };
         driver.check_mount()?;
         Ok(driver)
+    }
+
+    /// Take over the identity of this node from a previous driver process,
+    /// which the primary excludes in the same step.
+    fn enroll(&mut self) -> io::Result<()> {
+        if self.enrolled {
+            return Ok(());
+        }
+        let session = self.api.session()?;
+        let Reply::Sessions(list) = self.api.call(Op::Sessions(None))? else {
+            return Err(invalid("expected sessions"));
+        };
+        let node = self.local.node;
+        let previous = list
+            .into_iter()
+            .find(|info| info.node.as_ref().is_some_and(|(id, _)| *id == node))
+            .map(|info| info.session);
+        self.api.call(Op::Change(Change::Enroll {
+            node,
+            previous,
+            session,
+            name: local::hostname(),
+        }))?;
+        self.enrolled = true;
+        Ok(())
+    }
+
+    /// Send all containers of this node. The answer tells whether the list is
+    /// recorded. If not, the current primary refuses to remove any volume
+    /// until a later report succeeds, and so does each new primary.
+    fn report(&mut self) -> io::Result<bool> {
+        self.dirty = true;
+        self.enroll()?;
+        self.serial += 1;
+        let report = Op::Report {
+            serial: self.serial,
+            mounts: self.local.mounts(),
+        };
+        let Reply::Reported(recorded) = self.api.call(report)? else {
+            return Err(invalid("expected a report"));
+        };
+        self.dirty = !recorded;
+        self.reported = Instant::now();
+        Ok(recorded)
+    }
+
+    fn tick(&mut self) {
+        if !self.dirty && self.reported.elapsed() < REPORT {
+            return;
+        }
+        let result = self.report();
+        let failed = result.is_err();
+        if let Err(e) = result
+            && !self.failing
+        {
+            eprintln!("docker: volumes in use not reported: {}", explain(e));
+        }
+        self.failing = failed;
+    }
+
+    /// Without containers, this node must not delay the removal of volumes
+    /// while its driver is stopped.
+    fn leave(&mut self) {
+        if !self.local.is_empty() || !self.enrolled {
+            return;
+        }
+        let result = self.report().and_then(|_| {
+            self.api.call(Op::Change(Change::Leave {
+                node: self.local.node,
+                session: self.api.session()?,
+            }))
+        });
+        if let Err(e) = result {
+            eprintln!("docker: this node stays registered: {}", explain(e));
+        }
+    }
+
+    /// A local directory, even one with the right name, is never sufficient
+    /// evidence for a new container binding.
+    fn lookup(&self, name: &str, path: &Path) -> io::Result<u64> {
+        let lookup = Op::Lookup(Entry {
+            parent: self.handle.metadata()?.ino(),
+            name: name.as_bytes().into(),
+        });
+        let Reply::Attr(volume) = self.api.call(lookup)? else {
+            return Err(invalid("expected PulsarFS volume attributes"));
+        };
+        if volume.kind != Kind::Directory || self.directory(name, path)?.ino() != volume.ino {
+            return Err(invalid("PulsarFS volume changed"));
+        }
+        Ok(volume.ino)
+    }
+
+    fn mount(&mut self, name: &str, id: &str, path: &Path) -> io::Result<()> {
+        let ino = self.lookup(name, path)?;
+        let previous = self.local.add(name, id, ino)?;
+        let result = self.report().and_then(|_| {
+            // The volume can no longer disappear. Make sure that it did not
+            // do so just before the report.
+            if self.lookup(name, path)? != ino {
+                return Err(invalid("PulsarFS volume changed"));
+            }
+            self.local.commit()
+        });
+        if result.is_err() {
+            // Docker does not unmount after an error. The primary may have
+            // recorded the container, so send the list again.
+            self.local.undo(name, id, previous);
+            self.dirty = true;
+            if let Err(e) = self.local.commit() {
+                eprintln!("docker: local state not updated: {e}");
+            }
+        }
+        result
+    }
+
+    fn unmount(&mut self, name: &str, id: &str) -> io::Result<()> {
+        // Docker never repeats this after the container has stopped. With the
+        // change on the local disk, the driver can finish it at any time.
+        if (self.local.remove(name, id)? || self.dirty)
+            && let Err(e) = self.report()
+        {
+            eprintln!("docker: {name} stays in use for now: {}", explain(e));
+        }
+        Ok(())
+    }
+
+    fn remove(&mut self, name: &str) -> io::Result<()> {
+        let entry = |parent| Entry {
+            parent,
+            name: name.as_bytes().into(),
+        };
+        let parent = self.handle.metadata()?.ino();
+        // A new primary may still wait for this node.
+        if let Err(e) = self.report() {
+            eprintln!("docker: volumes in use not reported: {}", explain(e));
+        }
+        // Never recursively delete a shared tree.
+        let remove = Op::Change(Change::Remove {
+            entry: entry(parent),
+            dir: true,
+        });
+        match self.api.call(remove) {
+            Err(e) if e.raw_os_error() == Some(libc::ENOENT) => Ok(()),
+            Err(e) if e.raw_os_error() == Some(libc::EBUSY) => {
+                Err(io::Error::new(e.kind(), self.users(entry(parent))))
+            }
+            result => result.map(|_| ()),
+        }
+    }
+
+    /// Why a volume cannot be removed.
+    fn users(&self, entry: Entry) -> String {
+        let list = |volume| match self.api.call(Op::Sessions(volume)) {
+            Ok(Reply::Sessions(list)) => list,
+            _ => Vec::new(),
+        };
+        let names = |list: Vec<crate::locks::Info>, all| {
+            let nodes = list.into_iter().filter(|info| all || !info.verified);
+            let names = nodes.filter_map(|info| {
+                let (id, name) = info.node?;
+                Some(format!("{name} ({id:032x})"))
+            });
+            names.collect::<Vec<_>>().join(", ")
+        };
+        let users = match self.api.call(Op::Lookup(entry)) {
+            Ok(Reply::Attr(volume)) => names(list(Some(volume.ino)), true),
+            _ => String::new(),
+        };
+        if !users.is_empty() {
+            return format!("volume in use on {users}");
+        }
+        format!(
+            "cannot verify that no container uses the volume, waiting for: {}",
+            names(list(None), false)
+        )
     }
 
     fn check_mount(&self) -> io::Result<()> {
@@ -228,7 +442,7 @@ impl Driver {
             _ => {}
         }
 
-        // Do not touch the backing store on Unmount. Docker must be able to
+        // Do not depend on the backing store on Unmount. Docker must be able to
         // release a reference even while the replica is offline.
         if method != "/VolumeDriver.Unmount" {
             self.check_mount()?;
@@ -246,47 +460,19 @@ impl Driver {
             "/VolumeDriver.Create" => {
                 self.create(&name, &path, &Options::parse(opts.unwrap_or_default())?)?;
             }
-            "/VolumeDriver.Get" | "/VolumeDriver.Mount" | "/VolumeDriver.Path" => {
-                // A local directory, even one with the right name, is never
-                // sufficient evidence for a new container binding.
-                let lookup = Op::Lookup(Entry {
-                    parent: self.handle.metadata()?.ino(),
-                    name: name.as_bytes().into(),
-                });
-                let Reply::Attr(volume) = self.api.call(lookup)? else {
-                    return Err(invalid("expected PulsarFS volume attributes"));
-                };
-                if volume.kind != Kind::Directory
-                    || self.directory(&name, &path)?.ino() != volume.ino
-                {
-                    return Err(invalid("PulsarFS volume changed"));
-                }
+            "/VolumeDriver.Mount" => {
+                self.mount(&name, &id, &path)?;
+                return Ok(json!({"Mountpoint": path, "Err": ""}));
+            }
+            "/VolumeDriver.Get" | "/VolumeDriver.Path" => {
+                self.lookup(&name, &path)?;
                 if method == "/VolumeDriver.Get" {
                     return Ok(json!({"Volume": {"Name": name, "Mountpoint": path}, "Err": ""}));
                 }
-                if method == "/VolumeDriver.Mount" {
-                    self.users.entry(name).or_default().insert(id);
-                }
                 return Ok(json!({"Mountpoint": path, "Err": ""}));
             }
-            "/VolumeDriver.Unmount" => {
-                if let Some(users) = self.users.get_mut(&name) {
-                    users.remove(&id);
-                    if users.is_empty() {
-                        self.users.remove(&name);
-                    }
-                }
-            }
-            "/VolumeDriver.Remove" => {
-                if self.users.contains_key(&name) {
-                    return Err(invalid("volume in use on this node"));
-                }
-                // Never recursively delete a shared tree.
-                match unlinkat(&self.handle, name.as_str(), AtFlags::REMOVEDIR) {
-                    Err(rustix::io::Errno::NOENT) => {}
-                    result => result?,
-                }
-            }
+            "/VolumeDriver.Unmount" => self.unmount(&name, &id)?,
+            "/VolumeDriver.Remove" => self.remove(&name)?,
             _ => return Err(invalid("unknown Docker plugin method")),
         }
         Ok(json!({"Err": ""}))
@@ -301,7 +487,7 @@ async fn dispatch(State(driver): State<Arc<Mutex<Driver>>>, uri: Uri, body: Byte
         .await
         .map_err(io::Error::other)
         .and_then(|r| r);
-    Json(result.unwrap_or_else(|e| json!({"Err": e.to_string()})))
+    Json(result.unwrap_or_else(|e| json!({"Err": explain(e).to_string()})))
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -310,6 +496,7 @@ pub async fn serve(api: Client, dir: &Path, plugin: &Path) -> io::Result<()> {
     if dir.to_str().is_none() {
         return Err(invalid("Docker requires a UTF-8 mount path"));
     }
+    let local = Local::beside(&dir)?;
     let before = dir.metadata()?.dev();
     let session = mount::session(&api, &dir, true)?.spawn()?;
     let mount = File::open(&dir)?;
@@ -318,17 +505,28 @@ pub async fn serve(api: Client, dir: &Path, plugin: &Path) -> io::Result<()> {
     {
         return Err(invalid("PulsarFS mount unavailable"));
     }
-    let driver = Driver::open(api, &dir, &mount)?;
+    let mut driver = Driver::open(api, &dir, &mount, local)?;
     drop(mount);
+    // During an outage, the driver can still show the volumes.
+    driver.tick();
+    let driver = Arc::new(Mutex::new(driver));
     let app = Router::new()
         .route("/{method}", post(dispatch))
         .layer(DefaultBodyLimit::max(64 * 1024))
-        .with_state(Arc::new(Mutex::new(driver)));
+        .with_state(Arc::clone(&driver));
     let mut term = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
     let listener = UnixListener::bind(plugin)?;
     fs::set_permissions(plugin, fs::Permissions::from_mode(0o600))?;
     eprintln!("docker {} on {}", plugin.display(), dir.display());
+    let (stop, mut stopped) = oneshot::channel::<()>();
+    let shared = Arc::clone(&driver);
+    let reporter = tokio::spawn(async move {
+        while tokio::time::timeout(TICK, &mut stopped).await.is_err() {
+            let mut driver = Arc::clone(&shared).lock_owned().await;
+            let _ = tokio::task::spawn_blocking(move || driver.tick()).await;
+        }
+    });
     let result = axum::serve(listener, app)
         .with_graceful_shutdown(async move {
             tokio::select! {
@@ -338,6 +536,12 @@ pub async fn serve(api: Client, dir: &Path, plugin: &Path) -> io::Result<()> {
         })
         .await;
     fs::remove_file(plugin)?;
+    drop(stop);
+    let _ = reporter.await;
+    let mut driver = driver.lock_owned().await;
+    driver.leave();
+    // Releases the directory before the unmount.
+    drop(driver);
     session.umount_and_join()?;
     result
 }

@@ -7,8 +7,10 @@ use rustix::net::{self, AddressFamily, SocketAddrUnix, SocketFlags, SocketType};
 use serde::{Serialize, de::DeserializeOwned};
 use std::io::{self, Read, Write};
 use std::os::unix::net::UnixStream;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 #[cfg(test)]
@@ -23,7 +25,7 @@ pub const MAINTENANCE_TIMEOUT: u64 = 120;
 // The primary bounds its own wait by the volume size, which clients do not know.
 const COMPACT_TIMEOUT: u64 = 24 * 60 * 60;
 // Reject older replicas before publishing records they cannot replay.
-const MAGIC: &[u8; 4] = b"PF11";
+const MAGIC: &[u8; 4] = b"PF12";
 
 pub fn invalid(reason: impl ToString) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, reason.to_string())
@@ -92,12 +94,13 @@ pub fn call(socket: &Path, request: Request) -> io::Result<Reply> {
     // a disconnected socket would tell FUSE the file itself disappeared).
     let exchange = || -> io::Result<fs::Result<Reply>> {
         let stream = UnixStream::connect(socket)?;
-        let timeout = match request {
+        let timeout = match request.inner() {
             Request::Compact(_) => COMPACT_TIMEOUT,
             // A lease must cover several attempts, and one worker per mount
             // sends all lock requests. Neither may wait for too long.
             Request::Lease(..)
             | Request::OpenLocks
+            | Request::Report { .. }
             | Request::GetLock { .. }
             | Request::Change(Change::SetLock { .. } | Change::CloseLocks(_)) => 15,
             // Other requests queue behind a compaction or a checkpoint transfer.
@@ -117,6 +120,16 @@ pub fn call(socket: &Path, request: Request) -> io::Result<Reply> {
 pub struct Client {
     socket: PathBuf,
     election: Option<Arc<Election>>,
+    session: Arc<Session>,
+}
+
+/// The replicated identity of a mount. All requests carry it once it exists,
+/// so that the primary can exclude this client without its cooperation.
+#[derive(Default)]
+struct Session {
+    id: OnceLock<u128>,
+    // Closes the session after the end of this process.
+    watcher: Mutex<Option<Child>>,
 }
 
 struct Election {
@@ -136,6 +149,7 @@ struct Known {
 // policy before the client can decide whether it may retry a lost reply.
 pub fn needs_write(request: &Request) -> bool {
     match request {
+        Request::As(_, request) => needs_write(request),
         Request::Change(_)
         | Request::Lease(_, Action::Create { .. } | Action::OpenWrite(_))
         | Request::OpenLocks
@@ -155,6 +169,10 @@ pub fn needs_write(request: &Request) -> bool {
         | Request::GetLock { .. }
         | Request::Volume(_)
         | Request::Status
+        // Without write access, the primary still notes that it does not
+        // know the volumes of this node. Repeating a report is harmless.
+        | Request::Report { .. }
+        | Request::Sessions(_)
         | Request::Discover => false,
     }
 }
@@ -223,6 +241,7 @@ impl Client {
         Ok(Self {
             socket: std::path::absolute(socket)?,
             election: None,
+            session: Arc::default(),
         })
     }
 
@@ -235,6 +254,7 @@ impl Client {
         // Either SSH forward may be absent, or be recreated later.
         Ok(Self {
             socket: std::path::absolute(a)?,
+            session: Arc::default(),
             election: Some(Arc::new(Election {
                 pair: pair.into(),
                 other: std::path::absolute(b)?,
@@ -259,7 +279,45 @@ impl Client {
         self.election.is_some() || self.socket.parent().is_some_and(Path::exists)
     }
 
+    /// The session of this client and its clones. Opened on first use: it
+    /// needs a change, but a mount can start while only reads are possible.
+    pub fn session(&self) -> io::Result<u128> {
+        let mut watcher = self.session.watcher.lock().unwrap();
+        if let Some(&id) = self.session.id.get() {
+            return Ok(id);
+        }
+        let Reply::Session(id) = self.call(Request::OpenLocks)? else {
+            return Err(invalid("expected session"));
+        };
+        let child = Command::new(std::env::current_exe()?)
+            .arg("watch-locks")
+            .args(self.arguments())
+            .arg(id.to_string())
+            .process_group(0)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        *watcher = Some(child);
+        eprintln!("PulsarFS session {id:032x}");
+        self.session.id.get_or_init(|| id);
+        Ok(id)
+    }
+
+    /// Give a clean unmount a chance to finish cleanup before the services
+    /// are stopped.
+    pub fn end_session(&self) {
+        if let Some(mut child) = self.session.watcher.lock().unwrap().take() {
+            // wait() closes the pipe.
+            let _ = child.wait();
+        }
+    }
+
     pub fn call(&self, request: Request) -> io::Result<Reply> {
+        let request = match self.session.id.get() {
+            Some(&id) => Request::As(id, Box::new(request)),
+            None => request,
+        };
         let Some(election) = &self.election else {
             return call(&self.socket, request);
         };
@@ -274,7 +332,7 @@ impl Client {
                 }
                 // Retry a query on a new connection. Lease messages change
                 // the server's turn even when no journal record is written.
-                let replayable = !write && !matches!(request, Request::Lease(..));
+                let replayable = !write && !matches!(request.inner(), Request::Lease(..));
                 connection.deadline = if replayable {
                     deadline.min(Instant::now() + 3 * PROBE)
                 } else {
@@ -284,7 +342,7 @@ impl Client {
                     Ok(Ok(Reply::Reroute)) => (), // rejected before execution
                     Ok(Ok(reply)) => return Ok(reply),
                     Ok(Err(libc::EIO)) | Err(_) if !replayable => {
-                        let op = match request {
+                        let op = match request.inner() {
                             Request::Change(Change::Write { offset: None, .. }) => "append",
                             Request::Change(Change::Rename { .. }) => "rename",
                             Request::Change(Change::Make { .. })

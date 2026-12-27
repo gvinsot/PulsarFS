@@ -227,7 +227,9 @@ fn expiring_an_open_file_lease_cannot_transfer_a_lock() {
         })
     };
     p.request(grant(a)).unwrap();
-    p.reclaim(LEASE);
+    for _ in 0..100 {
+        p.reclaim(LEASE);
+    }
     assert_eq!(
         p.request(grant(b)).unwrap_err().raw_os_error(),
         Some(libc::EAGAIN)
@@ -244,4 +246,110 @@ fn expiring_an_open_file_lease_cannot_transfer_a_lock() {
         replica.query(Request::Stat(2)).unwrap_err().raw_os_error(),
         Some(libc::ENOENT)
     );
+}
+
+#[test]
+fn exclusion_frees_one_session_and_outlasts_its_delayed_requests() {
+    let mut t = Tree::new();
+    t.apply(create(ROOT, b"f", false), 1).unwrap(); // 2
+    for id in [1, 2] {
+        t.apply(Change::OpenLocks(id), 1).unwrap();
+    }
+    let grant = |id, serial| Change::SetLock {
+        id,
+        serial,
+        lock: exclusive(true),
+        unlock: false,
+    };
+    t.apply(grant(1, 1), 1).unwrap();
+    // A refused or uncertain exclusion changes nothing.
+    assert_eq!(t.apply(Change::Fence(3), 2).unwrap_err(), libc::ENOENT);
+    t.stage(Change::Fence(1), 2).unwrap();
+    t.rollback();
+    assert_eq!(t.apply(grant(2, 1), 2).unwrap_err(), libc::EAGAIN);
+
+    let old = |request| Request::As(1, Box::new(request));
+    t.query(old(Request::Stat(2))).unwrap();
+    t.apply(Change::Fence(1), 3).unwrap();
+    t.apply(grant(2, 1), 3).unwrap();
+    assert_eq!(t.query(old(Request::Stat(2))).unwrap_err(), libc::ESTALE);
+    assert_eq!(t.apply(grant(1, 2), 3).unwrap_err(), libc::ESTALE);
+    assert_eq!(t.apply(Change::CloseLocks(1), 3).unwrap_err(), libc::ESTALE);
+    assert!(t.valid());
+}
+
+#[test]
+fn docker_nodes_survive_checkpoints_and_protect_their_volumes() {
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path().join("a");
+    let mut v = Volume::open(&dir, "pair", "primary").unwrap();
+    commit(&mut v, create(ROOT, b".pulsarfs-docker", true)); // 2
+    commit(&mut v, create(2, b"app", true)); // 3
+    commit(&mut v, create(2, b"other", true)); // 4
+    let enroll = |previous, session| Change::Enroll {
+        node: 9,
+        previous,
+        session,
+        name: "host".into(),
+    };
+    let refused = |v: &mut Volume, change| {
+        let bytes = v.prepare(change, 1).unwrap();
+        v.append(&bytes).unwrap_err().raw_os_error().unwrap()
+    };
+    commit(&mut v, Change::OpenLocks(5));
+    commit(&mut v, enroll(None, 5));
+    let mounts = |list: &[u64]| Change::Mounts {
+        node: 9,
+        // A container of a removed volume does not count.
+        mounts: list.iter().map(|&ino| (ino, "id".to_string())).collect(),
+    };
+    commit(&mut v, mounts(&[3, 77]));
+    let remove = |name: &[u8]| Change::Remove {
+        entry: entry(2, name),
+        dir: true,
+    };
+    let rename = |from: Entry, to: Entry| Change::Rename {
+        from,
+        to,
+        no_replace: false,
+    };
+    // The driver restarts. A late duplicate cannot take the node back.
+    commit(&mut v, Change::OpenLocks(6));
+    commit(&mut v, enroll(Some(5), 6));
+    commit(&mut v, enroll(Some(5), 6));
+    commit(&mut v, Change::OpenLocks(7));
+    assert_eq!(refused(&mut v, enroll(Some(5), 7)), libc::ESTALE);
+    assert!(!v.table().contains(5));
+
+    for keep in [None, NonZeroU64::new(1)] {
+        v.compact(keep).unwrap();
+        drop(v);
+        let header = fs::read(dir.join("format")).unwrap();
+        assert!(header.starts_with(b"PulsarFS/9 "));
+        v = Volume::open(&dir, "pair", "primary").unwrap();
+        let mut replica =
+            Volume::open(&tmp.path().join(format!("{keep:?}")), "pair", "replica").unwrap();
+        replica.install(image(&v).as_slice()).unwrap();
+        for v in [&mut v, &mut replica] {
+            let node = &v.table().nodes[&9];
+            assert_eq!((node.session, node.name.as_str()), (6, "host"));
+            assert_eq!(node.mounts, [(3, "id".to_string())].into());
+            assert_eq!(refused(v, remove(b"app")), libc::EBUSY);
+            let away = rename(entry(2, b"app"), entry(ROOT, b"x"));
+            assert_eq!(refused(v, away), libc::EBUSY);
+            let over = rename(entry(2, b"other"), entry(2, b"app"));
+            assert_eq!(refused(v, over), libc::EBUSY);
+            let namespace = rename(entry(ROOT, b".pulsarfs-docker"), entry(ROOT, b"x"));
+            assert_eq!(refused(v, namespace), libc::EBUSY);
+        }
+    }
+    let leave = Change::Leave {
+        node: 9,
+        session: 6,
+    };
+    assert_eq!(refused(&mut v, leave), libc::EBUSY);
+    // Excluding the node ends its session and its use of the volume.
+    commit(&mut v, Change::Fence(9));
+    assert!(!v.table().contains(6) && v.table().contains(7));
+    commit(&mut v, remove(b"app"));
 }

@@ -3,12 +3,10 @@
 //! handle unlock, close, and interrupt requests (even on the same mount).
 use crate::fs::{Change, Reply, Request};
 use crate::locks::{EOF, Lock, Owner};
-use crate::rpc::{self, invalid};
+use crate::rpc;
 use fuser::{Errno, LockType, ReplyEmpty, ReplyLock, RequestId};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io;
-use std::os::unix::process::CommandExt;
-use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -26,7 +24,6 @@ pub(super) fn worker(api: rpc::Client) -> io::Result<Sender<Event>> {
     thread::Builder::new().name("locks".into()).spawn(move || {
         let mut client = Client {
             api,
-            session: None,
             serial: 0,
             active: BTreeMap::new(),
             closing: BTreeSet::new(),
@@ -39,7 +36,7 @@ pub(super) fn worker(api: rpc::Client) -> io::Result<Sender<Event>> {
 
 // Only the mount holds the write end of this LOCAL pipe. EOF confirms
 // unmount or process death, even SIGKILL. A broken SSH connection cannot
-// cause EOF. If the entire host is lost, keep grants until offline reclaim.
+// cause EOF. If the entire host is lost, keep grants until `pulsarfs fence`.
 pub(crate) fn watch(api: &rpc::Client, id: u128) -> io::Result<()> {
     io::copy(&mut io::stdin().lock(), &mut io::sink())?;
     let mut delay = Duration::from_millis(100);
@@ -69,7 +66,6 @@ struct Pending {
 
 struct Client {
     api: rpc::Client,
-    session: Option<(u128, Child)>,
     serial: u64,
     // Owners that may hold locks, including grants whose reply was lost.
     active: BTreeMap<Owner, bool>,
@@ -78,28 +74,8 @@ struct Client {
 }
 
 impl Client {
-    fn session(&mut self) -> io::Result<u128> {
-        if let Some((id, _)) = self.session {
-            return Ok(id);
-        }
-        let Reply::Session(id) = self.api.call(Request::OpenLocks)? else {
-            return Err(invalid("expected lock session"));
-        };
-        let watcher = Command::new(std::env::current_exe()?)
-            .arg("watch-locks")
-            .args(self.api.arguments())
-            .arg(id.to_string())
-            .process_group(0)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()?;
-        self.session = Some((id, watcher));
-        Ok(id)
-    }
-
     fn set(&mut self, lock: Lock, unlock: bool) -> io::Result<()> {
-        let id = self.session()?;
+        let id = self.api.session()?;
         self.serial += 1;
         let change = Change::SetLock {
             id,
@@ -111,6 +87,8 @@ impl Client {
             Err(e) if unlock && e.raw_os_error() == Some(libc::ENOENT) => Ok(Reply::Done),
             result => result,
         };
+        // ESTALE usually means that this mount was excluded, but it can also
+        // report a conflict between primaries. Keep trying to release then.
         if result.is_ok() && unlock && lock.start == 0 && lock.end == EOF {
             self.active.remove(&lock.owner);
             self.closing.remove(&lock.owner);
@@ -160,15 +138,12 @@ impl Client {
     fn handle(&mut self, event: Event) {
         match event {
             Event::Shutdown(done) => {
-                if let Some((_, mut child)) = self.session.take() {
-                    // wait() closes the pipe. Give a clean unmount a chance
-                    // to finish cleanup before the services are stopped.
-                    let _ = child.wait();
-                }
+                self.api.end_session();
                 let _ = done.send(());
             }
             Event::Get(lock, reply) => {
                 let result = self
+                    .api
                     .session()
                     .and_then(|id| self.api.call(Request::GetLock { id, lock }));
                 match result {

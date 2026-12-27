@@ -11,6 +11,7 @@
 //! sequence can also be zero there, but never one. PulsarFS/7 therefore puts a
 //! one before the same fields, and adds the limits of each volume to the tree.
 //! PulsarFS/8 repeats that one, and adds the owner of each inode to the tree.
+//! PulsarFS/9 repeats it once more, and adds the Docker nodes after the locks.
 //! These prefixes identify the format even without the role header.
 //!
 //! Images are as large as the allocated data, so every path streams them:
@@ -19,7 +20,7 @@
 use super::{Digest, History, LIVE, Volume};
 use crate::fs::{Positioned, Store, Tree};
 use crate::locks::Table;
-use crate::rpc::{encode, invalid, read_value};
+use crate::rpc::{decode, encode, invalid, read_value};
 use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::num::NonZeroU64;
@@ -144,7 +145,9 @@ impl Read for Image {
 }
 
 fn version(first: u64, tree: &Tree) -> u8 {
-    if tree.has_owners() {
+    if !tree.locks.nodes.is_empty() {
+        9
+    } else if tree.has_owners() {
         8
     } else if tree.has_volumes() {
         7
@@ -247,6 +250,10 @@ impl Volume {
                     if first == 1 {
                         layout = 8;
                         first = read_value(input)?;
+                        if first == 1 {
+                            layout = 9;
+                            first = read_value(input)?;
+                        }
                     }
                 }
             }
@@ -256,6 +263,11 @@ impl Volume {
             retired = read_value(input)?;
             if layout >= 6 {
                 locks = read_value(input)?;
+            }
+            if layout >= 9 {
+                // The stream decoder cannot borrow strings, so nest the bytes.
+                let nodes: Vec<u8> = read_value(input)?;
+                locks.nodes = decode(&nodes)?;
             }
         }
         let count: usize = read_value(&mut count.chain(&mut *input))?;
@@ -362,7 +374,11 @@ impl Volume {
         let retired = self.tree.retired;
         let locks = &self.tree.locks;
         let version = version(first, &self.tree);
-        if version == 8 {
+        if version == 9 {
+            let prefix = (0u8, 0u8, 0u8, 1u8, 1u8, 1u8, first, retired, locks);
+            out.write_all(&encode(&prefix)?)?;
+            out.write_all(&encode(&encode(&locks.nodes)?)?)?;
+        } else if version == 8 {
             let prefix = (0u8, 0u8, 0u8, 1u8, 1u8, first, retired, locks);
             out.write_all(&encode(&prefix)?)?;
         } else if version == 7 {

@@ -1,12 +1,13 @@
 use crate::fs::{Attr, Change, Entry, Ids, Limits, MAX_IO, MODE, New, ROOT, Reply, Request, Seek};
 use crate::journal::{Head, Volume};
 use crate::lease::{Action, Leases, Session, Token};
+use crate::locks::Mounts;
 use crate::mandate::{Access, Allowance, Authority, Degraded, Id, Status, failpoint};
 use crate::rpc::{
     MAINTENANCE_TIMEOUT, MAX_FRAME, PEER_TIMEOUT, call, configure, decode, encode, invalid,
     receive, send,
 };
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Read, Write};
 use std::num::NonZeroU64;
@@ -30,6 +31,8 @@ pulsarfs witness DIR PAIR  (third vote, stores no files)
 pulsarfs reconfigure DIR PAIR GENERATION HOST_A HOST_B HOST_C  (offline, all three voters stopped)
 pulsarfs status API_SOCKET
 pulsarfs degraded API_SOCKET (allow DURATION [CHANGES]|deny)  (changes on one copy, can lose data)
+pulsarfs sessions API_SOCKET [VOLUME]  (mounts with locks, and Docker nodes)
+pulsarfs fence API_SOCKET ID  (exclude a lost session or node: frees its locks and volumes)
 pulsarfs reclaim DIR PAIR REPLICA_SOCKET  (offline: ignores open files, unmount all clients first)
 pulsarfs mount API MOUNTPOINT [--allow-other]  (default as root)
 pulsarfs docker API MOUNTPOINT [PLUGIN_SOCKET]
@@ -349,10 +352,15 @@ pub(crate) fn execute(volume: &mut Volume, link: &Link, request: Request) -> io:
         // The other copy must confirm a compaction.
         Err(e) if matches!(request, Request::Compact(_)) => return Err(link.failed(e)),
         Err(e) => {
-            let more = matches!(request, Request::Change(_) | Request::OpenLocks);
+            let more = matches!(request.inner(), Request::Change(_) | Request::OpenLocks);
             link.continue_alone(volume, e, more.into())?;
             None
         }
+    };
+    // Check this only now: the synchronization can complete an exclusion.
+    let (excluded, request) = match request {
+        Request::As(id, request) => (!volume.table().contains(id), *request),
+        request => (false, request),
     };
     let request = match request {
         Request::OpenLocks => {
@@ -365,6 +373,7 @@ pub(crate) fn execute(volume: &mut Volume, link: &Link, request: Request) -> io:
         other => other,
     };
     let result = match request {
+        _ if excluded => Err(io::Error::from_raw_os_error(libc::ESTALE)),
         Request::Compact(keep) => {
             let peer = peer.ok_or_else(|| io::Error::from_raw_os_error(libc::EIO))?;
             // Both services already have the same head. Compact independently
@@ -451,6 +460,13 @@ pub(crate) fn read(
     volume.query_confirmed(request)
 }
 
+fn scoped(session: Option<u128>, request: Request) -> Request {
+    match session {
+        Some(id) => Request::As(id, Box::new(request)),
+        None => request,
+    }
+}
+
 /// The only writer of the shared tree. Requests are handled one at a time.
 pub(crate) struct Primary {
     pub(crate) volume: Volume,
@@ -460,6 +476,13 @@ pub(crate) struct Primary {
     retry_at: Option<Instant>,
     // Earliest lease time for the next attempt after a failed reclamation.
     reclaim_at: Duration,
+    // Lease time of the last request of each session.
+    seen: HashMap<u128, Duration>,
+    // The last report of each session, and whether it is recorded. A node
+    // can use a volume without a record while changes are not possible, and
+    // only the primary at that time knows it. So each new primary waits for a
+    // report from every node before it removes a volume.
+    reports: HashMap<u128, (u64, bool)>,
 }
 
 impl Primary {
@@ -470,6 +493,8 @@ impl Primary {
             link,
             retry_at: None,
             reclaim_at: Duration::ZERO,
+            seen: HashMap::new(),
+            reports: HashMap::new(),
         })
     }
 
@@ -478,6 +503,8 @@ impl Primary {
     pub(crate) fn promoted(&mut self) -> io::Result<()> {
         self.leases = Leases::new(self.volume.issued()?);
         self.reclaim_at = Duration::ZERO;
+        self.seen.clear();
+        self.reports.clear();
         Ok(())
     }
 
@@ -503,7 +530,7 @@ impl Primary {
     }
 
     fn execute(&mut self, request: Request) -> io::Result<Reply> {
-        let reply = match request {
+        let reply = match request.inner() {
             Request::Change(_)
             | Request::Compact(_)
             | Request::Sync
@@ -511,7 +538,7 @@ impl Primary {
             | Request::GetLock { .. } => {
                 execute(&mut self.volume, &self.link, request).inspect(|_| self.retry_at = None)
             }
-            query => read(&mut self.volume, &self.link, &mut self.retry_at, query),
+            _ => read(&mut self.volume, &self.link, &mut self.retry_at, request),
         }?;
         if self.retry_at.is_none() {
             // The replica is back: do not wait to free postponed inodes.
@@ -520,7 +547,15 @@ impl Primary {
         Ok(reply)
     }
 
-    fn lease(&mut self, token: Token, action: Action) -> io::Result<Reply> {
+    fn lease(&mut self, session: Option<u128>, token: Token, action: Action) -> io::Result<Reply> {
+        if session.is_some_and(|id| !self.volume.table().contains(id)) {
+            // An excluded mount cannot use its open files any more.
+            self.leases.end(token.session);
+            return match action {
+                Action::End => Ok(Reply::Done),
+                _ => Err(io::Error::from_raw_os_error(libc::ESTALE)),
+            };
+        }
         self.leases.admit(token, &action)?;
         let request = match action {
             Action::Open(ino) | Action::OpenWrite(ino) => Request::Stat(ino),
@@ -544,25 +579,111 @@ impl Primary {
                 return Ok(Reply::Done);
             }
         };
-        let reply = self.execute(request)?;
+        let reply = self.execute(scoped(session, request))?;
         if let Reply::Attr(attr) = &reply {
             self.leases.open(token.session, attr.ino);
         }
         Ok(reply)
     }
 
+    /// Every node has told this primary which volumes it uses.
+    fn verified(&self, session: u128) -> bool {
+        self.reports.get(&session).is_some_and(|r| r.1)
+    }
+
+    /// Record the volumes that the containers of a Docker node use.
+    fn report(&mut self, session: u128, serial: u64, mounts: Mounts) -> io::Result<Reply> {
+        let stale = || io::Error::from_raw_os_error(libc::ESTALE);
+        if !self.volume.table().contains(session) {
+            return Err(stale());
+        }
+        let (node, _) = self.volume.table().node_of(session).ok_or_else(stale)?;
+        let nodes = &self.volume.table().nodes;
+        self.reports
+            .retain(|id, _| nodes.values().any(|n| n.session == *id));
+        // A delayed report must not hide a newer one.
+        if self.reports.get(&session).is_some_and(|r| serial < r.0) {
+            return Err(stale());
+        }
+        // Whatever happens next, this node may use unrecorded volumes.
+        self.reports.insert(session, (serial, false));
+        let mounts = self.volume.existing(mounts);
+        let recorded = |primary: &Self| {
+            let volume = &primary.volume;
+            volume.has_confirmed_head()
+                && volume.table().node_of(session).map(|(_, n)| &n.mounts) == Some(&mounts)
+        };
+        if !recorded(self) {
+            let change = Change::Mounts {
+                node,
+                mounts: mounts.clone(),
+            };
+            match self.execute(scoped(Some(session), Request::Change(change))) {
+                Err(e) if matches!(e.raw_os_error(), Some(libc::EIO | libc::EROFS)) => {
+                    return Ok(Reply::Reported(false));
+                }
+                result => result?,
+            };
+        }
+        let recorded = recorded(self);
+        self.reports.insert(session, (serial, recorded));
+        Ok(Reply::Reported(recorded))
+    }
+
     pub(crate) fn request(&mut self, request: Request) -> io::Result<Reply> {
+        let (session, request) = match request {
+            Request::As(id, request) => (Some(id), *request),
+            request => (None, request),
+        };
+        if let Some(id) = session.filter(|&id| self.volume.table().contains(id)) {
+            if !self.seen.contains_key(&id) {
+                let table = self.volume.table();
+                self.seen.retain(|id, _| table.contains(*id));
+            }
+            self.seen.insert(id, self.leases.now());
+        }
         match request {
             // Only this service and the standalone command may originate
             // these records, never a request from a running mount.
-            Request::Change(Change::Reclaim | Change::Purge { .. } | Change::OpenLocks(_)) => {
-                Err(io::Error::from_raw_os_error(libc::EPERM))
+            Request::Change(
+                Change::Reclaim
+                | Change::Purge { .. }
+                | Change::OpenLocks(_)
+                | Change::Mounts { .. },
+            )
+            | Request::As(..) => Err(io::Error::from_raw_os_error(libc::EPERM)),
+            Request::Lease(token, action) => self.lease(session, token, action),
+            Request::Report { serial, mounts } => match session {
+                Some(id) => self.report(id, serial, mounts),
+                None => Err(io::Error::from_raw_os_error(libc::EPERM)),
+            },
+            // The recorded references are checked with the change itself.
+            Request::Change(change)
+                if self.volume.removes_volume(&change)
+                    && !self
+                        .volume
+                        .table()
+                        .nodes
+                        .values()
+                        .all(|n| self.verified(n.session)) =>
+            {
+                Err(io::Error::from_raw_os_error(libc::EBUSY))
             }
-            Request::Lease(token, action) => self.lease(token, action),
+            Request::Sessions(_) => {
+                let mut reply = self.execute(scoped(session, request))?;
+                if let Reply::Sessions(list) = &mut reply {
+                    for info in list {
+                        let last = self.seen.get(&info.session);
+                        info.silent = last.map(|&at| (self.leases.now() - at).as_secs());
+                        info.verified = info.node.is_some() && self.verified(info.session);
+                    }
+                }
+                Ok(reply)
+            }
             Request::Status => self.status().map(Reply::Status),
             // Fixed roles have no witness that could keep the proof.
             Request::Degraded(_) => Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP)),
-            request => self.execute(request),
+            request => self.execute(scoped(session, request)),
         }
     }
 
@@ -946,6 +1067,29 @@ pub fn run(args: Vec<OsString>) -> io::Result<()> {
                  They are lost if it fails before the other copy returns"
             );
             return Ok(());
+        }
+        ("sessions", [] | [_]) => {
+            let volume = match rest {
+                [path] => Some(resolve(socket, path.as_bytes())?),
+                _ => None,
+            };
+            let Reply::Sessions(list) = call(socket, Request::Sessions(volume))? else {
+                return Err(invalid("expected sessions"));
+            };
+            let mut out = io::stdout().lock();
+            for info in list {
+                writeln!(out, "{info}")?;
+            }
+            return Ok(());
+        }
+        ("fence", [id]) => {
+            let id = u128::from_str_radix(text(id)?, 16).map_err(invalid)?;
+            return match call(socket, Request::Change(Change::Fence(id))) {
+                Err(e) if e.raw_os_error() == Some(libc::ENOENT) => Err(invalid(
+                    "no such session or node, check with pulsarfs sessions",
+                )),
+                result => result.map(|_| ()),
+            };
         }
         ("reclaim", [pair, peer]) => return reclaim(socket, text(pair)?, Path::new(peer)),
         ("sync", []) => return call(socket, Request::Sync).map(|_| ()),

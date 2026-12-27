@@ -1,19 +1,16 @@
-use super::Driver;
-use crate::fs::{Attr, Change, Ids, Kind, Limits, New, Reply, Request};
+use super::{Driver, Local};
+use crate::fs::{Attr, Change, Entry, Ids, Kind, Limits, NAMESPACE, ROOT, Reply, Request};
+use crate::journal::Volume;
 use crate::rpc;
+use crate::service::{Link, Primary};
 use serde_json::json;
-use std::collections::HashMap;
 use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use tempfile::tempdir;
-
-fn driver_at(api: &Path, dir: &Path) -> std::io::Result<Driver> {
-    Driver::open(rpc::Client::fixed(api)?, dir, &fs::File::open(dir)?)
-}
+use tempfile::{TempDir, tempdir};
 
 fn directory(ino: u64) -> Reply {
     Reply::Attr(Attr {
@@ -28,67 +25,341 @@ fn directory(ino: u64) -> Reply {
     })
 }
 
-/// Stand in for the primary: create volumes as directories in `tmp`, where a
-/// real driver would see them through the mount.
-fn api(tmp: &Path) -> PathBuf {
-    recording_api(tmp, Arc::default())
-}
-
 type Rights = Arc<Mutex<Vec<(u16, Ids)>>>;
 
-/// Also record the initial rights of each requested volume.
-fn recording_api(tmp: &Path, asked: Rights) -> PathBuf {
-    let socket = tmp.join("api.sock");
-    let listener = UnixListener::bind(&socket).unwrap();
-    let root = tmp.join(".pulsarfs-docker");
-    thread::spawn(move || {
-        let mut volumes = HashMap::<u64, Limits>::new();
-        for peer in listener.incoming() {
-            let peer = peer.unwrap();
-            let reply = match rpc::decode(&rpc::receive(&peer).unwrap()).unwrap() {
-                Request::Change(Change::Make {
-                    entry,
-                    new: New::Volume(limits),
-                    mode,
-                    owner,
-                }) => {
-                    assert_eq!(entry.parent, root.metadata().unwrap().ino());
-                    let path = root.join(str::from_utf8(&entry.name).unwrap());
-                    // Only root could apply the owner here.
-                    asked.lock().unwrap().push((mode, owner));
-                    fs::create_dir(&path)
-                        .map(|()| {
-                            let rights = fs::Permissions::from_mode(mode.into());
-                            fs::set_permissions(&path, rights).unwrap();
-                            volumes.insert(path.metadata().unwrap().ino(), limits);
-                            Reply::Done
-                        })
-                        .map_err(|e| e.raw_os_error().unwrap())
-                }
-                Request::Lookup(entry) => {
-                    let path = root.join(str::from_utf8(&entry.name).unwrap());
-                    path.symlink_metadata()
-                        .map(|m| directory(m.ino()))
-                        .map_err(|e| e.raw_os_error().unwrap())
-                }
-                Request::Volume(ino) => Ok(Reply::Volume {
-                    root: if volumes.contains_key(&ino) { ino } else { 1 },
-                    limits: volumes.get(&ino).copied().unwrap_or_default(),
-                    bytes: 0,
-                    inodes: 1,
-                }),
-                other => panic!("unexpected request {other:?}"),
-            };
-            rpc::send(&peer, &rpc::encode(&reply).unwrap()).unwrap();
+/// A real primary and replica. Without FUSE, directories in `dir` stand in
+/// for the mount, so translate their inode numbers.
+struct Cluster {
+    tmp: TempDir,
+    api: PathBuf,
+    primary: Arc<Mutex<Primary>>,
+    // Initial rights of each requested volume.
+    asked: Rights,
+}
+
+impl Cluster {
+    fn new() -> Self {
+        let tmp = tempdir().unwrap();
+        let dir = tmp.path();
+        let replica = dir.join("replica.sock");
+        let peer = UnixListener::bind(&replica).unwrap();
+        let mut copy = Volume::open(&dir.join("b"), "test", "replica").unwrap();
+        thread::spawn(move || {
+            for stream in peer.incoming() {
+                let _ = crate::service::replica(&mut copy, &stream.unwrap());
+            }
+        });
+        let volume = Volume::open(&dir.join("a"), "test", "primary").unwrap();
+        let mut primary = Primary::new(volume, Link::Fixed(replica)).unwrap();
+        let root = dir.join(NAMESPACE);
+        fs::create_dir(&root).unwrap();
+        let namespace = Change::Create {
+            entry: Entry {
+                parent: ROOT,
+                name: NAMESPACE.into(),
+            },
+            dir: true,
+            mode: 0o700,
+        };
+        let Reply::Attr(attr) = primary.request(Request::Change(namespace)).unwrap() else {
+            panic!("expected attributes")
+        };
+        let api = dir.join("api.sock");
+        let listener = UnixListener::bind(&api).unwrap();
+        let cluster = Self {
+            tmp,
+            api,
+            primary: Arc::new(Mutex::new(primary)),
+            asked: Rights::default(),
+        };
+        let (primary, asked) = (Arc::clone(&cluster.primary), Arc::clone(&cluster.asked));
+        // Local and real inode numbers.
+        let mut inodes = vec![(root.metadata().unwrap().ino(), attr.ino)];
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let stream = stream.unwrap();
+                let request = rpc::decode(&rpc::receive(&stream).unwrap()).unwrap();
+                let mut primary = primary.lock().unwrap();
+                let reply = proxy(&mut primary, &root, &mut inodes, &asked, request)
+                    .map_err(|e| e.raw_os_error().unwrap_or(libc::EIO));
+                drop(primary);
+                rpc::send(&stream, &rpc::encode(&reply).unwrap()).unwrap();
+            }
+        });
+        cluster
+    }
+
+    fn path(&self) -> &Path {
+        self.tmp.path()
+    }
+
+    /// Start the driver of a node, on the same or a later boot.
+    fn boot(&self, node: &str, boot: &str) -> Driver {
+        let dir = self.path();
+        let state = Local::open(&dir.join(node), "machine".into(), boot.into()).unwrap();
+        let api = rpc::Client::fixed(&self.api).unwrap();
+        Driver::open(api, dir, &fs::File::open(dir).unwrap(), state).unwrap()
+    }
+
+    fn driver(&self, node: &str) -> Driver {
+        self.boot(node, "boot")
+    }
+
+    /// Changes fail while the replica is offline, but reads continue.
+    fn online(&self, online: bool) {
+        let (on, off) = (self.path().join("replica.sock"), self.path().join("off"));
+        let (from, to) = if online { (off, on) } else { (on, off) };
+        fs::rename(from, to).unwrap();
+    }
+
+    /// A new primary only has the replicated state.
+    fn promote(&self) {
+        self.primary.lock().unwrap().promoted().unwrap();
+    }
+
+    fn sessions(&self) -> Vec<crate::locks::Info> {
+        match self
+            .primary
+            .lock()
+            .unwrap()
+            .request(Request::Sessions(None))
+        {
+            Ok(Reply::Sessions(list)) => list,
+            other => panic!("{other:?}"),
         }
-    });
-    socket
+    }
+
+    fn fence(&self, id: u128) {
+        let fence = Request::Change(Change::Fence(id));
+        self.primary.lock().unwrap().request(fence).unwrap();
+    }
+}
+
+fn proxy(
+    primary: &mut Primary,
+    root: &Path,
+    inodes: &mut Vec<(u64, u64)>,
+    asked: &Rights,
+    request: Request,
+) -> std::io::Result<Reply> {
+    let real = |ino| inodes.iter().find(|i| i.0 == ino).map_or(u64::MAX, |i| i.1);
+    let (session, mut request) = match request {
+        Request::As(id, request) => (Some(id), *request),
+        request => (None, request),
+    };
+    let mut made = None;
+    let mut removed = None;
+    match &mut request {
+        Request::Lookup(entry) => entry.parent = real(entry.parent),
+        Request::Volume(ino) | Request::Sessions(Some(ino)) => *ino = real(*ino),
+        Request::Report { mounts, .. } => {
+            *mounts = std::mem::take(mounts)
+                .into_iter()
+                .map(|(ino, id)| (real(ino), id))
+                .collect();
+        }
+        Request::Change(Change::Make {
+            entry, mode, owner, ..
+        }) => {
+            entry.parent = real(entry.parent);
+            asked.lock().unwrap().push((*mode, *owner));
+            made = Some((root.join(str::from_utf8(&entry.name).unwrap()), *mode));
+        }
+        // A directory from before volumes had limits.
+        Request::Change(Change::Create { entry, mode, .. }) => {
+            entry.parent = real(entry.parent);
+            made = Some((root.join(str::from_utf8(&entry.name).unwrap()), *mode));
+        }
+        Request::Change(Change::Remove { entry, .. }) => {
+            entry.parent = real(entry.parent);
+            removed = Some(root.join(str::from_utf8(&entry.name).unwrap()));
+        }
+        _ => (),
+    }
+    // Only this side knows the files that a container would create.
+    if removed
+        .as_ref()
+        .is_some_and(|path| path.read_dir().is_ok_and(|mut dir| dir.next().is_some()))
+    {
+        return Err(std::io::Error::from_raw_os_error(libc::ENOTEMPTY));
+    }
+    let mut reply = primary.request(match session {
+        Some(id) => Request::As(id, Box::new(request)),
+        None => request,
+    })?;
+    if let (Some((path, mode)), Reply::Attr(attr)) = (made, &reply) {
+        fs::create_dir(&path).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(mode.into())).unwrap();
+        // The local file system can use a number again.
+        let ino = path.metadata().unwrap().ino();
+        inodes.retain(|i| i.0 != ino);
+        inodes.push((ino, attr.ino));
+    }
+    if let Some(path) = removed {
+        fs::remove_dir(path).unwrap();
+    }
+    let local = |ino| inodes.iter().find(|i| i.1 == ino).map_or(ROOT, |i| i.0);
+    match &mut reply {
+        Reply::Attr(attr) => attr.ino = local(attr.ino),
+        Reply::Volume { root, .. } => *root = local(*root),
+        _ => (),
+    }
+    Ok(reply)
+}
+
+fn send(driver: &mut Driver, method: &str, name: &str, id: &str) -> std::io::Result<()> {
+    let body = json!({"Name": name, "ID": id}).to_string();
+    driver
+        .request(&format!("/VolumeDriver.{method}"), body.as_bytes())
+        .map(|_| ())
+}
+
+#[test]
+fn volume_in_use_cannot_be_removed_from_any_node() {
+    let cluster = Cluster::new();
+    let mut a = cluster.driver("node-a");
+    let mut b = cluster.driver("node-b");
+    b.tick();
+    send(&mut a, "Create", "empty", "").unwrap();
+    for _ in 0..2 {
+        send(&mut a, "Mount", "empty", "one").unwrap();
+        send(&mut a, "Mount", "empty", "two").unwrap();
+    }
+    let error = send(&mut b, "Remove", "empty", "").unwrap_err().to_string();
+    assert!(error.starts_with("volume in use on "), "{error}");
+    assert!(error.contains(&format!("{:032x}", a.local.node)), "{error}");
+
+    // The driver stops without any cleanup, and starts again.
+    let node = a.local.node;
+    drop(a);
+    assert!(send(&mut b, "Remove", "empty", "").is_err());
+    let mut a = cluster.driver("node-a");
+    assert_eq!(a.local.node, node);
+    assert!(send(&mut b, "Remove", "empty", "").is_err());
+    a.tick();
+    assert!(send(&mut b, "Remove", "empty", "").is_err());
+    cluster.promote();
+    assert!(send(&mut b, "Remove", "empty", "").is_err());
+
+    // Docker can repeat each unmount. Only the last container counts.
+    for _ in 0..2 {
+        send(&mut a, "Unmount", "empty", "one").unwrap();
+        send(&mut a, "Unmount", "empty", "unknown").unwrap();
+        assert!(send(&mut b, "Remove", "empty", "").is_err());
+    }
+    // This one reaches Docker, but not the primary.
+    cluster.online(false);
+    send(&mut a, "Unmount", "empty", "two").unwrap();
+    assert!(send(&mut b, "Remove", "empty", "").is_err());
+    drop(a);
+    cluster.online(true);
+    assert!(send(&mut b, "Remove", "empty", "").is_err());
+    let mut a = cluster.driver("node-a");
+    a.tick();
+    send(&mut b, "Remove", "empty", "").unwrap();
+    send(&mut b, "Remove", "empty", "").unwrap();
+    assert!(!a.root.join("empty").exists());
+}
+
+#[test]
+fn unrecorded_mount_blocks_removal_until_every_node_has_reported() {
+    let cluster = Cluster::new();
+    let mut a = cluster.driver("node-a");
+    let mut b = cluster.driver("node-b");
+    send(&mut a, "Create", "app", "").unwrap();
+    // A node that is not registered cannot use a volume during an outage.
+    cluster.online(false);
+    assert!(send(&mut a, "Mount", "app", "id").is_err());
+    assert!(a.local.is_empty());
+    cluster.online(true);
+    a.tick();
+    b.tick();
+
+    // A registered one can: the service moves, and reads its data.
+    cluster.online(false);
+    send(&mut a, "Mount", "app", "id").unwrap();
+    assert!(a.dirty);
+    // The primary changes before the container is recorded.
+    cluster.promote();
+    cluster.online(true);
+    let error = send(&mut b, "Remove", "app", "").unwrap_err().to_string();
+    assert!(error.starts_with("cannot verify"), "{error}");
+    assert!(error.contains(&format!("{:032x}", a.local.node)), "{error}");
+    a.tick();
+    assert!(!a.dirty);
+    let error = send(&mut b, "Remove", "app", "").unwrap_err().to_string();
+    assert!(error.starts_with("volume in use on "), "{error}");
+    send(&mut a, "Unmount", "app", "id").unwrap();
+    send(&mut b, "Remove", "app", "").unwrap();
+}
+
+#[test]
+fn lost_node_needs_an_exclusion_and_cannot_return_unnoticed() {
+    let cluster = Cluster::new();
+    let mut a = cluster.driver("node-a");
+    let mut b = cluster.driver("node-b");
+    send(&mut a, "Create", "app", "").unwrap();
+    send(&mut a, "Mount", "app", "id").unwrap();
+    b.tick();
+    // Time alone changes nothing.
+    for _ in 0..100 {
+        let mut primary = cluster.primary.lock().unwrap();
+        primary.reclaim(crate::lease::LEASE);
+    }
+    assert!(send(&mut b, "Remove", "app", "").is_err());
+    let list = cluster.sessions();
+    let lost = list.iter().find(|s| s.mounts == 1).unwrap();
+    assert!(lost.silent.unwrap() >= 60 && lost.open);
+    cluster.fence(a.local.node);
+    send(&mut b, "Remove", "app", "").unwrap();
+    send(&mut b, "Create", "app", "").unwrap();
+
+    // The node wakes up. Its driver must start again to be known.
+    let error = send(&mut a, "Mount", "app", "new").unwrap_err();
+    assert_eq!(error.raw_os_error(), Some(libc::ESTALE));
+    a.tick();
+    send(&mut a, "Unmount", "app", "id").unwrap();
+    drop(a);
+    let mut a = cluster.driver("node-a");
+    send(&mut a, "Mount", "app", "new").unwrap();
+    assert!(send(&mut b, "Remove", "app", "").is_err());
+
+    // No container survives a restart of the computer.
+    drop(a);
+    let mut a = cluster.boot("node-a", "next boot");
+    assert!(a.local.is_empty());
+    a.tick();
+    send(&mut b, "Remove", "app", "").unwrap();
+    // An idle node does not block others after a clean stop.
+    a.leave();
+    drop(a);
+    cluster.promote();
+    send(&mut b, "Create", "app", "").unwrap();
+    send(&mut b, "Remove", "app", "").unwrap();
+}
+
+#[test]
+fn local_state_is_private_to_one_driver_and_never_guessed() {
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path().join("state");
+    let open = |machine: &str| Local::open(&dir, machine.into(), "boot".into());
+    let local = open("one").unwrap();
+    assert!(open("one").is_err());
+    let node = local.node;
+    drop(local);
+    // Another computer started from the same disk image.
+    let copy = open("two").unwrap();
+    assert_ne!(copy.node, node);
+    drop(copy);
+    fs::write(dir.join("state.json"), b"{").unwrap();
+    assert!(open("two").is_err());
 }
 
 #[test]
 fn volume_options_set_limits_and_never_silently_differ() {
-    let tmp = tempdir().unwrap();
-    let mut driver = driver_at(&api(tmp.path()), tmp.path()).unwrap();
+    let cluster = Cluster::new();
+    let tmp = &cluster.tmp;
+    let mut driver = cluster.driver("node");
     let mut create = |name: &str, opts: serde_json::Value| {
         let body = json!({"Name": name, "Opts": opts}).to_string();
         driver.request("/VolumeDriver.Create", body.as_bytes())
@@ -114,7 +385,15 @@ fn volume_options_set_limits_and_never_silently_differ() {
     }
     // A directory from before volumes had limits still works without options.
     let root = tmp.path().join(".pulsarfs-docker");
-    fs::create_dir(root.join("old")).unwrap();
+    let old = Change::Create {
+        entry: Entry {
+            parent: root.metadata().unwrap().ino(),
+            name: b"old".into(),
+        },
+        dir: true,
+        mode: 0o700,
+    };
+    rpc::call(&cluster.api, Request::Change(old)).unwrap();
     create("old", json!({})).unwrap();
     assert!(create("old", json!({"size": "64M"})).is_err());
     assert!(!root.join("bad").exists());
@@ -122,10 +401,9 @@ fn volume_options_set_limits_and_never_silently_differ() {
 
 #[test]
 fn volume_options_set_initial_rights_only_once() {
-    let tmp = tempdir().unwrap();
-    let asked = Rights::default();
-    let api = recording_api(tmp.path(), Arc::clone(&asked));
-    let mut driver = driver_at(&api, tmp.path()).unwrap();
+    let cluster = Cluster::new();
+    let (tmp, asked) = (&cluster.tmp, &cluster.asked);
+    let mut driver = cluster.driver("node");
     let mut create = |name: &str, opts: serde_json::Value| {
         let body = json!({"Name": name, "Opts": opts}).to_string();
         driver.request("/VolumeDriver.Create", body.as_bytes())
@@ -159,10 +437,9 @@ fn volume_options_set_initial_rights_only_once() {
 
 #[test]
 fn docker_discovers_a_shared_namespace_across_driver_instances() {
-    let tmp = tempdir().unwrap();
-    let api = api(tmp.path());
-    let mut a = driver_at(&api, tmp.path()).unwrap();
-    let mut b = driver_at(&api, tmp.path()).unwrap();
+    let cluster = Cluster::new();
+    let mut a = cluster.driver("node-a");
+    let mut b = cluster.driver("node-b");
     assert_eq!(
         a.request("/Plugin.Activate", b"").unwrap(),
         json!({"Implements": ["VolumeDriver"]})
@@ -185,7 +462,8 @@ fn docker_discovers_a_shared_namespace_across_driver_instances() {
         b.request("/VolumeDriver.List", b"").unwrap()["Volumes"],
         json!([volume])
     );
-    let mut restart = driver_at(&api, tmp.path()).unwrap();
+    drop(a);
+    let mut restart = cluster.driver("node-a");
     assert_eq!(
         restart.request("/VolumeDriver.Path", body).unwrap()["Mountpoint"],
         json!(path)
@@ -196,9 +474,8 @@ fn docker_discovers_a_shared_namespace_across_driver_instances() {
 
 #[test]
 fn mount_retries_do_not_leak_references_or_release_other_containers() {
-    let tmp = tempdir().unwrap();
-    let api = api(tmp.path());
-    let mut driver = driver_at(&api, tmp.path()).unwrap();
+    let cluster = Cluster::new();
+    let mut driver = cluster.driver("node");
     let a = br#"{"Name":"shared","ID":"container-a"}"#;
     let b = br#"{"Name":"shared","ID":"container-b"}"#;
     assert!(driver.request("/VolumeDriver.Mount", a).is_err());
@@ -220,9 +497,9 @@ fn mount_retries_do_not_leak_references_or_release_other_containers() {
 
 #[test]
 fn reject_paths_unsupported_options_and_non_directories() {
-    let tmp = tempdir().unwrap();
-    let api = api(tmp.path());
-    let mut driver = driver_at(&api, tmp.path()).unwrap();
+    let cluster = Cluster::new();
+    let tmp = &cluster.tmp;
+    let mut driver = cluster.driver("node");
     for name in [
         "",
         ".",
@@ -266,9 +543,9 @@ fn reject_paths_unsupported_options_and_non_directories() {
 
 #[test]
 fn replaced_mount_never_receives_local_writes_but_unmount_still_works() {
-    let tmp = tempdir().unwrap();
-    let api = api(tmp.path());
-    let mut driver = driver_at(&api, tmp.path()).unwrap();
+    let cluster = Cluster::new();
+    let tmp = &cluster.tmp;
+    let mut driver = cluster.driver("node");
     let body = br#"{"Name":"shared","ID":"container"}"#;
     driver.request("/VolumeDriver.Create", body).unwrap();
     driver.request("/VolumeDriver.Mount", body).unwrap();
@@ -286,7 +563,7 @@ fn replaced_mount_never_receives_local_writes_but_unmount_still_works() {
     }
     assert!(driver.root.join("shared").is_dir());
     driver.request("/VolumeDriver.Unmount", body).unwrap();
-    assert!(driver.users.is_empty());
+    assert!(driver.local.is_empty());
 }
 
 #[test]
@@ -302,7 +579,8 @@ fn redeploy_uses_the_named_volume_in_read_only_mode_or_refuses() {
     let ino = path.metadata().unwrap().ino();
     let b = dir.join("b.sock");
     let api = rpc::Client::elected("pair", &dir.join("absent"), &b).unwrap();
-    let mut driver = Driver::open(api, dir, &fs::File::open(dir).unwrap()).unwrap();
+    let local = Local::open(&dir.join("state"), "machine".into(), "boot".into()).unwrap();
+    let mut driver = Driver::open(api, dir, &fs::File::open(dir).unwrap(), local).unwrap();
     let serve = |reply| {
         let mut hello = identity(Id::B, 8);
         if let Reply::Identity { status, .. } = &mut hello {
@@ -321,7 +599,7 @@ fn redeploy_uses_the_named_volume_in_read_only_mode_or_refuses() {
     driver.request("/VolumeDriver.Create", body).unwrap();
     assert!(matches!(server.join().unwrap(), Some(Request::Volume(id)) if id == ino));
     let server = serve(Some(directory(ino)));
-    let mounted = driver.request("/VolumeDriver.Mount", body).unwrap();
+    let mounted = driver.request("/VolumeDriver.Path", body).unwrap();
     assert_eq!(mounted["Mountpoint"], json!(path));
     assert!(matches!(server.join().unwrap(), Some(Request::Lookup(entry)) if entry.name == b"app"));
     assert_eq!(fs::read(path.join("note")).unwrap(), b"keep");

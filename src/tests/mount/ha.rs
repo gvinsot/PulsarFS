@@ -14,13 +14,11 @@ impl Drop for Server {
     }
 }
 
+const FOLLOW: &str = "tests::mount::ha::two_mounts_follow_promotion";
+
 fn start(dir: &Path, name: &str) -> Server {
     let child = Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "tests::mount::ha::two_mounts_follow_promotion",
-            "--nocapture",
-        ])
+        .args(["--exact", FOLLOW, "--nocapture"])
         .current_dir(dir)
         .env("PULSARFS_TEST_NODE", name)
         .env("PULSARFS_FAILPOINT", format!("{name}.fail"))
@@ -151,4 +149,184 @@ fn two_mounts_follow_promotion() {
     x.release(ino);
     assert_eq!(x.read(ino, 64), Err(libc::ESTALE));
     assert_eq!(x.call(FSYNC, ino, &sync), Err(libc::ESTALE));
+}
+
+const SETLK: u32 = 32;
+
+/// An exclusive lock on the whole file, or its release.
+fn lock(client: &Kernel, ino: u64, flock: bool, typ: i16) -> Result<(), i32> {
+    let mut body = Vec::new();
+    // Handle, lock owner, first and last byte.
+    for value in [ino, 77, 0, i64::MAX as u64] {
+        body.extend(value.to_ne_bytes());
+    }
+    body.extend(words(&[typ as u32, 1, flock.into(), 0]));
+    client.call(SETLK, ino, &body).map(|_| ())
+}
+
+const EXCLUSIVE: i16 = libc::F_WRLCK as i16;
+const UNLOCK: i16 = libc::F_UNLCK as i16;
+
+fn eventually(what: &str, mut check: impl FnMut() -> bool) {
+    let start = Instant::now();
+    while !check() {
+        assert!(start.elapsed() < Duration::from_secs(30), "no {what}");
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Each client has its own tunnels, so that one can disappear alone.
+fn lock_survives_promotion_until_the_holder_is_excluded(flock: bool) {
+    let tmp = tempfile::tempdir_in("/dev/shm")
+        .or_else(|_| tempdir())
+        .unwrap();
+    let dir = tmp.path();
+    let _witness = start(dir, "c");
+    let mut nodes = [start(dir, "a"), start(dir, "b")].map(Some);
+    let sockets = ["a", "b"].map(|name| dir.join(name).join("api.sock"));
+    let status = |i: usize| match rpc::call(&sockets[i], Request::Status) {
+        Ok(Reply::Status(status)) => Some(status),
+        _ => None,
+    };
+    let primary = |access| {
+        let mut found = 0;
+        eventually("primary", || {
+            (0..2).any(|i| {
+                found = i;
+                status(i).is_some_and(|s| s.access == access)
+            })
+        });
+        found
+    };
+    let connect = |client: &str| {
+        let paths = ["a", "b"].map(|name| dir.join(format!("{client}-{name}")));
+        for (api, path) in sockets.iter().zip(&paths) {
+            symlink(api, path).unwrap();
+        }
+        let api = rpc::Client::elected("pair", &paths[0], &paths[1]).unwrap();
+        (Kernel::connect(&api), api, paths)
+    };
+    let first = primary(Access::Write);
+    let (x, x_api, x_paths) = connect("x");
+    let (y, y_api, _) = connect("y");
+    let ino = x.create("f");
+    y.open(ino).unwrap();
+    lock(&x, ino, flock, EXCLUSIVE).unwrap();
+    append(&x, ino, 1).unwrap();
+    assert_eq!(lock(&y, ino, flock, EXCLUSIVE), Err(libc::EAGAIN));
+
+    // Mount Y also belongs to a Docker driver.
+    let entry = |parent, name: &str| Entry {
+        parent,
+        name: name.into(),
+    };
+    let namespace = x.mkdir(".pulsarfs-docker", 0o700);
+    let volume = Change::Create {
+        entry: entry(namespace, "app"),
+        dir: true,
+        mode: 0o700,
+    };
+    let Reply::Attr(volume) = y_api.call(Request::Change(volume)).unwrap() else {
+        panic!("expected attributes")
+    };
+    let enroll = Change::Enroll {
+        node: 5,
+        previous: None,
+        session: y_api.session().unwrap(),
+        name: "host".into(),
+    };
+    y_api.call(Request::Change(enroll)).unwrap();
+    let report = |serial, used: bool| {
+        let mounts = used.then(|| (volume.ino, "container".to_string()));
+        let mounts = mounts.into_iter().collect();
+        match y_api.call(Request::Report { serial, mounts }) {
+            Ok(Reply::Reported(recorded)) => recorded,
+            other => panic!("{other:?}"),
+        }
+    };
+    let remove = || {
+        let entry = entry(namespace, "app");
+        let change = Change::Remove { entry, dir: true };
+        let result = x_api.call(Request::Change(change));
+        result.map(|_| ()).map_err(|e| e.raw_os_error().unwrap())
+    };
+    assert!(report(1, false));
+
+    // The new primary knows the lock, with one copy and with two.
+    nodes[first] = None;
+    let next = primary(Access::Read);
+    assert_eq!(next, 1 - first);
+    // A container starts now. Only this primary knows that it is missing.
+    assert!(!report(2, true));
+    assert!(lock(&y, ino, flock, EXCLUSIVE).is_err());
+    nodes[first] = Some(start(dir, ["a", "b"][first]));
+    assert_eq!(primary(Access::Write), next);
+    assert_eq!(lock(&y, ino, flock, EXCLUSIVE), Err(libc::EAGAIN));
+
+    assert_eq!(remove(), Err(libc::EBUSY)); // not yet verified
+    assert!(report(3, true));
+    assert_eq!(remove(), Err(libc::EBUSY)); // in use
+    assert!(report(4, false));
+    remove().unwrap();
+
+    // The holder continues in the same session.
+    append(&x, ino, 2).unwrap();
+    lock(&x, ino, flock, UNLOCK).unwrap();
+    lock(&y, ino, flock, EXCLUSIVE).unwrap();
+    assert_eq!(lock(&x, ino, flock, EXCLUSIVE), Err(libc::EAGAIN));
+    lock(&y, ino, flock, UNLOCK).unwrap();
+    lock(&x, ino, flock, EXCLUSIVE).unwrap();
+
+    // Losing contact does not free the lock.
+    for path in &x_paths {
+        fs::remove_file(path).unwrap();
+    }
+    assert!(append(&x, ino, 9).is_err());
+    assert_eq!(lock(&y, ino, flock, EXCLUSIVE), Err(libc::EAGAIN));
+    let sessions = || match rpc::call(&sockets[next], Request::Sessions(None)) {
+        Ok(Reply::Sessions(list)) => list,
+        other => panic!("{other:?}"),
+    };
+    let old = x_api.session().unwrap();
+    assert!(sessions().iter().any(|s| s.session == old && s.locks == 1));
+
+    // Only the exclusion does, without any effect on the other client.
+    rpc::call(&sockets[next], Request::Change(Change::Fence(old))).unwrap();
+    assert!(sessions().iter().all(|s| s.session != old));
+    assert_eq!(sessions()[0].session, y_api.session().unwrap());
+    lock(&y, ino, flock, EXCLUSIVE).unwrap();
+    append(&y, ino, 3).unwrap();
+
+    // The old holder wakes up. Its lock, writes and reads are all refused.
+    let wake = || {
+        for (api, path) in sockets.iter().zip(&x_paths) {
+            let _ = symlink(api, path);
+        }
+    };
+    wake();
+    assert_eq!(append(&x, ino, 9), Err(libc::ESTALE));
+    assert_eq!(x.read(ino, 64), Err(libc::ESTALE));
+    assert_eq!(lock(&x, ino, flock, EXCLUSIVE), Err(libc::ESTALE));
+    assert_eq!(y.read(ino, 64).unwrap(), [1, 2, 3]);
+
+    // Another promotion does not bring the old session back.
+    nodes[next] = None;
+    assert_eq!(primary(Access::Read), first);
+    assert_eq!(x.read(ino, 64), Err(libc::ESTALE));
+    assert_eq!(y.read(ino, 64).unwrap(), [1, 2, 3]);
+    nodes[next] = Some(start(dir, ["a", "b"][next]));
+    assert_eq!(primary(Access::Write), first);
+    assert_eq!(append(&x, ino, 9), Err(libc::ESTALE));
+    append(&y, ino, 4).unwrap();
+    lock(&y, ino, flock, UNLOCK).unwrap();
+}
+
+#[test]
+fn flock_survives_promotion_until_the_holder_is_excluded() {
+    lock_survives_promotion_until_the_holder_is_excluded(true);
+}
+
+#[test]
+fn posix_lock_survives_promotion_until_the_holder_is_excluded() {
+    lock_survives_promotion_until_the_holder_is_excluded(false);
 }

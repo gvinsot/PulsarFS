@@ -300,11 +300,40 @@ or an expired open-file lease cannot transfer a lock to another owner.
 
 The first lock request on a mount starts a local `watch-locks` helper.
 It detects mount exit through a pipe and retries cleanup after a disconnect.
-If the entire host or the helper is lost, the primary conservatively keeps
-the locks. **Confirm the old host cannot access the volume, stop all
-applications and unmount all clients before running the offline
-[`reclaim` command](#reclaim-deleted-files).** It clears all lock sessions
-and frees deleted files.
+If the entire host or the helper is lost, the primary keeps the locks until
+you [exclude the lost client](#exclude-a-lost-client).
+
+With [elected roles](#automatic-promotion), a new primary knows all locks. A
+mount continues in the same session and keeps its locks. While `access=read`,
+no client can take a lock.
+
+### Exclude a lost client
+
+A mount has a *session* from its first lock request on. A Docker driver has one
+from its start. Each request of the mount then contains the session ID. When you
+exclude a session, both copies first record this. From then on, every
+primary refuses all requests of the old mount, also reads, with `ESTALE`. The
+same record frees its locks, so another client can only get them after that.
+
+```sh
+pulsarfs sessions "$api"
+# session=4f1c… node=none host="" locks=1 mounts=0 last_seen=312s verified=-
+# session=90ab… node=77d2… host="machine-b" locks=0 mounts=2 last_seen=4s verified=yes
+pulsarfs fence "$api" 4f1c…    # The complete ID of the session or node
+```
+
+Use the API socket of the primary. The other clients and services continue.
+
+- **PulsarFS never excludes a client because of a timeout.** `last_seen` is the
+  time since its last request. A connected mount sends one every 10 seconds. After
+  a restart or promotion, it is `unknown` until the first request.
+- A mount also writes its session ID to its standard error output.
+- If the client returns, its applications get `ESTALE`. Stop them, unmount the
+  file system, and mount it again.
+- PulsarFS can only refuse access to its own files. If the applications also
+  change other systems, first make sure that the old host has stopped.
+- If `fence` returns `EIO`, the result is uncertain. Repeat it until it succeeds
+  or reports that the session does not exist.
 
 ### Stop the local test
 
@@ -704,7 +733,9 @@ A task that moves to another node can read the same files there.
 For elected roles, [start the driver with both API sockets](#follow-the-primary-from-a-mount-or-docker)
 on each eligible node. The driver follows promotions without remounting.
 It can attach an existing named volume during a read-only outage. A missing
-namespace or volume then requires a write and is refused. The driver checks
+namespace or volume then requires a write and is refused. The same applies to
+a driver that started during the outage and could not
+[register its node](#volumes-in-use) yet. The driver checks
 the mounted directory against the primary before returning a bind path.
 A detached or replaced mount requires restarting the driver after recovery.
 For fixed roles, use the single-socket setup below.
@@ -813,15 +844,47 @@ Run `docker stack rm lab` on the manager. The volume and its files remain.
 The driver reserves `/.pulsarfs-docker/<volume-name>` in the shared tree.
 Use unique names for unrelated services.
 
-**Stop all users of a volume on all nodes before removal.** The driver tracks
-active containers only on its own node. It refuses to remove a nonempty
-directory. After you empty a test volume, you can run `docker volume rm`
-with its name on one node.
+The driver refuses to remove a nonempty directory. After you empty a test
+volume, you can run `docker volume rm` with its name on one node. This fails
+while a container on any node [uses the volume](#volumes-in-use).
 
 Stop the driver with Ctrl+C or SIGTERM after all its containers stop.
 It removes the socket and unmounts the file system.
 If the driver crashes, check that it has stopped before you unmount the
-old mount point and remove the stale plugin socket.
+old mount point and remove the stale plugin socket. Then start it again. The
+containers that used the old mount must also start again.
+
+### Volumes in use
+
+Both copies record which containers of each node use a volume. Mounting and
+unmounting are safe to repeat. The primary refuses to remove or rename a volume, with
+`EBUSY`, in these cases. The error message of the driver names the nodes.
+
+- A container on any node still uses the volume, also if its driver has stopped.
+- **The use cannot be verified.** After a promotion or a restart of the
+  primary, each registered node must first report its containers. The drivers do
+  this every 10 seconds. A stopped or lost node therefore delays the removal of
+  *all* volumes until it returns or you [exclude it](#exclude-a-lost-client).
+
+If Docker unmounts a volume while the primary cannot accept changes, the
+driver saves this on the local disk and reports it later. Until then, the volume stays in use.
+During such an outage, a registered node can also mount an existing volume. No
+volume can be removed until this node has reported again.
+
+The driver keeps its node ID and the list of containers in the directory
+`<mount point>.state`, for example `/srv/pulsarfs.state`. Keep this directory on
+a disk that survives a restart, and never copy it to another computer.
+After a restart of the computer, the driver knows that the old containers
+have ended. A driver that stops without any container removes its registration.
+
+Use `pulsarfs sessions "$api" /.pulsarfs-docker/app` to show the nodes that use
+a volume. To exclude a lost node, run `pulsarfs fence` with its `node` ID. This also
+frees its volumes and locks. If the node returns, stop its containers and restart the driver.
+
+If a container ended while the driver was not running, Docker may not repeat the
+unmount request. The volume then stays in use until the computer restarts. To
+correct this earlier, stop all containers of this node that use PulsarFS and
+stop its driver. Delete the state directory, exclude the node, and start the driver.
 
 ## Data storage and recovery
 
@@ -829,11 +892,14 @@ old mount point and remove the stale plugin socket.
 
 Stop the clients, unmount the file systems and stop both services before
 you replace the executable files. Use the same version on both computers,
-including the Docker drivers. The socket protocol (`PF11`) rejects
+including the Docker drivers. The socket protocol (`PF12`) rejects
 earlier versions before the primary records a change that an older
 replica cannot process.
 
 This version can read existing journals and checkpoints without conversion.
+While a Docker node is registered, checkpoints use `PulsarFS/9`. Earlier
+versions cannot read them, or replay the records of nodes and exclusions.
+Volumes that containers use are only known from the first start of this version's drivers.
 New files record their owner, and checkpoints that contain an owner use
 `PulsarFS/8`. Earlier versions cannot replay these records or read these
 checkpoints. Existing files keep their mode and
@@ -1094,6 +1160,11 @@ They also send raw FUSE messages to two mounts of the same volume.
 replication, removes the primary's socket forward, checks both open handles
 and mounts a third client. It exercises strict mode, a two-change degraded
 allowance and recovery with both copies.
+`cargo test the_holder_is_excluded` takes a `flock` and a POSIX lock in two
+tests. It replaces the primary, cuts off the holder, excludes it and
+lets it return. The Docker tests in `src/docker/tests.rs` restart a
+driver, the primary and a node while a container uses an empty volume. They use a real
+primary and replica, but no Docker daemon.
 The other tests include hard links, symbolic links, path traversal limits, sparse
 files, limits per volume, owners and permissions, quota reclamation, journal corruption, interrupted compaction,
 recovery from the oldest verifiable backup and refusal of older backups.
