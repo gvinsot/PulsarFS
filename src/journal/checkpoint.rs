@@ -7,7 +7,8 @@
 //! and target. PulsarFS/4 prefixes the body with a zero byte (impossible
 //! for a nonempty history) and the nonzero number of retired inodes.
 //! PulsarFS/5 uses two zeros, the first retained sequence and the retired
-//! count. These prefixes identify the format even without the role header.
+//! count. PulsarFS/6 adds a third zero and the active lock table.
+//! These prefixes identify the format even without the role header.
 use super::{Digest, History, Volume, checksum};
 use crate::fs::Tree;
 use crate::rpc::{decode, invalid};
@@ -31,7 +32,9 @@ impl Volume {
     }
 
     fn checkpoint(&self, seq: u64, first: u64, digest: Digest, tree: &Tree) -> Checkpoint {
-        let version = if first != 0 {
+        let version = if !tree.locks.is_empty() {
+            6
+        } else if first != 0 {
             5
         } else if tree.retired != 0 {
             4
@@ -94,6 +97,20 @@ impl Volume {
         let digest = self.verify_image(image)?;
         let body = &image[32..];
         let (first, retired, digests, mut tree): (u64, u64, Vec<Digest>, Tree) = match body {
+            [0, 0, 0, rest @ ..] => {
+                let (first, retired, locks, digests, mut tree): (
+                    _,
+                    _,
+                    crate::locks::Table,
+                    _,
+                    Tree,
+                ) = decode(rest)?;
+                if first == 1 || locks.is_empty() {
+                    return Err(invalid("invalid lock checkpoint"));
+                }
+                tree.locks = locks;
+                (first, retired, digests, tree)
+            }
             [0, 0, rest @ ..] => {
                 let (first, retired, digests, tree) = decode(rest)?;
                 if first < 2 {
@@ -195,7 +212,11 @@ impl Volume {
             return Err(invalid("oversized checkpoint"));
         }
         let mut image = vec![0; 32];
-        if first != 0 {
+        if !self.tree.locks.is_empty() {
+            image.extend_from_slice(&[0, 0, 0]);
+            postcard::to_io(&(first, self.tree.retired, &self.tree.locks), &mut image)
+                .map_err(invalid)?;
+        } else if first != 0 {
             image.extend_from_slice(&[0, 0]);
             postcard::to_io(&(first, self.tree.retired), &mut image).map_err(invalid)?;
         } else if self.tree.retired != 0 {

@@ -7,6 +7,7 @@ a="$work/a"
 b="$work/b"
 api="$work/primary/api.sock"
 pids=""
+mounts=""
 
 mounted() {
     awk -v dir="$1" '$2 == dir {found=1} END {exit !found}' /proc/mounts
@@ -18,6 +19,7 @@ cleanup() {
             if command -v fusermount3 >/dev/null; then fusermount3 -u "$dir"; else umount "$dir"; fi
         fi
     done
+    for pid in $mounts; do wait "$pid" || true; done
     for pid in $pids; do kill "$pid" 2>/dev/null || true; done
     wait || true
     if ! mounted "$a" && ! mounted "$b"; then rm -rf "$work"; fi
@@ -44,7 +46,7 @@ pids="$pids $primary"
 wait_for test -S "$api"
 for dir in "$a" "$b"; do
     "$bin" mount "$api" "$dir" &
-    pids="$pids $!"
+    mounts="$mounts $!"
     wait_for mounted "$dir"
 done
 
@@ -99,10 +101,9 @@ test "$(cat "$a/shortcut/current")" = 'new!'
 rm "$a/shortcut" "$b/links/current"
 rmdir "$a/links"
 test "$(cat "$b/moved")" = 'new!'
-if command -v flock >/dev/null && flock -n "$b/moved" true; then
-    echo "Unexpected mount-local lock" >&2
-    exit 1
-fi
+ln "$a/moved" "$a/lock-alias"
+python3 -S "$(dirname "$0")/locks.py" "$a/moved" "$b/lock-alias" "$work/replica/replica.sock"
+rm "$b/lock-alias"
 # An application on each mount competes for the same exclusive creation.
 (set -C; printf A > "$a/winner") 2>/dev/null &
 first=$!
@@ -154,7 +155,7 @@ for cycle in 1 2 3; do
         # A restarted primary must wait for both mounts to report open files.
         kill "$primary"
         wait "$primary" || true
-        "$bin" primary "$work/primary" smoke "$work/replica/replica.sock" &
+        "$bin" primary "$work/primary" smoke "$work/replica/replica.sock" 3<&- 4<&- &
         primary=$!
         pids="$pids $primary"
         wait_for "$bin" sync "$api"

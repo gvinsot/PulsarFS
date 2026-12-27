@@ -134,6 +134,16 @@ fn disconnected(err: io::Error) -> io::Error {
 /// request reconnect() resends the missing suffix, never the client operation.
 pub(crate) fn execute(volume: &mut Volume, path: &Path, request: Request) -> io::Result<Reply> {
     let peer = synchronize(volume, path).map_err(disconnected)?;
+    let request = match request {
+        Request::OpenLocks => {
+            // A delayed cleanup must never match another mount, even if an
+            // operator reuses the same socket path for a different volume.
+            let mut id = [0; 16];
+            std::io::Read::read_exact(&mut std::fs::File::open("/dev/urandom")?, &mut id)?;
+            Request::Change(Change::OpenLocks(u128::from_ne_bytes(id)))
+        }
+        other => other,
+    };
     let result = match request {
         Request::Compact(keep) => {
             // Both services already have the same head. Compact independently
@@ -214,7 +224,11 @@ impl Primary {
 
     fn execute(&mut self, request: Request) -> io::Result<Reply> {
         let reply = match request {
-            Request::Change(_) | Request::Compact(_) | Request::Sync => {
+            Request::Change(_)
+            | Request::Compact(_)
+            | Request::Sync
+            | Request::OpenLocks
+            | Request::GetLock { .. } => {
                 execute(&mut self.volume, &self.replica, request).inspect(|_| self.retry_at = None)
             }
             query => read(&mut self.volume, &self.replica, &mut self.retry_at, query),
@@ -260,7 +274,7 @@ impl Primary {
         match request {
             // Only this service and the standalone command may originate
             // these records, never a request from a running mount.
-            Request::Change(Change::Reclaim | Change::Purge { .. }) => {
+            Request::Change(Change::Reclaim | Change::Purge { .. } | Change::OpenLocks(_)) => {
                 Err(io::Error::from_raw_os_error(libc::EPERM))
             }
             Request::Lease(token, action) => self.lease(token, action),
@@ -370,7 +384,7 @@ fn reclaim(dir: &Path, pair: &str, replica: &Path) -> io::Result<()> {
     };
     // A previous attempt may have published the record locally but lost
     // the replica's ACK. A no-op retry still completes synchronization.
-    let request = if unlinked_inodes == 0 {
+    let request = if unlinked_inodes == 0 && !volume.has_lock_sessions() {
         Request::Sync
     } else {
         Request::Change(Change::Reclaim)
@@ -454,6 +468,9 @@ pub fn run(args: Vec<OsString>) -> io::Result<()> {
         ("primary", [pair, peer]) => return serve(socket, text(pair)?, Some(Path::new(peer))),
         ("replica", [pair]) => return serve(socket, text(pair)?, None),
         ("reclaim", [pair, peer]) => return reclaim(socket, text(pair)?, Path::new(peer)),
+        ("watch-locks", [id]) => {
+            return crate::mount::watch(socket, text(id)?.parse().map_err(invalid)?);
+        }
         ("mount", [dir]) => return crate::mount::session(socket, Path::new(dir))?.run(),
         ("docker", [dir] | [dir, _]) => {
             let plugin = rest

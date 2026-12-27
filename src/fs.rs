@@ -3,6 +3,7 @@ mod blocks;
 mod path;
 
 use crate::lease::{Action, Token};
+use crate::locks::{Lock, Table};
 pub use blocks::BLOCK_SIZE;
 use blocks::Blocks;
 use serde::{Deserialize, Serialize};
@@ -83,6 +84,14 @@ pub enum Change {
     Purge {
         inodes: BTreeSet<u64>,
     },
+    OpenLocks(u128),
+    CloseLocks(u128),
+    SetLock {
+        id: u128,
+        serial: u64,
+        lock: Lock,
+        unlock: bool,
+    },
 }
 
 #[derive(Debug, Copy, Clone, Serialize, Deserialize)]
@@ -106,6 +115,8 @@ pub enum Request {
     Quota,
     History,
     Lease(Token, Action),
+    OpenLocks,
+    GetLock { id: u128, lock: Lock },
 }
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -148,6 +159,8 @@ pub enum Reply {
         checkpoint: u64,
         first_digest: u64,
     },
+    Session(u128),
+    Conflict(Option<Lock>),
 }
 
 // Postcard encodes the first two tags as 0 and 1, exactly like the old
@@ -254,6 +267,8 @@ pub struct Tree {
     // reclaimed. Checkpoints store this separately to keep the v2/v3 layout.
     #[serde(skip)]
     pub(crate) retired: u64,
+    #[serde(skip)]
+    pub(crate) locks: Table,
 }
 
 impl Tree {
@@ -265,6 +280,7 @@ impl Tree {
             )]),
             bytes: 0,
             retired: 0,
+            locks: Table::default(),
         }
     }
 
@@ -364,7 +380,8 @@ impl Tree {
         let Some(issued) = self.issued() else {
             return false;
         };
-        if self.nodes.is_empty()
+        if !self.locks.valid(|ino| self.file(ino).is_ok())
+            || self.nodes.is_empty()
             || self.nodes.len() as u64 > INODES
             || self.extra_links() > EXTRA_LINKS
         {
@@ -501,9 +518,15 @@ impl Tree {
                 inodes: self.nodes.len() as u64,
             }),
             Request::Quota => Ok(self.quota()),
-            Request::Change(_) | Request::Compact(_) | Request::History | Request::Lease(..) => {
-                Err(libc::EINVAL)
+            Request::GetLock { id, lock } => {
+                self.file(lock.owner.ino)?;
+                self.locks.conflict(id, lock).map(Reply::Conflict)
             }
+            Request::Lease(..)
+            | Request::OpenLocks
+            | Request::Change(_)
+            | Request::Compact(_)
+            | Request::History => Err(libc::EINVAL),
         }
     }
 
@@ -589,12 +612,25 @@ impl Tree {
     /// Check all fallible preconditions before changing the tree.
     pub fn apply(&mut self, change: Change, now: u64) -> Result<Reply> {
         match change {
+            Change::OpenLocks(id) => self.locks.open(id),
+            Change::CloseLocks(id) => self.locks.close(id),
+            Change::SetLock {
+                id,
+                serial,
+                lock,
+                unlock,
+            } => {
+                self.file(lock.owner.ino)?;
+                self.locks.set(id, serial, lock, unlock)
+            }
             Change::Reclaim => {
+                self.locks = Table::default();
                 self.reclaim();
                 Ok(Reply::Done)
             }
             Change::Purge { inodes } => {
                 self.purge(&inodes)?;
+                self.locks.purge(&inodes);
                 Ok(Reply::Done)
             }
             Change::Create { entry, dir, mode } => {

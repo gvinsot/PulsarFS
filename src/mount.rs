@@ -1,10 +1,14 @@
 //! Thin Linux FUSE adapter. Keep page, name and attribute caches out of the
 //! coherence protocol until we have cross-mount invalidations.
+mod locking;
 use crate::fs::{
     Attr, BLOCK_SIZE, CAPACITY, Change, Entry, INODES, Kind, Reply, Request as Op, Seek,
 };
+use crate::locks::{Lock, Owner as LockKey};
 use crate::{lease, rpc, service::timestamp};
 use fuser::*;
+use locking::Event;
+pub(crate) use locking::watch;
 use std::ffi::OsStr;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
@@ -18,6 +22,7 @@ const DIRECT: FopenFlags = FopenFlags::FOPEN_DIRECT_IO;
 struct Mount {
     socket: PathBuf,
     session: lease::Session,
+    locks: std::sync::mpsc::Sender<Event>,
     uid: u32,
     gid: u32,
 }
@@ -27,6 +32,7 @@ pub(crate) fn filesystem(socket: &Path) -> io::Result<impl Filesystem + use<>> {
     Ok(Mount {
         socket: socket.canonicalize()?,
         session: lease::Session::new(socket)?,
+        locks: locking::worker(socket.canonicalize()?)?,
         uid: owner.uid(),
         gid: owner.gid(),
     })
@@ -133,40 +139,110 @@ impl Mount {
 impl Filesystem for Mount {
     fn init(&mut self, _: &Request, config: &mut KernelConfig) -> io::Result<()> {
         // Otherwise Linux would silently grant independent local locks on both
-        // machines. Route both lock families here until a lock manager exists.
+        // machines. Route both lock families to the primary.
         config
             .add_capabilities(InitFlags::FUSE_POSIX_LOCKS | InitFlags::FUSE_FLOCK_LOCKS)
             .map_err(|_| io::Error::other("kernel lacks remote lock support"))
     }
 
+    fn destroy(&self) {
+        let (done, rx) = std::sync::mpsc::channel();
+        let _ = self.locks.send(Event::Shutdown(done));
+        let _ = rx.recv_timeout(Duration::from_secs(2));
+    }
+
     fn getlk(
         &self,
         _: &Request,
-        _: INodeNo,
+        ino: INodeNo,
         _: FileHandle,
-        _: LockOwner,
-        _: u64,
-        _: u64,
-        _: LockType,
+        owner: LockOwner,
+        start: u64,
+        end: u64,
+        typ: LockType,
         reply: ReplyLock,
     ) {
-        reply.error(Errno::ENOTSUP);
+        let lock = Lock {
+            owner: LockKey {
+                ino: ino.0,
+                flock: false,
+                kernel: owner.0,
+            },
+            start,
+            end,
+            write: typ == LockType::Write,
+            pid: 0,
+        };
+        let _ = self.locks.send(Event::Get(lock, reply));
     }
 
     fn setlk(
         &self,
-        _: &Request,
-        _: INodeNo,
+        req: &Request,
+        ino: INodeNo,
         _: FileHandle,
-        _: LockOwner,
-        _: u64,
-        _: u64,
-        _: LockType,
-        _: u32,
-        _: bool,
+        owner: LockOwner,
+        start: u64,
+        end: u64,
+        typ: LockType,
+        pid: u32,
+        wait: bool,
         reply: ReplyEmpty,
     ) {
-        reply.error(Errno::ENOTSUP);
+        let lock = Lock {
+            owner: LockKey {
+                ino: ino.0,
+                flock: false,
+                kernel: owner.0,
+            },
+            start,
+            end,
+            write: typ == LockType::Write,
+            pid,
+        };
+        let _ = self
+            .locks
+            .send(Event::Set(req.request_id(), lock, typ, wait, reply));
+    }
+
+    fn flock(
+        &self,
+        req: &Request,
+        ino: INodeNo,
+        _: FileHandle,
+        owner: LockOwner,
+        typ: LockType,
+        pid: u32,
+        wait: bool,
+        reply: ReplyEmpty,
+    ) {
+        let key = LockKey {
+            ino: ino.0,
+            flock: true,
+            kernel: owner.0,
+        };
+        let lock = Lock {
+            write: typ == LockType::Write,
+            pid,
+            ..Lock::whole(key)
+        };
+        let _ = self
+            .locks
+            .send(Event::Set(req.request_id(), lock, typ, wait, reply));
+    }
+
+    fn interrupt(&self, _: &Request, id: RequestId) -> Result<(), Errno> {
+        let _ = self.locks.send(Event::Interrupt(id));
+        Ok(())
+    }
+
+    fn flush(&self, _: &Request, ino: INodeNo, _: FileHandle, owner: LockOwner, reply: ReplyEmpty) {
+        let key = LockKey {
+            ino: ino.0,
+            flock: false,
+            kernel: owner.0,
+        };
+        let _ = self.locks.send(Event::Close(key, reply));
     }
 
     fn lookup(&self, _: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
@@ -319,12 +395,21 @@ impl Filesystem for Mount {
         ino: INodeNo,
         _: FileHandle,
         _: OpenFlags,
-        _: Option<LockOwner>,
+        owner: Option<LockOwner>,
         _: bool,
         reply: ReplyEmpty,
     ) {
         self.session.close(ino.0);
-        reply.ok();
+        if let Some(owner) = owner {
+            let key = LockKey {
+                ino: ino.0,
+                flock: true,
+                kernel: owner.0,
+            };
+            let _ = self.locks.send(Event::Close(key, reply));
+        } else {
+            reply.ok();
+        }
     }
 
     fn opendir(&self, _: &Request, ino: INodeNo, _: OpenFlags, reply: ReplyOpen) {

@@ -200,6 +200,40 @@ mountpoint "$lab/mount-a" && mountpoint "$lab/mount-b" &&
 
 The `cat` command shows `Hello everyone`.
 
+### Advisory file locks
+
+Both mounts coordinate locks by inode, including through hard links and
+renames. Programs must cooperate by taking locks before accessing the data.
+As on Linux, the two lock families are independent.
+
+- `flock` covers the whole file. Duplicated or inherited descriptors share
+  the lock until the last copy closes.
+- POSIX `fcntl` locks apply to byte ranges. A length of zero extends to the
+  end of the file, including future growth. Closing any descriptor for the
+  file on that mount releases the process's locks. `F_GETLK` reports a
+  conflicting range and the holder's PID on its own host.
+
+Shared locks can overlap. An exclusive lock conflicts with any other
+owner's lock on the same bytes in the same family. Nonblocking calls return
+`EAGAIN` (`EWOULDBLOCK` for `flock`). Blocking calls retry until granted,
+interrupted or a service error occurs. There is no deadlock detection or
+guaranteed queue order. Each volume supports 16,384 lock ranges and 16,384
+lock sessions.
+
+The primary records grants and releases on both computers. Compaction
+and restarts preserve them. During an outage, lock calls can return `EIO`.
+After an uncertain result, stop using the protected data and close the
+descriptor. The mount retries failed close notifications. A network timeout
+or an expired open-file lease cannot transfer a lock to another owner.
+
+The first lock request on a mount starts a local `watch-locks` helper.
+It detects mount exit through a pipe and retries cleanup after a disconnect.
+If the entire host or the helper is lost, the primary conservatively keeps
+the locks. **Confirm the old host cannot access the volume, stop all
+applications and unmount all clients before running the offline
+[`reclaim` command](#reclaim-deleted-files).** It clears all lock sessions
+and frees deleted files.
+
 ### Stop the local test
 
 If you used FUSE, unmount the file system at each mount point.
@@ -263,6 +297,19 @@ pulsarfs mount /home/alice/pfs/api.sock /home/alice/mount
 1. Create a file on mount A.
 2. Append text to the file on mount B.
 3. Read the file again on mount A.
+
+To check blocking locks from the project directory on each computer,
+create a test file and take an exclusive lock on A.
+
+```sh
+touch /home/alice/mount/lock-test
+python3 -S tests/locks.py hold /home/alice/mount/lock-test flock
+```
+
+Once A prints `locked`, run the same Python command on B. It prints
+`ready` and waits. Stop the holder on A with Ctrl+C. B should print
+`locked`. Stop B and repeat with `lockf` in place of `flock` on both
+computers to test POSIX locks. Remove the test file when finished.
 
 To stop the test, run `fusermount3 -u /home/alice/mount` on each computer.
 Then close the SSH tunnel.
@@ -362,13 +409,15 @@ old mount point and remove the stale plugin socket.
 
 Stop the clients, unmount the file systems and stop both services before
 you replace the executable files. Use the same version on both computers,
-including the Docker drivers. The socket protocol (`PFS7`) rejects
+including the Docker drivers. The socket protocol (`PFS8`) rejects
 earlier versions before the primary records a change that an older
 replica cannot process.
 
 This version can read existing journals and checkpoints without conversion.
-After you [discard old digests](#limit-the-digest-history), the volume uses
-`PulsarFS/5` checkpoints. Earlier versions cannot read these checkpoints.
+Earlier versions cannot replay lock records. While lock sessions exist,
+compaction uses `PulsarFS/6` checkpoints to preserve their state.
+If no lock sessions exist and you [discard old digests](#limit-the-digest-history),
+the volume uses `PulsarFS/5` checkpoints. Earlier versions cannot read them.
 If you keep the full history, the first deleted inode that is freed
 changes the next checkpoint to `PulsarFS/4`. Versions without automatic
 reclamation cannot replay the record that frees it. Versions without any
@@ -422,7 +471,7 @@ It repeats the full list every 10 seconds. The following limits apply:
 
 You can also free all deleted files while the primary is stopped, for
 example to skip the wait after a restart. Unmount every client on both
-computers first, because this command ignores open files.
+computers first, because this command ignores open files and clears all locks.
 
 ```sh
 pulsarfs reclaim "$lab/a" test "$lab/b/replica.sock"
@@ -590,10 +639,12 @@ They also send raw FUSE messages to two mounts of the same volume.
 They also include hard links, symbolic links, path traversal limits, sparse
 files, quota reclamation, journal corruption, interrupted compaction,
 recovery from the oldest verifiable backup and refusal of older backups.
-The last command uses two temporary mounts. It fills the volume, deletes the
-file while the other mount has it open and uses the space again. One cycle
-restarts the primary and waits about one minute. The command requires FUSE
-and `fallocate` from util-linux. If Python 3 is available, the test also
+The last command uses two temporary mounts. It checks lock conflicts,
+shared access, independent ranges, blocking calls, interrupted waiters,
+holder exit and recovery after a broken connection. It fills the volume,
+deletes the file while the other mount has it open and uses the space again. One cycle
+restarts the primary and waits about one minute. The command requires FUSE,
+Python 3 and `fallocate` from util-linux. The test also
 checks `SEEK_DATA` and `SEEK_HOLE` on a mount.
 
 To test a Swarm with the driver on the manager and both test nodes, run
@@ -622,12 +673,11 @@ history. The next storage change is to keep blocks on disk.
 
 ### 2. Linux compatibility
 
-PulsarFS rejects lock requests from `flock` and `fcntl`.
 PulsarFS keeps only one file timestamp, the modification time.
 Only the user who mounted the file system can use that mount.
 A user with access to the sockets controls the volume.
 
-The proposed changes add distributed locks and support for multiple users.
+A proposed change adds support for multiple users.
 
 ### 3. Application tests
 

@@ -514,14 +514,14 @@ fn reclaim_requires_exclusive_access_and_a_matching_replica() {
     assert!(String::from_utf8_lossy(&active.stderr).contains("volume already in use"));
     assert!(!reclaim(root, "typo", "b/replica.sock").status.success());
     assert!(!root.join("typo").exists());
-    // A client cannot bypass the lock with a raw PFS7 request. Postcard
+    // A client cannot bypass the lock with a raw PFS8 request. Postcard
     // tags 0 and 8 encode Request::Change(Change::Reclaim).
     let mut client = UnixStream::connect(root.join("a/api.sock")).unwrap();
-    client.write_all(b"PFS7\0\0\0\x02\0\x08").unwrap();
+    client.write_all(b"PFS8\0\0\0\x02\0\x08").unwrap();
     let mut response = Vec::new();
     client.read_to_end(&mut response).unwrap();
     let error = postcard::to_stdvec(&Err::<(), _>(libc::EPERM)).unwrap();
-    assert_eq!(response.strip_prefix(b"PFS7\0\0\0\x02").unwrap(), error);
+    assert_eq!(response.strip_prefix(b"PFS8\0\0\0\x02").unwrap(), error);
     drop(a);
     drop(b);
     assert!(!reclaim(root, "a", "b/replica.sock").status.success());

@@ -2,6 +2,7 @@ mod docker;
 mod fs;
 mod journal;
 mod lease;
+mod locks;
 mod mount;
 mod rpc;
 mod service;

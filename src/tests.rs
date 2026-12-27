@@ -1,6 +1,7 @@
 mod checkpoint;
 mod lease;
 mod links;
+mod locks;
 mod mount;
 mod outage;
 mod reclaim;
@@ -384,7 +385,8 @@ fn missing_and_lost_ack_recover_without_duplicate_append() {
 #[test]
 fn framing_rejects_oversize_bad_version_and_trailing_bytes() {
     for header in [
-        b"PFS7\xff\xff\xff\xff",
+        b"PFS8\xff\xff\xff\xff",
+        b"PFS7\0\0\0\0",
         b"PFS6\0\0\0\0",
         b"PFS5\0\0\0\0",
         b"PFS4\0\0\0\0",

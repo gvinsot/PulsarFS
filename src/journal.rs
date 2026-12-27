@@ -253,6 +253,10 @@ impl Volume {
         Ok(bytes)
     }
 
+    pub fn has_lock_sessions(&self) -> bool {
+        !self.tree.locks.is_empty()
+    }
+
     pub fn query(&self, request: Request) -> io::Result<Reply> {
         self.query_at(self.head()?.seq, &self.tree, request)
     }
