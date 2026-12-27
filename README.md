@@ -9,8 +9,8 @@ Each computer keeps a journal of file data and metadata on its local disk.
 > **Experimental version.** Use only test data.
 > If the replica stops, you can [read confirmed data](#if-the-computers-cannot-communicate) but not change files.
 > If the primary stops, no computer can read or write files.
-> Each volume has a limit of 64 MiB of logical data and 4,096 inodes.
-> The inode limit includes the root directory.
+> Each volume has [its own limits](#volume-limits), by default 64 MiB of logical
+> data and 4,096 inodes. The inode limit includes the volume's directory.
 
 ## One directory tree on two computers
 
@@ -89,6 +89,36 @@ pulsarfs sync "$api"
 pulsarfs --help
 ```
 
+### Volume limits
+
+A *volume* is a directory with its own limits for bytes and inodes. When one
+volume is full, the others still accept data if the disks have free space.
+The root directory is also a volume. It contains everything that is not in
+another volume.
+
+```sh
+pulsarfs volume "$api" /media 10G 100000
+pulsarfs quota "$api" /media
+# bytes=0 inodes=1 max_bytes=10737418240 max_inodes=100000
+pulsarfs limit "$api" /media 20G 200000
+pulsarfs limit "$api" / 1G 10000      # The root volume
+```
+
+Without the two numbers, `volume` uses 64 MiB and 4,096 inodes. A size is in
+bytes or ends in `K`, `M`, `G` or `T` (powers of 1,024). The maximum is 1 TiB
+and 1,048,576 inodes for each volume, with up to 4,096 volumes. You can
+change the limits at any time, but not to less than the current use.
+You cannot turn an existing ordinary directory into a volume.
+
+On a mount, `df` in a volume shows the limits and free space of that volume.
+A limit does not reserve disk space. `df` does not show the free space of
+the disks on A and B, so monitor them separately.
+
+Files cannot move or have hard links between two volumes. As between two
+file systems, `rename` and `link` return `EXDEV`, and `mv` copies the file.
+A write that would make one file larger than the entire volume returns
+`EFBIG`. Other changes beyond a limit return `ENOSPC`.
+
 ### Hard links
 
 A [hard link](https://man7.org/linux/man-pages/man2/link.2.html) gives an
@@ -112,7 +142,8 @@ On Linux, use `ln` with both paths on the same mount. The new name appears
 on both mounts. The destination must be a new name. You cannot create a
 hard link to a directory.
 
-The volume can hold up to 2,048 additional file names across all directories.
+A volume can hold additional file names for up to half of its inode limit,
+and at least 2,048.
 Each file counts only once toward the inode and data limits. Removing one
 of several names frees a name slot. After you remove the last name, open
 file descriptors still work. The inode counts against the quota until the
@@ -148,10 +179,10 @@ data limit and must contain 1 to 4,095 bytes without a NUL byte.
 
 ### Sparse files
 
-PulsarFS allocates memory in 4 KiB blocks when you write data.
+PulsarFS allocates disk space in 4 KiB blocks when you write data.
 If you extend a file with `truncate`, the new full blocks stay empty.
 These empty areas are called holes. A read from a hole returns zeros.
-The 64 MiB limit applies to the logical file sizes, including holes.
+The volume limit applies to the logical file sizes, including holes.
 
 This example creates a 12 KiB file and writes to its middle block.
 The offsets and lengths are in bytes. The `blocks` value counts allocated
@@ -326,7 +357,8 @@ A task that moves to another node can read the same files there.
 **Both storage services must stay online to change files.** Without the
 replica, existing mounts can only read [confirmed data](#if-the-computers-cannot-communicate). Swarm can move a container,
 but it cannot replace the primary or the replica.
-All named volumes share the same 64 MiB and 4,096 inodes.
+Each named volume has [its own limits](#volume-limits), which its containers
+see in `df`.
 
 ### Start the driver on each node
 
@@ -387,11 +419,29 @@ docker run --rm \
   busybox:1.37 sh -c 'echo hello >> /data/note'
 ```
 
+Set the limits of a new volume with the options `size` and `inodes`.
+In a stack, put them under `driver_opts` as in the example.
+Without these options, a volume gets 64 MiB and 4,096 inodes.
+
+```sh
+docker volume create --driver pulsarfs -o size=10G -o inodes=100000 media
+docker run --rm --mount type=volume,source=media,target=/data,volume-nocopy \
+  busybox:1.37 df -h /data
+pulsarfs limit "$api" /.pulsarfs-docker/media 20G 200000   # Change them later
+```
+
+The driver returns an error if you request different limits for a volume that
+already exists. Use `pulsarfs limit` instead.
+
+Volumes from earlier versions keep their files but continue to share the
+limits of the root volume. You can increase these with `pulsarfs limit "$api" /`.
+To give such a volume its own limits, create a new one and copy the files.
+
 ### Stop the example
 
 Run `docker stack rm lab` on the manager. The volume and its files remain.
 The driver reserves `/.pulsarfs-docker/<volume-name>` in the shared tree.
-Use unique names for unrelated services. Driver options are unsupported.
+Use unique names for unrelated services.
 
 **Stop all users of a volume on all nodes before removal.** The driver tracks
 active containers only on its own node. It refuses to remove a nonempty
@@ -409,11 +459,15 @@ old mount point and remove the stale plugin socket.
 
 Stop the clients, unmount the file systems and stop both services before
 you replace the executable files. Use the same version on both computers,
-including the Docker drivers. The socket protocol (`PFS8`) rejects
+including the Docker drivers. The socket protocol (`PFS9`) rejects
 earlier versions before the primary records a change that an older
 replica cannot process.
 
 This version can read existing journals and checkpoints without conversion.
+After you create a volume or change a limit, checkpoints use `PulsarFS/7`.
+Earlier versions cannot replay these records or read these checkpoints. They
+also refuse a directory that contains `.live-0` or `.live-1`.
+In other cases, the older formats below still apply.
 Earlier versions cannot replay lock records. While lock sessions exist,
 compaction uses `PulsarFS/6` checkpoints to preserve their state.
 If no lock sessions exist and you [discard old digests](#limit-the-digest-history),
@@ -499,7 +553,11 @@ Keep both services online. Run the command when the system is quiet.
 The primary queues other requests until the operation finishes.
 Leave enough free space on **each** disk for a new checkpoint while the
 previous checkpoint and journal files are still present.
-Each service also holds the new checkpoint in memory during the operation.
+The services stream the checkpoint, so its size does not affect their memory.
+The timeout for each computer is 120 seconds, plus one second for each 8 MiB of
+logical data. Meanwhile, opening files and lock requests fail with `EIO` after
+15 seconds, and other requests after 120 seconds. Stop the applications before
+you compact large volumes on slow disks.
 
 1. A synchronizes B and checks that both services have the same journal history.
 2. B saves a checkpoint in a temporary file. It synchronizes the file,
@@ -512,8 +570,10 @@ The checkpoint contains the directory tree, allocated blocks and the
 retained journal digests. Holes use no blocks. The checkpoint also keeps
 deleted inodes that applications still have open.
 Compaction does not free logical quota. A small journal can grow on disk
-after compaction. If the checkpoint would exceed 128 MiB, compaction fails
-and the service keeps the existing journal.
+after compaction. If the disk has no space for the checkpoint, compaction
+fails and the service keeps the existing journal.
+A history of more than 4,194,304 digests requires a
+[limit](#limit-the-digest-history).
 
 If the command fails, check that both services are running and have
 free disk space. Restart a stopped service and run the command again.
@@ -611,7 +671,10 @@ The client can get an error, but the file can contain the new data after recover
 
 ### When the services start again
 
-Each service loads its checkpoint if it has one. It removes any remaining
+Each service loads its checkpoint if it has one. It copies the file data to a
+working directory, `.live-0` or `.live-1`, and later reads it from there.
+A new start always rebuilds this directory, so you do not need to back it up.
+Startup time therefore depends on the amount of data. The service removes any remaining
 records covered by that checkpoint and replays all later records.
 The service stops if a checkpoint or record is incorrect or a sequence
 number is missing between records.
@@ -637,11 +700,15 @@ The Rust tests include concurrent access, a missing acknowledgment, reads
 during a replica outage, and a restart of the two services.
 They also send raw FUSE messages to two mounts of the same volume.
 They also include hard links, symbolic links, path traversal limits, sparse
-files, quota reclamation, journal corruption, interrupted compaction,
+files, limits per volume, quota reclamation, journal corruption, interrupted compaction,
 recovery from the oldest verifiable backup and refusal of older backups.
+One test fills a volume with 128 MiB and 5,000 files, writes to a second one,
+and checks both after compaction, a restart and a transfer to a new replica.
+It needs about 1 GiB in `TMPDIR` and takes one to two minutes on a slow disk.
 The last command uses two temporary mounts. It checks lock conflicts,
 shared access, independent ranges, blocking calls, interrupted waiters,
-holder exit and recovery after a broken connection. It fills the volume,
+holder exit and recovery after a broken connection. It checks the limits and `df` of
+two volumes. It fills the root volume,
 deletes the file while the other mount has it open and uses the space again. One cycle
 restarts the primary and waits about one minute. The command requires FUSE,
 Python 3 and `fallocate` from util-linux. The test also
@@ -661,7 +728,19 @@ This includes read operations, except [during an outage of B](#if-the-computers-
 
 ### 1. Storage
 
-PulsarFS keeps the directory tree and all allocated data blocks in memory.
+PulsarFS keeps file data on disk and the directory tree in memory. The memory
+of each service depends on the number of inodes and names, the digest history,
+and one bit for each 4 KiB block (at most 32 MiB for each TiB of quota).
+The [volume limits](#volume-limits) set the maximum, except for the digest history.
+A mount also keeps the names of each directory while a program has it open.
+
+Each service stores the data up to twice, in the checkpoint and in the working
+directory, in addition to the journal. Compaction temporarily needs space for
+one more copy. If the journal does not fit on the disk of A, a change
+returns `ENOSPC`. If the disk of B is full, changes return `EIO`. A service
+stops if it cannot update its working directory. Free some disk space, then
+restart it.
+
 Each change adds a file to the journal on disk until you run
 [`pulsarfs compact`](#compact-the-journals).
 Open file descriptors give access to deleted inodes. These inodes count
@@ -669,7 +748,8 @@ against the quota [until the last descriptor is closed](#reclaim-deleted-files).
 Each deletion adds a second record to the journal when the inode is freed.
 
 Use [limited compaction](#limit-the-digest-history) to reduce the digest
-history. The next storage change is to keep blocks on disk.
+history. The next storage change is to share blocks between the checkpoint
+and the working directory.
 
 ### 2. Linux compatibility
 

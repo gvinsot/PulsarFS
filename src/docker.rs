@@ -1,6 +1,8 @@
 //! Docker's VolumeDriver v1 API. All nodes mount the same PulsarFS tree.
 //! Docker bind-mounts one directory per volume into each container.
-use crate::{mount, rpc::invalid};
+use crate::fs::{Change, Entry, Limits, Reply, Request as Op};
+use crate::rpc::{call, invalid};
+use crate::{mount, service};
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, State};
 use axum::http::Uri;
@@ -55,7 +57,41 @@ fn ensure_directory(path: &Path) -> io::Result<()> {
     }
 }
 
+/// Limits requested with `docker volume create -o size=10G -o inodes=100000`.
+#[derive(Default)]
+struct Options {
+    bytes: Option<u64>,
+    inodes: Option<u64>,
+}
+
+impl Options {
+    fn parse(opts: HashMap<String, String>) -> io::Result<Self> {
+        let mut options = Self::default();
+        for (key, value) in opts {
+            match key.as_str() {
+                "size" => options.bytes = Some(service::size(&value)?),
+                "inodes" => options.inodes = Some(value.parse().map_err(invalid)?),
+                _ => return Err(invalid(format!("unknown volume option {key:?}"))),
+            }
+        }
+        if options.over(Limits::default()).check().is_err() {
+            return Err(invalid("volume limits out of range"));
+        }
+        Ok(options)
+    }
+
+    /// Replace only the requested limits.
+    fn over(&self, limits: Limits) -> Limits {
+        Limits {
+            bytes: self.bytes.unwrap_or(limits.bytes),
+            inodes: self.inodes.unwrap_or(limits.inodes),
+        }
+    }
+}
+
 struct Driver {
+    // Ordinary system calls on the mount cannot set quotas.
+    api: PathBuf,
     root: PathBuf,
     // Pin the mount and detect a detached/replaced namespace before using a path.
     handle: File,
@@ -63,14 +99,49 @@ struct Driver {
 }
 
 impl Driver {
-    fn open(mountpoint: &Path) -> io::Result<Self> {
+    fn open(api: &Path, mountpoint: &Path) -> io::Result<Self> {
         let root = mountpoint.join(".pulsarfs-docker");
         ensure_directory(&root)?;
         Ok(Self {
+            api: api.into(),
             handle: File::open(&root)?,
             root,
             users: HashMap::new(),
         })
+    }
+
+    fn create(&self, name: &str, path: &Path, options: &Options) -> io::Result<()> {
+        if matches!(path.symlink_metadata(), Err(e) if e.kind() == io::ErrorKind::NotFound) {
+            let volume = Change::Volume {
+                entry: Entry {
+                    parent: self.handle.metadata()?.ino(),
+                    name: name.into(),
+                },
+                mode: 0o700,
+                limits: options.over(Limits::default()),
+            };
+            match call(&self.api, Op::Change(volume)) {
+                // Several nodes may race to create the same volume.
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (),
+                result => return result.map(|_| ()),
+            }
+        }
+        directory(path)?;
+        // Docker repeats this request. Accept it, but never let a different
+        // size look as if it had been applied.
+        let ino = path.symlink_metadata()?.ino();
+        let Reply::Volume { root, limits, .. } = call(&self.api, Op::Volume(ino))? else {
+            return Err(invalid("expected volume limits"));
+        };
+        if options.over(limits) != limits {
+            return Err(invalid(
+                "volume exists with other limits, change them with pulsarfs limit",
+            ));
+        }
+        if root != ino && (options.bytes.is_some() || options.inodes.is_some()) {
+            return Err(invalid("volume from an older version has no own limits"));
+        }
+        Ok(())
     }
 
     fn list(&self) -> io::Result<Value> {
@@ -116,10 +187,7 @@ impl Driver {
         let path = self.root.join(&name);
         match method {
             "/VolumeDriver.Create" => {
-                if opts.is_some_and(|o| !o.is_empty()) {
-                    return Err(invalid("volume options are unsupported"));
-                }
-                ensure_directory(&path)?;
+                self.create(&name, &path, &Options::parse(opts.unwrap_or_default())?)?;
             }
             "/VolumeDriver.Get" => {
                 directory(&path)?;
@@ -178,7 +246,7 @@ pub async fn serve(api: &Path, dir: &Path, plugin: &Path) -> io::Result<()> {
     if dir.metadata()?.dev() == before {
         return Err(invalid("PulsarFS mount unavailable"));
     }
-    let driver = Driver::open(&dir)?;
+    let driver = Driver::open(api, &dir)?;
     let app = Router::new()
         .route("/{method}", post(dispatch))
         .layer(DefaultBodyLimit::max(64 * 1024))

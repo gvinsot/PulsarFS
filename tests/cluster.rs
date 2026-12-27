@@ -72,6 +72,32 @@ fn ok(root: &Path, args: &[&str]) -> Vec<u8> {
     out.stdout
 }
 
+fn feed(root: &Path, args: &[&str], input: &[u8]) -> Output {
+    let mut child = Command::new(BIN)
+        .current_dir(root)
+        .arg(args[0])
+        .arg("a/api.sock")
+        .args(&args[1..])
+        .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // A refused write closes the pipe early.
+    let _ = child.stdin.take().unwrap().write_all(input);
+    child.wait_with_output().unwrap()
+}
+
+fn peak_memory(server: &Server) -> u64 {
+    let status = fs::read_to_string(format!("/proc/{}/status", server.0.id())).unwrap();
+    let line = status.lines().find(|l| l.starts_with("VmHWM:")).unwrap();
+    line.split_whitespace()
+        .nth(1)
+        .unwrap()
+        .parse::<u64>()
+        .unwrap()
+        / 1024
+}
+
 fn logs(root: &Path, name: &str) -> Vec<Vec<u8>> {
     let mut paths: Vec<_> = fs::read_dir(root.join(name))
         .unwrap()
@@ -514,14 +540,14 @@ fn reclaim_requires_exclusive_access_and_a_matching_replica() {
     assert!(String::from_utf8_lossy(&active.stderr).contains("volume already in use"));
     assert!(!reclaim(root, "typo", "b/replica.sock").status.success());
     assert!(!root.join("typo").exists());
-    // A client cannot bypass the lock with a raw PFS8 request. Postcard
+    // A client cannot bypass the lock with a raw PFS9 request. Postcard
     // tags 0 and 8 encode Request::Change(Change::Reclaim).
     let mut client = UnixStream::connect(root.join("a/api.sock")).unwrap();
-    client.write_all(b"PFS8\0\0\0\x02\0\x08").unwrap();
+    client.write_all(b"PFS9\0\0\0\x02\0\x08").unwrap();
     let mut response = Vec::new();
     client.read_to_end(&mut response).unwrap();
     let error = postcard::to_stdvec(&Err::<(), _>(libc::EPERM)).unwrap();
-    assert_eq!(response.strip_prefix(b"PFS8\0\0\0\x02").unwrap(), error);
+    assert_eq!(response.strip_prefix(b"PFS9\0\0\0\x02").unwrap(), error);
     drop(a);
     drop(b);
     assert!(!reclaim(root, "a", "b/replica.sock").status.success());
@@ -683,4 +709,145 @@ fn wrong_pair_never_gets_a_copy_and_duplicate_process_cannot_take_over() {
     assert!(!duplicate.status.success());
     assert!(logs(root, "a").is_empty());
     assert!(logs(root, "b").is_empty());
+}
+
+/// Acceptance test for quotas per volume. The primary answers for both nodes,
+/// so compare B's own checkpoint and then start a fresh replica from it.
+#[test]
+fn a_full_volume_does_not_affect_another_after_compaction_and_restart() {
+    const MIB: usize = 1024 * 1024;
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let b = replica(root);
+    let a = primary(root);
+    // 128 MiB in one file, 5,000 more files and the volume directory.
+    ok(root, &["volume", "v1", "129M", "5002"]);
+    ok(root, &["volume", "v2", "1G", "10000"]);
+    // Every block is different, so misplaced ones cannot go unnoticed.
+    let mut big = vec![0u8; 128 * MIB];
+    for (i, block) in big.chunks_mut(4096).enumerate() {
+        block.fill(i as u8);
+        block[..8].copy_from_slice(&(i as u64).to_le_bytes());
+    }
+    ok(root, &["create", "v1/big"]);
+    assert!(feed(root, &["append", "v1/big"], &big).status.success());
+    // Starting the processes takes longer than the requests.
+    let name = |i: usize| format!("v1/f{i:04}");
+    thread::scope(|s| {
+        for worker in 0..8 {
+            s.spawn(move || {
+                for i in (worker..5000).step_by(8) {
+                    ok(root, &["create", &name(i)]);
+                }
+            });
+        }
+    });
+    for i in [0, 2500, 4999] {
+        ok(root, &["append", &name(i), &format!("file {i}")]);
+    }
+
+    let refused = |args: &[&str], input: &[u8]| {
+        let out = feed(root, args, input);
+        assert!(!out.status.success());
+        let error = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(error.contains("StorageFull"), "{error}");
+    };
+    refused(&["create", "v1/one-more"], b"");
+    refused(&["append", "v1/f0001"], &vec![1; MIB]);
+    ok(root, &["create", "v2/f"]);
+    assert!(
+        feed(root, &["append", "v2/f"], &big[..3 * MIB])
+            .status
+            .success()
+    );
+
+    let check = || {
+        assert_eq!(ok(root, &["cat", "v1/big"]), big);
+        assert_eq!(ok(root, &["cat", "v2/f"]), &big[..3 * MIB]);
+        for i in [0, 2500, 4999] {
+            assert_eq!(ok(root, &["cat", &name(i)]), format!("file {i}").as_bytes());
+        }
+        let mut expected = String::from("big\n");
+        for i in 0..5000 {
+            expected += &format!("f{i:04}\n");
+        }
+        assert_eq!(ok(root, &["ls", "v1"]), expected.as_bytes());
+        [
+            ok(root, &["quota", "v1/big"]),
+            ok(root, &["quota", "v2"]),
+            ok(root, &["quota", "/"]),
+            ok(root, &["quota"]),
+        ]
+        .map(|line| String::from_utf8(line).unwrap())
+    };
+    let counters = check();
+    let v1 = 128 * MIB + "file 0file 2500file 4999".len();
+    assert_eq!(
+        counters[0],
+        format!(
+            "bytes={v1} inodes=5002 max_bytes={} max_inodes=5002\n",
+            129 * MIB
+        )
+    );
+    assert_eq!(
+        counters[1],
+        format!(
+            "bytes={} inodes=2 max_bytes=1073741824 max_inodes=10000\n",
+            3 * MIB
+        )
+    );
+    assert_eq!(
+        counters[2],
+        "bytes=0 inodes=1 max_bytes=67108864 max_inodes=4096\n"
+    );
+
+    ok(root, &["compact"]);
+    assert_eq!(check(), counters);
+    let same_checkpoints = || {
+        let a = fs::read(root.join("a/format")).unwrap();
+        let b = fs::read(root.join("b/format")).unwrap();
+        assert!(a.len() > 128 * MIB);
+        assert!(
+            a.strip_prefix(b"PulsarFS/7 lab primary\n").unwrap()
+                == b.strip_prefix(b"PulsarFS/7 lab replica\n").unwrap()
+        );
+    };
+    same_checkpoints();
+    for server in [&a, &b] {
+        let peak = peak_memory(server);
+        assert!(peak < 64, "{peak} MiB");
+    }
+    drop(a);
+    drop(b);
+
+    let b = replica(root);
+    let a = primary(root);
+    assert_eq!(check(), counters);
+    refused(&["create", "v1/one-more"], b"");
+    ok(root, &["append", "v2/f", ""]);
+    drop(b);
+
+    // A new B can only get this state from the transferred checkpoint.
+    fs::rename(root.join("b"), root.join("old")).unwrap();
+    let b = replica(root);
+    assert_eq!(check(), counters);
+    same_checkpoints();
+    ok(root, &["create", "v2/g"]);
+    assert_eq!(logs(root, "a"), logs(root, "b"));
+    // Raising the limit takes effect immediately and survives a restart.
+    ok(root, &["limit", "v1", "200M", "6000"]);
+    ok(root, &["create", "v1/one-more"]);
+    for server in [&a, &b] {
+        let peak = peak_memory(server);
+        assert!(peak < 64, "{peak} MiB");
+    }
+    drop(a);
+    drop(b);
+    let _b = replica(root);
+    let _a = primary(root);
+    assert!(
+        String::from_utf8(ok(root, &["quota", "v1"]))
+            .unwrap()
+            .ends_with("inodes=5003 max_bytes=209715200 max_inodes=6000\n")
+    );
 }

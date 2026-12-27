@@ -170,7 +170,7 @@ fn grants_survive_lost_ack_restart_checkpoint_transfer_and_compaction() {
         a = open();
         let other = tmp.path().join(format!("backup-{keep:?}"));
         let mut replica = Volume::open(&other, "pair", "replica").unwrap();
-        replica.install(&a.image().unwrap()).unwrap();
+        replica.install(image(&a).as_slice()).unwrap();
         for volume in [&a, &replica] {
             assert!(matches!(volume.query(Request::GetLock { id: two, lock }),
                 Ok(Reply::Conflict(Some(found))) if found == lock));

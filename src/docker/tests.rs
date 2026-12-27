@@ -1,14 +1,91 @@
 use super::Driver;
+use crate::fs::{Change, Limits, Reply, Request};
+use crate::rpc;
 use serde_json::json;
+use std::collections::HashMap;
 use std::fs;
-use std::os::unix::fs::symlink;
+use std::os::unix::fs::{MetadataExt, symlink};
+use std::os::unix::net::UnixListener;
+use std::path::{Path, PathBuf};
+use std::thread;
 use tempfile::tempdir;
+
+/// Stand in for the primary: create volumes as directories in `tmp`, where a
+/// real driver would see them through the mount.
+fn api(tmp: &Path) -> PathBuf {
+    let socket = tmp.join("api.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let root = tmp.join(".pulsarfs-docker");
+    thread::spawn(move || {
+        let mut volumes = HashMap::<u64, Limits>::new();
+        for peer in listener.incoming() {
+            let peer = peer.unwrap();
+            let reply = match rpc::decode(&rpc::receive(&peer).unwrap()).unwrap() {
+                Request::Change(Change::Volume { entry, limits, .. }) => {
+                    assert_eq!(entry.parent, root.metadata().unwrap().ino());
+                    let path = root.join(str::from_utf8(&entry.name).unwrap());
+                    fs::create_dir(&path)
+                        .map(|()| {
+                            volumes.insert(path.metadata().unwrap().ino(), limits);
+                            Reply::Done
+                        })
+                        .map_err(|e| e.raw_os_error().unwrap())
+                }
+                Request::Volume(ino) => Ok(Reply::Volume {
+                    root: if volumes.contains_key(&ino) { ino } else { 1 },
+                    limits: volumes.get(&ino).copied().unwrap_or_default(),
+                    bytes: 0,
+                    inodes: 1,
+                }),
+                other => panic!("unexpected request {other:?}"),
+            };
+            rpc::send(&peer, &rpc::encode(&reply).unwrap()).unwrap();
+        }
+    });
+    socket
+}
+
+#[test]
+fn volume_options_set_limits_and_never_silently_differ() {
+    let tmp = tempdir().unwrap();
+    let mut driver = Driver::open(&api(tmp.path()), tmp.path()).unwrap();
+    let mut create = |name: &str, opts: serde_json::Value| {
+        let body = json!({"Name": name, "Opts": opts}).to_string();
+        driver.request("/VolumeDriver.Create", body.as_bytes())
+    };
+    create("big", json!({"size": "10G", "inodes": "100000"})).unwrap();
+    // Docker repeats requests, with or without the options.
+    create("big", json!({"size": "10240m"})).unwrap();
+    create("big", json!({})).unwrap();
+    assert!(create("big", json!({"size": "20G"})).is_err());
+    assert!(create("big", json!({"inodes": "5"})).is_err());
+    create("default", json!(null)).unwrap();
+    create("default", json!({"size": "64M", "inodes": "4096"})).unwrap();
+    for opts in [
+        json!({"size": "0"}),
+        json!({"size": ""}),
+        json!({"size": "-1"}),
+        json!({"size": "2T"}),
+        json!({"size": "99999999999T"}),
+        json!({"inodes": "0"}),
+        json!({"inodes": "1K"}),
+    ] {
+        assert!(create("bad", opts).is_err());
+    }
+    // A directory from before volumes had limits still works without options.
+    let root = tmp.path().join(".pulsarfs-docker");
+    fs::create_dir(root.join("old")).unwrap();
+    create("old", json!({})).unwrap();
+    assert!(create("old", json!({"size": "64M"})).is_err());
+    assert!(!root.join("bad").exists());
+}
 
 #[test]
 fn docker_discovers_a_shared_namespace_across_driver_instances() {
     let tmp = tempdir().unwrap();
-    let mut a = Driver::open(tmp.path()).unwrap();
-    let mut b = Driver::open(tmp.path()).unwrap();
+    let api = api(tmp.path());
+    let mut a = Driver::open(&api, tmp.path()).unwrap();
+    let mut b = Driver::open(&api, tmp.path()).unwrap();
     assert_eq!(
         a.request("/Plugin.Activate", b"").unwrap(),
         json!({"Implements": ["VolumeDriver"]})
@@ -31,7 +108,7 @@ fn docker_discovers_a_shared_namespace_across_driver_instances() {
         b.request("/VolumeDriver.List", b"").unwrap()["Volumes"],
         json!([volume])
     );
-    let mut restart = Driver::open(tmp.path()).unwrap();
+    let mut restart = Driver::open(&api, tmp.path()).unwrap();
     assert_eq!(
         restart.request("/VolumeDriver.Path", body).unwrap()["Mountpoint"],
         json!(path)
@@ -43,7 +120,8 @@ fn docker_discovers_a_shared_namespace_across_driver_instances() {
 #[test]
 fn mount_retries_do_not_leak_references_or_release_other_containers() {
     let tmp = tempdir().unwrap();
-    let mut driver = Driver::open(tmp.path()).unwrap();
+    let api = api(tmp.path());
+    let mut driver = Driver::open(&api, tmp.path()).unwrap();
     let a = br#"{"Name":"shared","ID":"container-a"}"#;
     let b = br#"{"Name":"shared","ID":"container-b"}"#;
     assert!(driver.request("/VolumeDriver.Mount", a).is_err());
@@ -66,7 +144,8 @@ fn mount_retries_do_not_leak_references_or_release_other_containers() {
 #[test]
 fn reject_paths_unsupported_options_and_non_directories() {
     let tmp = tempdir().unwrap();
-    let mut driver = Driver::open(tmp.path()).unwrap();
+    let api = api(tmp.path());
+    let mut driver = Driver::open(&api, tmp.path()).unwrap();
     for name in [
         "",
         ".",
@@ -111,7 +190,8 @@ fn reject_paths_unsupported_options_and_non_directories() {
 #[test]
 fn replaced_mount_never_receives_local_writes_but_unmount_still_works() {
     let tmp = tempdir().unwrap();
-    let mut driver = Driver::open(tmp.path()).unwrap();
+    let api = api(tmp.path());
+    let mut driver = Driver::open(&api, tmp.path()).unwrap();
     let body = br#"{"Name":"shared","ID":"container"}"#;
     driver.request("/VolumeDriver.Create", body).unwrap();
     driver.request("/VolumeDriver.Mount", body).unwrap();

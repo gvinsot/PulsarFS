@@ -33,8 +33,10 @@ wait_for_task() {
 
 docker service create --detach --no-resolve-image --name "$name" \
     --constraint "node.id==$first" --restart-condition none \
-    --mount "type=volume,source=$name,target=/data,volume-driver=pulsarfs,volume-nocopy" \
+    --mount "type=volume,source=$name,target=/data,volume-driver=pulsarfs,volume-nocopy,volume-opt=size=8M,volume-opt=inodes=100" \
     --env "TOKEN=$name" --env STEP=write busybox:1.37 sh -ec '
+        # Each container must see the limits of its own volume.
+        test "$(stat -f -c "%b %s %c" /data)" = "2048 4096 100"
         if [ "$STEP" = write ]; then
             echo "$TOKEN" > /data/probe
         else

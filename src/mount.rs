@@ -1,23 +1,38 @@
 //! Thin Linux FUSE adapter. Keep page, name and attribute caches out of the
 //! coherence protocol until we have cross-mount invalidations.
 mod locking;
-use crate::fs::{
-    Attr, BLOCK_SIZE, CAPACITY, Change, Entry, INODES, Kind, Reply, Request as Op, Seek,
-};
+use crate::fs::{Attr, BLOCK_SIZE, Change, Entry, Kind, Reply, Request as Op, Seek};
 use crate::locks::{Lock, Owner as LockKey};
 use crate::{lease, rpc, service::timestamp};
 use fuser::*;
 use locking::Event;
 pub(crate) use locking::watch;
+use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const TTL: Duration = Duration::ZERO;
 const DIRECT: FopenFlags = FopenFlags::FOPEN_DIRECT_IO;
+
+/// The part of a directory read through one open handle. Offsets refer to
+/// this list, so a program can delete entries between two calls without
+/// skipping others. Pages are fetched as the program advances.
+#[derive(Default)]
+struct Listing {
+    entries: Vec<(Vec<u8>, u64, Kind)>,
+    complete: bool,
+}
+
+#[derive(Default)]
+struct Handles {
+    last: u64,
+    open: HashMap<u64, Listing>,
+}
 
 struct Mount {
     socket: PathBuf,
@@ -25,6 +40,7 @@ struct Mount {
     locks: std::sync::mpsc::Sender<Event>,
     uid: u32,
     gid: u32,
+    directories: Mutex<Handles>,
 }
 
 pub(crate) fn filesystem(socket: &Path) -> io::Result<impl Filesystem + use<>> {
@@ -35,6 +51,7 @@ pub(crate) fn filesystem(socket: &Path) -> io::Result<impl Filesystem + use<>> {
         locks: locking::worker(socket.canonicalize()?)?,
         uid: owner.uid(),
         gid: owner.gid(),
+        directories: Mutex::default(),
     })
 }
 
@@ -80,6 +97,23 @@ fn stale(error: Errno) -> Errno {
 }
 
 impl Mount {
+    fn directories(&self) -> MutexGuard<'_, Handles> {
+        self.directories
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Fetch the next page of a listing, continuing after its last name.
+    fn extend(&self, ino: u64, listing: &mut Listing) -> Result<(), Errno> {
+        let after = listing.entries.last().map(|(name, _, _)| name.clone());
+        let Reply::Entries(entries, more) = self.call(Op::List { ino, after })? else {
+            return Err(Errno::EIO);
+        };
+        listing.entries.extend(entries);
+        listing.complete = !more;
+        Ok(())
+    }
+
     fn call(&self, op: Op) -> Result<Reply, Errno> {
         rpc::call(&self.socket, op).map_err(Errno::from)
     }
@@ -414,7 +448,13 @@ impl Filesystem for Mount {
 
     fn opendir(&self, _: &Request, ino: INodeNo, _: OpenFlags, reply: ReplyOpen) {
         match self.session.open(ino.0) {
-            Ok(_) => reply.opened(FileHandle(ino.0), FopenFlags::empty()),
+            Ok(_) => {
+                let mut handles = self.directories();
+                handles.last += 1;
+                let id = handles.last;
+                handles.open.insert(id, Listing::default());
+                reply.opened(FileHandle(id), FopenFlags::empty());
+            }
             Err(e) => reply.error(stale(e.into())),
         }
     }
@@ -423,10 +463,11 @@ impl Filesystem for Mount {
         &self,
         _: &Request,
         ino: INodeNo,
-        _: FileHandle,
+        handle: FileHandle,
         _: OpenFlags,
         reply: ReplyEmpty,
     ) {
+        self.directories().open.remove(&handle.0);
         self.session.close(ino.0);
         reply.ok();
     }
@@ -435,27 +476,33 @@ impl Filesystem for Mount {
         &self,
         _: &Request,
         ino: INodeNo,
-        _: FileHandle,
+        handle: FileHandle,
         offset: u64,
         mut reply: ReplyDirectory,
     ) {
-        match self.call(Op::List(ino.0)) {
-            Ok(Reply::Entries(entries)) => {
-                for (i, (name, id, kind)) in entries.iter().enumerate().skip(offset as usize) {
-                    if reply.add(
-                        INodeNo(*id),
-                        i as u64 + 1,
-                        file_type(*kind),
-                        OsStr::from_bytes(name),
-                    ) {
-                        break;
-                    }
-                }
-                reply.ok();
-            }
-            Err(e) => reply.error(e),
-            _ => reply.error(Errno::EIO),
+        let mut handles = self.directories();
+        let Some(listing) = handles.open.get_mut(&handle.0) else {
+            return reply.error(Errno::EBADF);
+        };
+        if offset == 0 {
+            // rewinddir() must show the current contents.
+            *listing = Listing::default();
         }
+        for i in offset.. {
+            while i >= listing.entries.len() as u64 && !listing.complete {
+                if let Err(e) = self.extend(ino.0, listing) {
+                    return reply.error(e);
+                }
+            }
+            let Some((name, id, kind)) = listing.entries.get(i as usize) else {
+                break;
+            };
+            let name = OsStr::from_bytes(name);
+            if reply.add(INodeNo(*id), i + 1, file_type(*kind), name) {
+                break;
+            }
+        }
+        reply.ok();
     }
 
     fn read(
@@ -604,17 +651,24 @@ impl Filesystem for Mount {
         self.empty(Op::Sync, reply);
     }
 
-    fn statfs(&self, _: &Request, _: INodeNo, reply: ReplyStatfs) {
+    /// Linux passes the inode the caller asked about. A container only sees
+    /// its own volume directory, so `df` there shows the limits of that volume.
+    fn statfs(&self, _: &Request, ino: INodeNo, reply: ReplyStatfs) {
         // Unlike Sync, this also works while the replica is offline.
-        match self.call(Op::Quota) {
-            Ok(Reply::Quota { bytes, inodes, .. }) => {
-                let free = CAPACITY.saturating_sub(bytes) / BLOCK_SIZE;
+        match self.call(Op::Volume(ino.0)) {
+            Ok(Reply::Volume {
+                limits,
+                bytes,
+                inodes,
+                ..
+            }) => {
+                let free = limits.bytes.saturating_sub(bytes) / BLOCK_SIZE;
                 reply.statfs(
-                    CAPACITY / BLOCK_SIZE,
+                    limits.bytes / BLOCK_SIZE,
                     free,
                     free,
-                    INODES,
-                    INODES.saturating_sub(inodes),
+                    limits.inodes,
+                    limits.inodes.saturating_sub(inodes),
                     BLOCK_SIZE as u32,
                     255,
                     BLOCK_SIZE as u32,

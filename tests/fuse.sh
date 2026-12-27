@@ -176,5 +176,28 @@ for cycle in 1 2 3; do
     fi
     test "$(quota)" = "$before"
 done
+
+# Each volume has its own space, visible through both mounts.
+"$bin" volume "$api" /small 1M 1000
+"$bin" volume "$api" /large 1G 20000
+for dir in "$a" "$b"; do
+    test "$(stat -f -c '%b %f %c %d' "$dir/small")" = "256 256 1000 999"
+    test "$(stat -f -c '%b %f %c %d' "$dir/large")" = "262144 262144 20000 19999"
+done
+i=0
+while [ "$i" -lt 999 ]; do : > "$a/small/file-$i"; i=$((i + 1)); done
+if (: > "$b/small/extra") 2>/dev/null; then echo "Inode limit ignored" >&2; exit 1; fi
+head -c 1048576 /dev/zero > "$b/small/file-0"
+if (echo x > "$a/small/file-1") 2>/dev/null; then echo "Byte limit ignored" >&2; exit 1; fi
+cat "$work/data" > "$b/large/blob"
+cmp "$work/data" "$a/large/blob"
+test "$(stat -f -c '%f %d' "$b/small")" = "0 0"
+mv "$a/small/file-2" "$a/large/moved" # Copies across the volume boundary.
+test -f "$b/large/moved" && test ! -e "$b/small/file-2"
+"$bin" compact "$api"
+test "$(find "$b/small" -type f | wc -l)" -eq 998
+# Deletion while reading a directory with several pages must not skip names.
+rm -r "$a/small"
+test ! -e "$b/small"
 "$bin" sync "$api"
 echo "PulsarFS FUSE smoke test passed"

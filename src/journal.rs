@@ -2,9 +2,8 @@
 //! prefix and to the exact bytes replayed on either node.
 mod checkpoint;
 
-use crate::fs::{Change, Reply, Request, Tree};
+use crate::fs::{Change, Reply, Request, Store, Tree};
 use crate::rpc::{MAX_FRAME, decode, encode, invalid};
-pub use checkpoint::MAX_CHECKPOINT;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -70,10 +69,28 @@ pub struct Volume {
     seed: Digest,
     history: History,
     tree: Tree,
-    /// Sequence and tree last known to be durable on both nodes. Unknown
-    /// after a restart: the final record may never have been acknowledged.
-    confirmed: Option<(u64, Tree)>,
+    // Which of the two working directories holds the blocks of `tree`.
+    live: usize,
+    // Sequence last known to be durable on both nodes. Unknown after a
+    // restart: the final record may never have been acknowledged.
+    confirmed: Option<u64>,
+    // The tree does not include the last record, which is still uncertain.
+    hidden: bool,
     poisoned: bool,
+}
+
+// Rebuilt at each start. Installing a checkpoint fills the unused one first,
+// so that a failed transfer leaves the current contents untouched.
+const LIVE: [&str; 2] = [".live-0", ".live-1"];
+
+fn remove_live(dir: &Path) -> io::Result<()> {
+    for name in LIVE {
+        match fs::remove_dir_all(dir.join(name)) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+            result => result?,
+        }
+    }
+    Ok(())
 }
 
 fn checksum(previous: &Digest, bytes: &[u8]) -> Digest {
@@ -134,6 +151,9 @@ impl Volume {
             File::open(dir.canonicalize()?.parent().unwrap())?.sync_all()?;
         }
 
+        // Only delete the previous working copy from a verified volume.
+        checkpoint::check_header(dir, &identity)?;
+        remove_live(dir)?;
         let seed = *blake3::hash(format!("PulsarFS/1 {pair}").as_bytes()).as_bytes();
         let mut volume = Self {
             dir: dir.into(),
@@ -145,12 +165,14 @@ impl Volume {
                 first: 0,
                 digests: vec![seed],
             },
-            tree: Tree::new(),
+            tree: Tree::with_store(Store::create(&dir.join(LIVE[0]))?),
+            live: 0,
             confirmed: None,
+            hidden: false,
             poisoned: false,
         };
         if !fresh {
-            volume.load_format(&format)?;
+            volume.load_format()?;
             // A crash may have left a renamed checkpoint awaiting directory
             // sync. Make it durable before removing any records it covers.
             volume.lock.sync_all()?;
@@ -161,6 +183,7 @@ impl Volume {
             let entry = entry?;
             match entry.file_name().to_str() {
                 Some("format" | "api.sock" | "replica.sock") => (),
+                Some(name) if name == LIVE[volume.live] => (),
                 Some(".pending") => fs::remove_file(entry.path())?,
                 Some(file) if file.ends_with(".log") && entry.file_type()?.is_file() => {
                     let seq =
@@ -183,7 +206,8 @@ impl Volume {
             .ok_or_else(|| invalid("journal sequence overflow"))?;
         for previous in base..last {
             let bytes = volume.read(previous + 1)?;
-            let digest = volume.apply(&bytes)?.0;
+            let digest = volume.stage(&bytes)?.0;
+            volume.tree.settle()?;
             volume.history.digests.push(digest);
         }
         // Seal any publish interrupted after link() and before the directory sync.
@@ -253,20 +277,36 @@ impl Volume {
         Ok(bytes)
     }
 
+    /// Logical size of all volumes, to scale maintenance timeouts.
+    pub fn bytes(&self) -> u64 {
+        self.tree.bytes()
+    }
+
     pub fn has_lock_sessions(&self) -> bool {
         !self.tree.locks.is_empty()
     }
 
     pub fn query(&self, request: Request) -> io::Result<Reply> {
-        self.query_at(self.head()?.seq, &self.tree, request)
+        let seq = self.head()?.seq;
+        if self.tree.staged() || self.hidden {
+            return Err(io::Error::other("last change is not confirmed"));
+        }
+        self.query_at(seq, request)
     }
 
-    /// Record that the replica has acknowledged the current head.
+    /// Record that the replica has acknowledged the current head. Only now
+    /// update the block store, after restoring a change that was hidden.
     pub fn confirm(&mut self) -> io::Result<()> {
         let seq = self.head()?.seq;
-        if self.confirmed.as_ref().is_none_or(|(s, _)| *s != seq) {
-            self.confirmed = Some((seq, self.tree.clone()));
+        if self.hidden {
+            let record: Record = decode(&self.record(seq)?[32..])?;
+            self.tree
+                .stage(record.change, record.time)
+                .map_err(io::Error::from_raw_os_error)?;
+            self.hidden = false;
         }
+        self.settle()?;
+        self.confirmed = Some(seq);
         Ok(())
     }
 
@@ -274,17 +314,27 @@ impl Volume {
         self.confirmed.is_some()
     }
 
-    /// Answer without any local change whose replication is still uncertain.
-    pub fn query_confirmed(&self, request: Request) -> io::Result<Reply> {
-        self.head()?; // Never read from a volume fenced off by a disk error.
-        let (seq, tree) = self
-            .confirmed
-            .as_ref()
-            .ok_or_else(|| io::Error::other("no confirmed state since startup"))?;
-        self.query_at(*seq, tree, request)
+    /// Whether the tree lacks a change that the journal already contains.
+    pub fn is_behind(&self) -> bool {
+        self.hidden
     }
 
-    fn query_at(&self, seq: u64, tree: &Tree, request: Request) -> io::Result<Reply> {
+    /// Answer without any local change whose replication is still uncertain.
+    pub fn query_confirmed(&mut self, request: Request) -> io::Result<Reply> {
+        let head = self.head()?.seq; // Fails after a disk error.
+        let seq = self
+            .confirmed
+            .ok_or_else(|| io::Error::other("no confirmed state since startup"))?;
+        // Each change requires the confirmation of all earlier ones, so at
+        // most one can be missing.
+        if seq != head && !self.hidden {
+            self.tree.rollback();
+            self.hidden = true;
+        }
+        self.query_at(seq, request)
+    }
+
+    fn query_at(&self, seq: u64, request: Request) -> io::Result<Reply> {
         if let Request::History = request {
             return Ok(Reply::History {
                 seq,
@@ -297,7 +347,9 @@ impl Volume {
                 },
             });
         }
-        tree.query(request).map_err(io::Error::from_raw_os_error)
+        self.tree
+            .query(request)
+            .map_err(io::Error::from_raw_os_error)
     }
 
     /// Unlinked inodes that still count against the quota.
@@ -319,7 +371,11 @@ impl Volume {
         Ok(bytes)
     }
 
-    fn apply(&mut self, bytes: &[u8]) -> io::Result<(Digest, Reply)> {
+    /// Stage a record in the tree only.
+    fn stage(&mut self, bytes: &[u8]) -> io::Result<(Digest, Reply)> {
+        if self.tree.staged() || self.hidden {
+            return Err(io::Error::other("last change is not confirmed"));
+        }
         let (digest, body) = bytes
             .split_at_checked(32)
             .ok_or_else(|| invalid("truncated record"))?;
@@ -330,12 +386,31 @@ impl Volume {
         let record: Record = decode(body)?;
         let reply = self
             .tree
-            .apply(record.change, record.time)
+            .stage(record.change, record.time)
             .map_err(io::Error::from_raw_os_error)?;
         Ok((expected, reply))
     }
 
+    /// Finish the staged change. A partial update of the block store fences
+    /// the volume until a replay rebuilds it.
+    fn settle(&mut self) -> io::Result<()> {
+        self.tree.settle().inspect_err(|e| {
+            eprintln!("block store: {e}");
+            self.poisoned = true;
+        })
+    }
+
+    /// Append a record that needs no confirmation, on the replica.
     pub fn append(&mut self, bytes: &[u8]) -> io::Result<Reply> {
+        let reply = self.append_unconfirmed(bytes)?;
+        self.settle()?;
+        self.confirmed = None;
+        Ok(reply)
+    }
+
+    /// Append a record on the primary. confirm() must follow once the replica
+    /// has it. Until then, query_confirmed() still shows the previous state.
+    pub fn append_unconfirmed(&mut self, bytes: &[u8]) -> io::Result<Reply> {
         if bytes.len() > MAX_FRAME {
             return Err(invalid("oversized record"));
         }
@@ -344,14 +419,19 @@ impl Volume {
             .seq
             .checked_add(1)
             .ok_or_else(|| invalid("journal sequence overflow"))?;
-        let (digest, reply) = self.apply(bytes)?;
+        let (digest, reply) = self.stage(bytes)?;
         // Once the in-memory state changes, a local disk error must fence it
         // off from *all* requests until a fresh replay determines what made it.
         self.poisoned = true;
         let temp = self.dir.join(".pending");
         let mut file = File::create_new(&temp)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
+        if let Err(e) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+            // Usually a full disk. Nothing was published, so take it back.
+            fs::remove_file(temp)?;
+            self.tree.rollback();
+            self.poisoned = false;
+            return Err(e);
+        }
         fs::hard_link(&temp, self.path(seq))?;
         fs::remove_file(temp)?;
         self.lock.sync_all()?;

@@ -63,7 +63,7 @@ fn links_share_an_inode_and_only_the_last_unlink_removes_access_by_name() {
 fn invalid_links_leave_the_tree_unchanged() {
     let mut t = Tree::new();
     t.apply(create(ROOT, b"f", false), 1).unwrap();
-    let before = rpc::encode(&t).unwrap();
+    let before = bytes(&t);
     for (change, error) in [
         (link(ROOT, ROOT, b"dir"), libc::EPERM),
         (link(99, ROOT, b"missing"), libc::ENOENT),
@@ -74,7 +74,7 @@ fn invalid_links_leave_the_tree_unchanged() {
         (link(2, 99, b"child"), libc::ENOENT),
     ] {
         assert_eq!(t.apply(change, 2).unwrap_err(), error);
-        assert_eq!(rpc::encode(&t).unwrap(), before);
+        assert_eq!(bytes(&t), before);
     }
 }
 
@@ -96,7 +96,7 @@ fn link_budget_is_shared_reusable_and_keeps_listings_in_one_frame() {
     );
     assert_eq!(stat(&t, 3).links, 1);
     assert!(t.valid());
-    let listing = t.query(Request::List(ROOT));
+    let listing = t.query(list(ROOT, None));
     assert!(listing.is_ok());
     assert!(rpc::encode(&listing).unwrap().len() <= rpc::MAX_FRAME);
     t.apply(unlink(ROOT, name(0).as_bytes()), 5).unwrap();

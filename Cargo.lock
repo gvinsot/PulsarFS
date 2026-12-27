@@ -460,6 +460,7 @@ dependencies = [
  "fuser",
  "libc",
  "postcard",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",

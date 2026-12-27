@@ -27,7 +27,7 @@ fn dangling_link_preserves_target_bytes_and_rejects_file_io() {
     let a = stat(&t, 2);
     assert_eq!((a.kind, a.mode, a.links), (Kind::Symlink, 0o777, 1));
     assert_eq!((a.size, a.blocks), (target.len() as u64, 0));
-    let Reply::Entries(entries) = t.query(Request::List(ROOT)).unwrap() else {
+    let Reply::Entries(entries, false) = t.query(list(ROOT, None)).unwrap() else {
         panic!("expected directory entries")
     };
     assert_eq!(entries[2], (b"s".to_vec(), 2, Kind::Symlink));
@@ -36,7 +36,7 @@ fn dangling_link_preserves_target_bytes_and_rejects_file_io() {
     assert_eq!(resolve(&t, b"s", true), Err(libc::ENOENT));
     assert_eq!(resolve(&t, b"s", false), Ok(2));
     assert_eq!(t.query(read(0)).unwrap_err(), libc::ELOOP);
-    let before = rpc::encode(&t).unwrap();
+    let before = bytes(&t);
     for change in [write(None, b"x"), truncate(0), punch(0, 1)] {
         assert_eq!(t.apply(change, 2).unwrap_err(), libc::ELOOP);
     }
@@ -47,7 +47,7 @@ fn dangling_link_preserves_target_bytes_and_rejects_file_io() {
         mtime: Some(3),
     };
     assert_eq!(t.apply(chmod, 3).unwrap_err(), libc::EOPNOTSUPP);
-    assert_eq!(rpc::encode(&t).unwrap(), before);
+    assert_eq!(bytes(&t), before);
     t.apply(create(ROOT, b"dir", true), 4).unwrap();
     t.apply(create(3, b"\xff", false), 5).unwrap();
     assert_eq!(resolve(&t, b"s", true), Ok(4));
@@ -61,7 +61,7 @@ fn target_validation_and_logical_quota_are_atomic() {
     let mut t = Tree::new();
     t.apply(create(ROOT, b"f", false), 1).unwrap();
     t.apply(truncate(CAPACITY - 1), 2).unwrap();
-    let before = rpc::encode(&t).unwrap();
+    let before = bytes(&t);
     for (change, errno) in [
         (symlink(ROOT, b"s", b""), libc::ENOENT),
         (symlink(ROOT, b"s", b"x\0y"), libc::EINVAL),
@@ -71,7 +71,7 @@ fn target_validation_and_logical_quota_are_atomic() {
         (symlink(2, b"s", b"f"), libc::ENOTDIR),
     ] {
         assert_eq!(t.apply(change, 3).unwrap_err(), errno);
-        assert_eq!(rpc::encode(&t).unwrap(), before);
+        assert_eq!(bytes(&t), before);
     }
     t.apply(symlink(ROOT, b"s", b"f"), 4).unwrap();
     assert!(matches!(

@@ -11,6 +11,7 @@ blake3 = "1.8"
 fuser = "0.23"
 libc = "0.2"
 postcard = { version = "1.2", default-features = false, features = ["use-std"] }
+rustix = { version = "1.1", features = ["fs"] }
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
 tokio = { version = "1.55", features = ["macros", "net", "rt", "signal", "sync"] }

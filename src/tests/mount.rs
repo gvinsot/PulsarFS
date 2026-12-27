@@ -12,6 +12,10 @@ use std::time::{Duration, Instant};
 
 const GETATTR: u32 = 3;
 const UNLINK: u32 = 10;
+const STATFS: u32 = 17;
+const OPENDIR: u32 = 27;
+const READDIR: u32 = 28;
+const RELEASEDIR: u32 = 29;
 const OPEN: u32 = 14;
 const READ: u32 = 15;
 const RELEASE: u32 = 18;
@@ -109,6 +113,30 @@ impl Kernel {
         self.call(UNLINK, ROOT, format!("{name}\0").as_bytes())
             .unwrap();
     }
+
+    /// Total and free blocks, total and free inodes.
+    fn statfs(&self, ino: u64) -> [u64; 4] {
+        let reply = self.call(STATFS, ino, &[]).unwrap();
+        [0, 8, 24, 32].map(|at| id(&reply[at..]))
+    }
+
+    /// Names and the offset after each of them.
+    fn readdir(&self, ino: u64, handle: u64, offset: u64) -> Result<Vec<(Vec<u8>, u64)>, i32> {
+        let mut body = vec![0; 40];
+        body[..8].copy_from_slice(&handle.to_ne_bytes());
+        body[8..16].copy_from_slice(&offset.to_ne_bytes());
+        body[16..20].copy_from_slice(&4096u32.to_ne_bytes());
+        let reply = self.call(READDIR, ino, &body)?;
+        let mut names = Vec::new();
+        let mut at = 0;
+        while at < reply.len() {
+            let len = u32::from_ne_bytes(reply[at + 16..at + 20].try_into().unwrap()) as usize;
+            let name = reply[at + 24..at + 24 + len].to_vec();
+            names.push((name, id(&reply[at + 8..])));
+            at += (24 + len).next_multiple_of(8);
+        }
+        Ok(names)
+    }
 }
 
 impl Drop for Kernel {
@@ -125,10 +153,8 @@ fn usage(api: &Path) -> (u64, u64) {
     (bytes, inodes)
 }
 
-#[test]
-fn file_deleted_on_one_mount_is_freed_after_the_last_release_on_the_other() {
-    let tmp = tempdir().unwrap();
-    let dir = tmp.path();
+/// Services on threads that end with the test process.
+fn pair(dir: &Path) -> std::path::PathBuf {
     let socket = dir.join("replica.sock");
     let peer = UnixListener::bind(&socket).unwrap();
     let mut copy = Volume::open(&dir.join("b"), "test", "replica").unwrap();
@@ -142,7 +168,14 @@ fn file_deleted_on_one_mount_is_freed_after_the_last_release_on_the_other() {
     let volume = Volume::open(&dir.join("a"), "test", "primary").unwrap();
     let primary = Primary::new(volume, &socket).unwrap();
     thread::spawn(move || primary.run(listener));
+    api
+}
 
+#[test]
+fn file_deleted_on_one_mount_is_freed_after_the_last_release_on_the_other() {
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path();
+    let api = pair(dir);
     let a = Kernel::mount(&api);
     let b = Kernel::mount(&api);
     for _ in 0..2 {
@@ -198,4 +231,67 @@ fn file_deleted_on_one_mount_is_freed_after_the_last_release_on_the_other() {
         assert!(start.elapsed() < Duration::from_secs(5));
         thread::sleep(Duration::from_millis(10));
     }
+}
+
+#[test]
+fn each_volume_reports_its_own_space_and_lists_all_names_on_both_mounts() {
+    let tmp = tempdir().unwrap();
+    let api = pair(tmp.path());
+    let call = |change| rpc::call(&api, Request::Change(change)).unwrap();
+    for (name, bytes, inodes) in [(b"v1", 100 * BLOCK_SIZE, 500), (b"v2", 9 * BLOCK_SIZE, 10)] {
+        call(Change::Volume {
+            entry: entry(ROOT, name),
+            mode: 0o700,
+            limits: crate::fs::Limits { bytes, inodes },
+        });
+    }
+    let name = |i| format!("{i:0100}").into_bytes();
+    for i in 0..300 {
+        call(create(2, &name(i), false)); // Inode 4 is the first file.
+    }
+    call(Change::Write {
+        ino: 4,
+        offset: None,
+        data: vec![1; BLOCK_SIZE as usize + 1],
+    });
+
+    let kernels = [Kernel::mount(&api), Kernel::mount(&api)];
+    for kernel in &kernels {
+        // Any inode answers for the volume that contains it.
+        assert_eq!(kernel.statfs(2), [100, 98, 500, 199]);
+        assert_eq!(kernel.statfs(4), [100, 98, 500, 199]);
+        assert_eq!(kernel.statfs(3), [9, 9, 10, 9]);
+        assert_eq!(kernel.statfs(ROOT), [16384, 16384, 4096, 4095]);
+        assert_eq!(kernel.call(STATFS, 999, &[]), Err(libc::ENOENT));
+    }
+
+    // Delete each name from B as soon as A returns it, like `rm -r`.
+    let [a, b] = &kernels;
+    let handle = id(&a.call(OPENDIR, 2, &[0; 8]).unwrap());
+    let mut offset = 0;
+    let mut names = Vec::new();
+    loop {
+        let page = a.readdir(2, handle, offset).unwrap();
+        let Some(&(_, last)) = page.last() else { break };
+        offset = last;
+        for (name, _) in page {
+            if !name.starts_with(b".") {
+                b.call(UNLINK, 2, &[&name[..], b"\0"].concat()).unwrap();
+                names.push(name);
+            }
+        }
+    }
+    assert!(names.into_iter().eq((0..300).map(name)));
+    // Rewinding shows the current contents, and closing drops the listing.
+    let left: Vec<_> = a
+        .readdir(2, handle, 0)
+        .unwrap()
+        .into_iter()
+        .map(|e| e.0)
+        .collect();
+    assert_eq!(left, [b".".to_vec(), b"..".to_vec()]);
+    let mut body = [0; 24];
+    body[..8].copy_from_slice(&handle.to_ne_bytes());
+    a.call(RELEASEDIR, 2, &body).unwrap();
+    assert_eq!(a.readdir(2, handle, 0), Err(libc::EBADF));
 }

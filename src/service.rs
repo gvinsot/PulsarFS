@@ -1,12 +1,13 @@
-use crate::fs::{Attr, Change, Entry, MAX_IO, ROOT, Reply, Request, Seek};
-use crate::journal::{Head, MAX_CHECKPOINT, Volume};
+use crate::fs::{Attr, Change, Entry, Limits, MAX_IO, ROOT, Reply, Request, Seek};
+use crate::journal::{Head, Volume};
 use crate::lease::{Action, Leases, Session, Token};
 use crate::rpc::{
-    MAINTENANCE_TIMEOUT, MAX_FRAME, call, configure, decode, encode, invalid, receive, send,
+    MAINTENANCE_TIMEOUT, MAX_FRAME, PEER_TIMEOUT, call, configure, decode, encode, invalid,
+    receive, send,
 };
 use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::num::NonZeroU64;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::FileTypeExt;
@@ -25,7 +26,10 @@ pulsarfs primary DIR PAIR REPLICA_SOCKET
 pulsarfs reclaim DIR PAIR REPLICA_SOCKET  (offline: ignores open files, unmount all clients first)
 pulsarfs mount API_SOCKET MOUNTPOINT
 pulsarfs docker API_SOCKET MOUNTPOINT [PLUGIN_SOCKET]
-pulsarfs (sync|quota|history) API_SOCKET
+pulsarfs (sync|history) API_SOCKET
+pulsarfs quota API_SOCKET [PATH]
+pulsarfs volume API_SOCKET NEW [SIZE INODES]  (creates a directory with its own limits)
+pulsarfs limit API_SOCKET VOLUME SIZE INODES
 pulsarfs compact API_SOCKET [--keep-digests COUNT]  (permanently drops older digests if set)
 pulsarfs (create|mkdir|ls|cat|rm|rmdir) API_SOCKET PATH
 pulsarfs stat API_SOCKET PATH [ino|links]
@@ -33,11 +37,12 @@ pulsarfs ln API_SOCKET EXISTING NEW
 pulsarfs symlink API_SOCKET TARGET NEW
 pulsarfs readlink API_SOCKET PATH
 pulsarfs write API_SOCKET PATH OFFSET TEXT
-pulsarfs append API_SOCKET PATH TEXT
+pulsarfs append API_SOCKET PATH [TEXT]  (default: standard input)
 pulsarfs truncate API_SOCKET PATH SIZE
 pulsarfs punch API_SOCKET PATH OFFSET LENGTH
 pulsarfs seek API_SOCKET PATH OFFSET (data|hole)
-pulsarfs mv API_SOCKET FROM TO";
+pulsarfs mv API_SOCKET FROM TO
+SIZE is in bytes or ends in K, M, G or T (powers of 1024).";
 
 pub fn timestamp(time: SystemTime) -> io::Result<u64> {
     let duration = time
@@ -51,18 +56,26 @@ pub fn timestamp(time: SystemTime) -> io::Result<u64> {
 const COMPACT: u8 = b'C';
 const INSTALL: &[u8] = b"I";
 
-fn receive_image(peer: &UnixStream) -> io::Result<Vec<u8>> {
-    let mut image = Vec::new();
-    loop {
-        let chunk = receive(peer)?;
-        if chunk.is_empty() {
-            return Ok(image);
+/// An image arrives in bounded frames, ended by an empty one.
+struct Frames<'a> {
+    peer: &'a UnixStream,
+    chunk: io::Cursor<Vec<u8>>,
+    done: bool,
+}
+
+impl Read for Frames<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        if !self.done && self.chunk.position() == self.chunk.get_ref().len() as u64 {
+            self.chunk = io::Cursor::new(receive(self.peer)?);
+            self.done = self.chunk.get_ref().is_empty();
         }
-        if chunk.len() > MAX_CHECKPOINT - image.len() {
-            return Err(invalid("oversized checkpoint transfer"));
-        }
-        image.extend_from_slice(&chunk);
+        self.chunk.read(buffer)
     }
+}
+
+/// Time to rewrite a checkpoint, assuming at least 8 MiB/s of disk throughput.
+fn maintenance_timeout(volume: &Volume) -> u64 {
+    MAINTENANCE_TIMEOUT + volume.bytes() / (8 * 1024 * 1024)
 }
 
 pub(crate) fn replica(volume: &mut Volume, peer: &UnixStream) -> io::Result<()> {
@@ -72,7 +85,11 @@ pub(crate) fn replica(volume: &mut Volume, peer: &UnixStream) -> io::Result<()> 
         match bytes.as_slice() {
             [] => return Ok(()),
             [COMPACT, limit @ ..] if bytes.len() < 32 => volume.compact(decode(limit)?)?,
-            INSTALL => volume.install(&receive_image(peer)?)?,
+            INSTALL => volume.install(Frames {
+                peer,
+                chunk: io::Cursor::default(),
+                done: false,
+            })?,
             _ => {
                 volume.append(&bytes)?;
             }
@@ -92,22 +109,31 @@ fn replicate(volume: &Volume, peer: &UnixStream, seq: u64, bytes: &[u8]) -> io::
 
 fn reconnect(volume: &Volume, path: &Path) -> io::Result<UnixStream> {
     let peer = UnixStream::connect(path)?;
+    // An idle replica answers at once. Do not wait longer for a lost host.
     configure(&peer, 5)?;
     let head: Head = decode(&receive(&peer)?)?;
     volume.check_prefix(&head)?;
+    configure(&peer, PEER_TIMEOUT)?;
     let mut synced = head.seq;
     if synced < volume.base() {
         // The missing prefix no longer exists as individual records. Send
         // the checkpoint in bounded frames and require its durable ACK first.
-        let image = volume.image()?;
-        configure(&peer, MAINTENANCE_TIMEOUT)?;
+        let mut image = volume.image()?;
+        configure(&peer, maintenance_timeout(volume))?;
         send(&peer, INSTALL)?;
-        for chunk in image.chunks(MAX_FRAME) {
-            send(&peer, chunk)?;
+        let mut chunk = vec![0; MAX_FRAME];
+        loop {
+            // The read that reports the end of the file also verifies the
+            // image. On an error the replica never gets the final frame.
+            let len = image.read(&mut chunk)?;
+            if len == 0 {
+                break;
+            }
+            send(&peer, &chunk[..len])?;
         }
         synced = volume.base();
         replicate(volume, &peer, synced, &[])?;
-        configure(&peer, 5)?;
+        configure(&peer, PEER_TIMEOUT)?;
     }
     for previous in synced..volume.head()?.seq {
         let seq = previous + 1;
@@ -139,7 +165,7 @@ pub(crate) fn execute(volume: &mut Volume, path: &Path, request: Request) -> io:
             // A delayed cleanup must never match another mount, even if an
             // operator reuses the same socket path for a different volume.
             let mut id = [0; 16];
-            std::io::Read::read_exact(&mut std::fs::File::open("/dev/urandom")?, &mut id)?;
+            std::fs::File::open("/dev/urandom")?.read_exact(&mut id)?;
             Request::Change(Change::OpenLocks(u128::from_ne_bytes(id)))
         }
         other => other,
@@ -148,7 +174,7 @@ pub(crate) fn execute(volume: &mut Volume, path: &Path, request: Request) -> io:
         Request::Compact(keep) => {
             // Both services already have the same head. Compact independently
             // so the common case only transfers the command and acknowledgment.
-            configure(&peer, MAINTENANCE_TIMEOUT)?;
+            configure(&peer, maintenance_timeout(volume))?;
             let command = encode(&(COMPACT, keep))?;
             replicate(volume, &peer, volume.head()?.seq, &command).map_err(disconnected)?;
             // Local cleanup can outlast the replica's idle connection timeout.
@@ -157,7 +183,7 @@ pub(crate) fn execute(volume: &mut Volume, path: &Path, request: Request) -> io:
         }
         Request::Change(change) => {
             let bytes = volume.prepare(change, timestamp(SystemTime::now())?)?;
-            volume.append(&bytes).and_then(|reply| {
+            volume.append_unconfirmed(&bytes).and_then(|reply| {
                 replicate(volume, &peer, volume.head()?.seq, &bytes).map_err(disconnected)?;
                 volume.confirm()?;
                 Ok(reply)
@@ -296,9 +322,17 @@ impl Primary {
             .unlinked()
             .filter(|&ino| self.leases.unused(ino))
             .collect();
-        if !inodes.is_empty()
-            && let Err(e) = self.execute(Request::Change(Change::Purge { inodes }))
-        {
+        if inodes.is_empty() {
+            return;
+        }
+        // An uncertain change can already include these inodes. Resolve it
+        // first and look again before the next request.
+        let request = if self.volume.is_behind() {
+            Request::Sync
+        } else {
+            Request::Change(Change::Purge { inodes })
+        };
+        if let Err(e) = self.execute(request) {
             eprintln!("primary: reclamation postponed: {e}");
             self.reclaim_at = self.leases.now() + OUTAGE_RETRY;
         }
@@ -364,7 +398,10 @@ fn serve(dir: &Path, pair: &str, peer: Option<&Path>) -> io::Result<()> {
     }
     for incoming in listener.incoming() {
         let stream = incoming?;
-        if let Err(e) = configure(&stream, 5).and_then(|()| replica(&mut volume, &stream)) {
+        // The primary first synchronizes its own copy of each record.
+        if let Err(e) =
+            configure(&stream, PEER_TIMEOUT).and_then(|()| replica(&mut volume, &stream))
+        {
             eprintln!("{role}: {e}");
         }
         volume.head()?;
@@ -404,6 +441,31 @@ fn text(input: &OsStr) -> io::Result<&str> {
 
 fn number(input: &OsStr) -> io::Result<u64> {
     text(input)?.parse().map_err(invalid)
+}
+
+/// A byte count, optionally with a binary suffix.
+pub fn size(input: &str) -> io::Result<u64> {
+    let (digits, shift) = match input.as_bytes().last().map(u8::to_ascii_uppercase) {
+        Some(b'K') => (&input[..input.len() - 1], 10),
+        Some(b'M') => (&input[..input.len() - 1], 20),
+        Some(b'G') => (&input[..input.len() - 1], 30),
+        Some(b'T') => (&input[..input.len() - 1], 40),
+        _ => (input, 0),
+    };
+    digits
+        .parse::<u64>()
+        .map_err(invalid)?
+        .checked_mul(1 << shift)
+        .ok_or_else(|| invalid("size too large"))
+}
+
+fn limits(bytes: &OsStr, inodes: &OsStr) -> io::Result<Limits> {
+    let limits = Limits {
+        bytes: size(text(bytes)?)?,
+        inodes: number(inodes)?,
+    };
+    limits.check().map_err(io::Error::from_raw_os_error)?;
+    Ok(limits)
 }
 
 fn lookup_path(socket: &Path, path: &[u8], follow: bool) -> io::Result<Attr> {
@@ -451,6 +513,43 @@ fn cat(socket: &Path, ino: u64) -> io::Result<()> {
             return Ok(());
         }
         offset += bytes.len() as u64;
+    }
+}
+
+/// Append standard input in the order of arrival, one full record at a time.
+fn append(socket: &Path, ino: u64) -> io::Result<()> {
+    let mut input = io::stdin().lock();
+    loop {
+        let mut data = Vec::new();
+        input.by_ref().take(MAX_IO as u64).read_to_end(&mut data)?;
+        if data.is_empty() {
+            return Ok(());
+        }
+        let change = Change::Write {
+            ino,
+            offset: None,
+            data,
+        };
+        call(socket, Request::Change(change))?;
+    }
+}
+
+fn list(socket: &Path, ino: u64) -> io::Result<()> {
+    let mut out = io::stdout().lock();
+    let mut after = None;
+    loop {
+        let skip = if after.is_none() { 2 } else { 0 };
+        let Reply::Entries(entries, more) = call(socket, Request::List { ino, after })? else {
+            return Err(invalid("expected entries"));
+        };
+        for (name, _, _) in &entries[skip..] {
+            out.write_all(name)?;
+            out.write_all(b"\n")?;
+        }
+        if !more {
+            return Ok(());
+        }
+        after = entries.into_iter().last().map(|(name, _, _)| name);
     }
 }
 
@@ -508,6 +607,24 @@ pub fn run(args: Vec<OsString>) -> io::Result<()> {
                 "bytes={bytes} inodes={inodes} unlinked_bytes={unlinked_bytes} unlinked_inodes={unlinked_inodes}"
             );
         }
+        ("quota", [path]) => {
+            let ino = resolve(socket, path.as_bytes())?;
+            let Reply::Volume {
+                limits,
+                bytes,
+                inodes,
+                ..
+            } = call(socket, Request::Volume(ino))?
+            else {
+                return Err(invalid("expected quota"));
+            };
+            return writeln!(
+                io::stdout(),
+                "bytes={bytes} inodes={inodes} max_bytes={} max_inodes={}",
+                limits.bytes,
+                limits.inodes
+            );
+        }
         ("compact", []) => return call(socket, Request::Compact(None)).map(|_| ()),
         ("compact", [flag, count]) if flag == "--keep-digests" => {
             let keep = NonZeroU64::new(number(count)?)
@@ -550,17 +667,23 @@ pub fn run(args: Vec<OsString>) -> io::Result<()> {
             return writeln!(io::stdout(), "{position}");
         }
         ("ls", [path]) => {
-            let request = Request::List(resolve(socket, path.as_bytes())?);
-            let Reply::Entries(entries) = call(socket, request)? else {
-                return Err(invalid("expected entries"));
-            };
-            let mut out = io::stdout().lock();
-            for (name, _, _) in entries.into_iter().skip(2) {
-                out.write_all(&name)?;
-                out.write_all(b"\n")?;
-            }
-            return Ok(());
+            return list(socket, resolve(socket, path.as_bytes())?);
         }
+        ("append", [path]) => return append(socket, resolve(socket, path.as_bytes())?),
+        ("volume", [path]) => Change::Volume {
+            entry: entry(socket, path)?,
+            mode: 0o700,
+            limits: Limits::default(),
+        },
+        ("volume", [path, bytes, inodes]) => Change::Volume {
+            entry: entry(socket, path)?,
+            mode: 0o700,
+            limits: limits(bytes, inodes)?,
+        },
+        ("limit", [path, bytes, inodes]) => Change::Limit {
+            ino: resolve(socket, path.as_bytes())?,
+            limits: limits(bytes, inodes)?,
+        },
         ("mkdir" | "create", [path]) => Change::Create {
             entry: entry(socket, path)?,
             dir: cmd == "mkdir",

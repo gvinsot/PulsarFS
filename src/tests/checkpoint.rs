@@ -10,7 +10,7 @@ fn first_symlink_upgrades_only_the_checkpoint_that_contains_it() {
     let mut v = open().unwrap();
     commit(&mut v, create(ROOT, b"f", false));
     v.compact(None).unwrap();
-    let old = v.image().unwrap();
+    let old = image(&v);
     assert!(
         fs::read(&marker)
             .unwrap()
@@ -26,10 +26,10 @@ fn first_symlink_upgrades_only_the_checkpoint_that_contains_it() {
     drop(v);
 
     let mut v = open().unwrap();
-    assert_eq!(v.image().unwrap(), old);
+    assert_eq!(image(&v), old);
     assert_eq!(data(v.query(Request::Readlink(3)).unwrap()), b"./\xff");
     v.compact(None).unwrap();
-    let image = v.image().unwrap();
+    let image = image(&v);
     assert!(
         fs::read(&marker)
             .unwrap()
@@ -78,7 +78,7 @@ fn checkpoint_preserves_open_inodes_sparse_blocks_metadata_and_quota() {
     );
     let head = v.head().unwrap();
     v.compact(None).unwrap();
-    assert!(v.image().unwrap().len() < 2 * BLOCK_SIZE as usize);
+    assert!(image(&v).len() < 2 * BLOCK_SIZE as usize);
     drop(v);
     let mut v = open();
     assert_eq!(v.head().unwrap(), head);
@@ -176,12 +176,12 @@ fn checkpoint_rejects_corruption_and_cannot_replace_a_divergent_prefix() {
     commit(&mut a, create(ROOT, b"a", false));
     commit(&mut a, write(None, b"data"));
     a.compact(None).unwrap();
-    let mut image = a.image().unwrap();
+    let mut image = image(&a);
     assert!(b.install(&image[..image.len() - 1]).is_err());
     commit(&mut b, create(ROOT, b"b", false));
     let before = b.head().unwrap();
     assert!(a.check_prefix(&before).is_err());
-    assert!(b.install(&image).is_err());
+    assert!(b.install(image.as_slice()).is_err());
     assert_eq!(b.head().unwrap(), before);
     assert!(b.record(1).is_ok());
 
@@ -192,7 +192,7 @@ fn checkpoint_rejects_corruption_and_cannot_replace_a_divergent_prefix() {
         [b"PulsarFS/2 test primary\n".as_slice(), &image].concat(),
     )
     .unwrap();
-    assert!(a.image().is_err());
+    assert!(std::io::copy(&mut a.image().unwrap(), &mut std::io::sink()).is_err());
     drop(a);
     assert!(open().is_err());
     fs::write(&marker, b"PulsarFS/2 test primary\n").unwrap();
@@ -213,7 +213,7 @@ fn replica_installs_a_multi_frame_checkpoint_then_replays_the_suffix() {
         commit(&mut a, write(None, &vec![byte; MAX_IO]));
     }
     a.compact(None).unwrap();
-    assert!(a.image().unwrap().len() > rpc::MAX_FRAME);
+    assert!(image(&a).len() > rpc::MAX_FRAME);
     commit(&mut a, write(None, b"tail"));
     let socket = tmp.path().join("replica.sock");
     let listener = UnixListener::bind(&socket).unwrap();
@@ -225,7 +225,7 @@ fn replica_installs_a_multi_frame_checkpoint_then_replays_the_suffix() {
     peer.join().unwrap();
     let b = open();
     assert_eq!(a.head().unwrap(), b.head().unwrap());
-    assert_eq!(a.image().unwrap(), b.image().unwrap());
+    assert_eq!(image(&a), image(&b));
     assert_eq!(a.record(4).unwrap(), b.record(4).unwrap());
     assert_eq!(data(b.query(read(MAX_IO as u64)).unwrap()), vec![2; MAX_IO]);
     assert_eq!(data(b.query(read(2 * MAX_IO as u64)).unwrap()), b"tail");
@@ -248,7 +248,7 @@ fn interrupted_checkpoint_transfer_keeps_the_old_replica() {
     });
     rpc::receive(&client).unwrap();
     rpc::send(&client, b"I").unwrap();
-    rpc::send(&client, &a.image().unwrap()).unwrap();
+    rpc::send(&client, &image(&a)).unwrap();
     drop(client); // Even a complete image needs an explicit end frame.
     peer.join().unwrap();
     let b = open();
@@ -291,7 +291,7 @@ fn retry_compact(keep: Option<NonZeroU64>) {
     service::execute(&mut a, &socket, Request::Compact(keep)).unwrap();
     let b = peer.join().unwrap();
     assert_eq!(a.head().unwrap(), b.head().unwrap());
-    assert_eq!(a.image().unwrap(), b.image().unwrap());
+    assert_eq!(image(&a), image(&b));
 }
 
 #[test]
@@ -307,32 +307,32 @@ fn limited_checkpoint_requires_a_matching_retained_prefix_or_an_empty_replica() 
     b.append(&a.record(1).unwrap()).unwrap();
     let before = b.head().unwrap();
     a.compact(NonZeroU64::new(2)).unwrap();
-    let image = a.image().unwrap();
+    let image = image(&a);
 
     // Both endpoints must refuse an unprovable prefix, even if it is genuine.
     assert!(a.check_prefix(&before).is_err());
-    assert!(b.install(&image).is_err());
+    assert!(b.install(image.as_slice()).is_err());
     assert_eq!(b.head().unwrap(), before);
     assert!(b.record(1).is_ok());
     b.append(&second).unwrap();
     b.compact(NonZeroU64::new(1)).unwrap();
     a.check_prefix(&b.head().unwrap()).unwrap();
-    b.install(&image).unwrap();
+    b.install(image.as_slice()).unwrap();
     assert_eq!(b.head().unwrap(), a.head().unwrap());
-    assert!(b.install(&image).is_err(), "same sequence");
+    assert!(b.install(image.as_slice()).is_err(), "same sequence");
 
     let mut other = replica("other", "test");
     commit(&mut other, create(ROOT, b"f", false));
     commit(&mut other, write(None, b"different"));
     assert!(a.check_prefix(&other.head().unwrap()).is_err());
-    assert!(other.install(&image).is_err());
+    assert!(other.install(image.as_slice()).is_err());
     assert_eq!(data(other.query(read(0)).unwrap()), b"different");
     let mut foreign = replica("foreign", "other");
     assert!(a.check_prefix(&foreign.head().unwrap()).is_err());
-    assert!(foreign.install(&image).is_err());
+    assert!(foreign.install(image.as_slice()).is_err());
     let mut fresh = replica("fresh", "test");
     a.check_prefix(&fresh.head().unwrap()).unwrap();
-    fresh.install(&image).unwrap();
+    fresh.install(image.as_slice()).unwrap();
     assert_eq!(data(fresh.query(read(0)).unwrap()), b"onetwo");
 }
 

@@ -27,3 +27,6 @@ services:
 volumes:
   shared:
     driver: pulsarfs
+    driver_opts:
+      size: 1G
+      inodes: "10000"

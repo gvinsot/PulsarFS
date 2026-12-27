@@ -6,17 +6,54 @@ mod mount;
 mod outage;
 mod reclaim;
 mod symlinks;
+mod volumes;
 
 use crate::fs::{
-    Attr, BLOCK_SIZE, CAPACITY, Change, Entry, MAX_IO, ROOT, Reply, Request, Seek, Tree,
+    Attr, BLOCK_SIZE, CAPACITY, Change, Entry, MAX_IO, ROOT, Reply, Request, Seek, Store, Tree,
 };
 use crate::journal::Volume;
 use crate::{rpc, service};
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::thread;
 use tempfile::tempdir;
+
+/// An empty block store in a temporary directory, which it removes itself.
+fn store() -> Store {
+    let dir = tempdir().unwrap().keep();
+    fs::remove_dir(&dir).unwrap();
+    Store::create(&dir).unwrap()
+}
+
+impl Tree {
+    pub fn new() -> Self {
+        Self::with_store(store())
+    }
+
+    /// Make a change final at once, like the replica does.
+    fn apply(&mut self, change: Change, now: u64) -> Result<Reply, i32> {
+        let reply = self.stage(change, now)?;
+        self.settle().unwrap();
+        Ok(reply)
+    }
+}
+
+fn bytes(t: &Tree) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    t.save(&mut bytes, true).unwrap();
+    bytes
+}
+
+fn image(v: &Volume) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    v.image().unwrap().read_to_end(&mut bytes).unwrap();
+    bytes
+}
+
+fn list(ino: u64, after: Option<Vec<u8>>) -> Request {
+    Request::List { ino, after }
+}
 
 fn entry(parent: u64, name: &[u8]) -> Entry {
     Entry {
@@ -385,7 +422,8 @@ fn missing_and_lost_ack_recover_without_duplicate_append() {
 #[test]
 fn framing_rejects_oversize_bad_version_and_trailing_bytes() {
     for header in [
-        b"PFS8\xff\xff\xff\xff",
+        b"PFS9\xff\xff\xff\xff",
+        b"PFS8\0\0\0\0",
         b"PFS7\0\0\0\0",
         b"PFS6\0\0\0\0",
         b"PFS5\0\0\0\0",
