@@ -7,6 +7,7 @@ use blocks::Blocks;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::num::NonZeroU64;
+use std::sync::Arc;
 
 pub const ROOT: u64 = 1;
 pub const MAX_IO: usize = 1024 * 1024;
@@ -144,14 +145,14 @@ pub enum Reply {
 
 // Postcard encodes the first two tags as 0 and 1, exactly like the old
 // directory flag. Keep the target inline and out of directory listings.
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 enum NodeKind {
     File,
     Directory,
     Symlink(Vec<u8>),
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Node {
     ino: u64,
     kind: NodeKind,
@@ -236,9 +237,11 @@ impl Node {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+/// A clone is a cheap snapshot: it shares all inodes and blocks until
+/// one of the two trees changes them.
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Tree {
-    nodes: BTreeMap<u64, Node>,
+    nodes: BTreeMap<u64, Arc<Node>>,
     bytes: u64,
     // Preserve the allocator high-water mark even if the newest file is
     // reclaimed. Checkpoints store this separately to keep the v2/v3 layout.
@@ -249,7 +252,10 @@ pub struct Tree {
 impl Tree {
     pub fn new() -> Self {
         Self {
-            nodes: BTreeMap::from([(ROOT, Node::new(ROOT, ROOT, NodeKind::Directory, 0o700, 0))]),
+            nodes: BTreeMap::from([(
+                ROOT,
+                Arc::new(Node::new(ROOT, ROOT, NodeKind::Directory, 0o700, 0)),
+            )]),
             bytes: 0,
             retired: 0,
         }
@@ -301,8 +307,8 @@ impl Tree {
             }
             // A surviving hard link's last attachment may have been in a
             // directory that is itself being reclaimed.
-            if !node.is_dir() {
-                node.parent = ROOT;
+            if !node.is_dir() && node.parent != ROOT {
+                Arc::make_mut(node).parent = ROOT;
             }
             true
         });
@@ -369,7 +375,7 @@ impl Tree {
                 || node.ino != ino
                 || node.mode > 0o777
                 || (ino == ROOT && node.parent != ROOT)
-                || !self.nodes.get(&node.parent).is_some_and(Node::is_dir)
+                || !self.nodes.get(&node.parent).is_some_and(|n| n.is_dir())
                 || (node.is_dir() && (node.links != 0) != names.contains_key(&ino))
                 || (!node.is_dir() && node.links != names.get(&ino).copied().unwrap_or(0))
                 || ((!node.is_dir() || node.links == 0) && !node.children.is_empty())
@@ -384,7 +390,7 @@ impl Tree {
     }
 
     fn node(&self, ino: u64) -> Result<&Node> {
-        self.nodes.get(&ino).ok_or(libc::ENOENT)
+        self.nodes.get(&ino).map(Arc::as_ref).ok_or(libc::ENOENT)
     }
 
     fn file(&self, ino: u64) -> Result<&Node> {
@@ -466,7 +472,11 @@ impl Tree {
     }
 
     fn resize(&mut self, ino: u64, size: u64, now: u64) -> Result<()> {
-        let n = self.nodes.get_mut(&ino).ok_or(libc::ENOENT)?;
+        let n = self
+            .nodes
+            .get_mut(&ino)
+            .map(Arc::make_mut)
+            .ok_or(libc::ENOENT)?;
         n.check_file()?;
         if size > CAPACITY {
             return Err(libc::EFBIG);
@@ -485,24 +495,32 @@ impl Tree {
     }
 
     fn attach(&mut self, entry: Entry, ino: u64, now: u64) {
-        let n = self.nodes.get_mut(&ino).unwrap();
+        let n = self.nodes.get_mut(&ino).map(Arc::make_mut).unwrap();
         n.parent = entry.parent;
         let dir = n.is_dir();
-        let parent = self.nodes.get_mut(&entry.parent).unwrap();
+        let parent = self
+            .nodes
+            .get_mut(&entry.parent)
+            .map(Arc::make_mut)
+            .unwrap();
         parent.children.insert(entry.name, ino);
         parent.links += u32::from(dir);
         parent.mtime = now;
     }
 
     fn detach(&mut self, entry: &Entry, dir: bool, now: u64) {
-        let parent = self.nodes.get_mut(&entry.parent).unwrap();
+        let parent = self
+            .nodes
+            .get_mut(&entry.parent)
+            .map(Arc::make_mut)
+            .unwrap();
         parent.children.remove(&entry.name);
         parent.links -= u32::from(dir);
         parent.mtime = now;
     }
 
     fn remove(&mut self, entry: &Entry, ino: u64, dir: bool, now: u64) -> Result<()> {
-        let n = self.nodes.get_mut(&ino).unwrap();
+        let n = self.nodes.get_mut(&ino).map(Arc::make_mut).unwrap();
         if dir != n.is_dir() {
             return Err(if dir { libc::ENOTDIR } else { libc::EISDIR });
         }
@@ -527,7 +545,7 @@ impl Tree {
             return Err(libc::ENOSPC);
         }
         self.bytes += node.size;
-        self.nodes.insert(ino, node);
+        self.nodes.insert(ino, Arc::new(node));
         self.attach(entry, ino, now);
         Ok(Reply::Attr(self.nodes[&ino].attr()))
     }
@@ -566,7 +584,7 @@ impl Tree {
                 if self.extra_links() >= EXTRA_LINKS {
                     return Err(libc::ENOSPC);
                 }
-                self.nodes.get_mut(&ino).unwrap().links += 1;
+                self.nodes.get_mut(&ino).map(Arc::make_mut).unwrap().links += 1;
                 self.attach(entry, ino, now);
                 Ok(Reply::Attr(self.nodes[&ino].attr()))
             }
@@ -582,7 +600,12 @@ impl Tree {
                 let start = offset.unwrap_or(n.size);
                 let end = start.checked_add(data.len() as u64).ok_or(libc::EFBIG)?;
                 self.resize(ino, end.max(n.size), now)?;
-                self.nodes.get_mut(&ino).unwrap().data.write(start, &data);
+                self.nodes
+                    .get_mut(&ino)
+                    .map(Arc::make_mut)
+                    .unwrap()
+                    .data
+                    .write(start, &data);
                 Ok(Reply::Done)
             }
             Change::Punch {
@@ -590,7 +613,11 @@ impl Tree {
                 offset,
                 length,
             } => {
-                let n = self.nodes.get_mut(&ino).ok_or(libc::ENOENT)?;
+                let n = self
+                    .nodes
+                    .get_mut(&ino)
+                    .map(Arc::make_mut)
+                    .ok_or(libc::ENOENT)?;
                 n.check_file()?;
                 if length == 0 {
                     return Err(libc::EINVAL);
@@ -614,7 +641,11 @@ impl Tree {
                 if let Some(size) = size {
                     self.resize(ino, size, now)?;
                 }
-                let n = self.nodes.get_mut(&ino).ok_or(libc::ENOENT)?;
+                let n = self
+                    .nodes
+                    .get_mut(&ino)
+                    .map(Arc::make_mut)
+                    .ok_or(libc::ENOENT)?;
                 if let Some(mode) = mode {
                     if matches!(n.kind, NodeKind::Symlink(_)) {
                         return Err(libc::EOPNOTSUPP);
@@ -687,15 +718,16 @@ fn checkpoint_rejects_wrong_link_counts_and_directory_aliases() {
         name: vec![name],
     };
     for (ino, kind) in [(2, NodeKind::File), (3, NodeKind::Directory)] {
-        tree.nodes.insert(ino, Node::new(ino, ROOT, kind, 0o700, 1));
+        tree.nodes
+            .insert(ino, Arc::new(Node::new(ino, ROOT, kind, 0o700, 1)));
         tree.attach(entry(ino as u8), ino, 1);
     }
     assert!(tree.valid());
     tree.attach(entry(b'f'), 2, 2);
     assert!(!tree.valid()); // Two names, one recorded link.
-    tree.nodes.get_mut(&2).unwrap().links = 3;
+    tree.nodes.get_mut(&2).map(Arc::make_mut).unwrap().links = 3;
     assert!(!tree.valid());
-    tree.nodes.get_mut(&2).unwrap().links = 2;
+    tree.nodes.get_mut(&2).map(Arc::make_mut).unwrap().links = 2;
     assert!(tree.valid());
     tree.attach(entry(b'd'), 3, 3);
     assert!(!tree.valid());

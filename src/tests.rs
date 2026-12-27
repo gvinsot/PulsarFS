@@ -1,5 +1,6 @@
 mod checkpoint;
 mod links;
+mod outage;
 mod reclaim;
 mod symlinks;
 

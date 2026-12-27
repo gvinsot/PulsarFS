@@ -7,7 +7,8 @@ Each computer keeps a journal of file data and metadata on its local disk.
 [Docker Swarm services](#docker-swarm-volumes) can use named volumes in this tree.
 
 > **Experimental version.** Use only test data.
-> If one computer stops, the other computer cannot read or write files.
+> If the replica stops, you can [read confirmed data](#if-the-computers-cannot-communicate) but not change files.
+> If the primary stops, no computer can read or write files.
 > Each volume has a limit of 64 MiB of logical data and 4,096 inodes.
 > The inode limit includes the root directory.
 
@@ -275,7 +276,8 @@ runs on each Linux host. It mounts PulsarFS once and gives Docker a separate
 directory for each named volume. The driver reports `global` scope.
 A task that moves to another node can read the same files there.
 
-**Both storage services must stay online.** Swarm can move a container,
+**Both storage services must stay online to change files.** Without the
+replica, existing mounts can only read [confirmed data](#if-the-computers-cannot-communicate). Swarm can move a container,
 but it cannot replace the primary or the replica.
 All named volumes share the same 64 MiB and 4,096 inodes.
 
@@ -514,12 +516,31 @@ the same pair can receive the checkpoint and all later records.
 
 ### If the computers cannot communicate
 
-If the two services cannot communicate, PulsarFS returns `EIO`.
+If A cannot contact B, A continues to serve reads to all clients connected to A.
+You can open, list and read files, and check the quota. A returns `EIO` for
+all changes, `fsync`, `pulsarfs sync` and `pulsarfs compact`.
 The primary and the replica keep their roles.
-When the connection is available again, the next request starts synchronization.
-You can also run `pulsarfs sync` with the API socket path.
 
-**Before you try an append operation again, read the file.**
+Reads show the last state that both computers confirmed. If B did not
+acknowledge a change before the interruption, its result is uncertain.
+A hides this change until B confirms it.
+
+A returns `EIO` for reads in these cases:
+
+- **A restarted and has not contacted B since then.** A cannot tell if B
+  confirmed the last record in its journal. You also cannot start a new
+  mount while B is offline.
+- B has a different journal or an incompatible version. An operator must
+  correct the problem.
+
+Normal operation resumes automatically after B returns. Each change and each
+`pulsarfs sync` tries to contact B and first sends the missing records.
+After a failed attempt, reads wait 15 seconds before they try again. If B's
+computer does not respond at all, an attempt can delay other requests by
+several seconds.
+
+**Before you try an append operation again, run `pulsarfs sync` with the API
+socket path until it succeeds. Then read the file.**
 A can publish a record immediately before a network interruption.
 The client can get an error, but the file can contain the new data after recovery.
 
@@ -547,8 +568,8 @@ cargo build --locked --release
 sh tests/fuse.sh target/release/pulsarfs
 ```
 
-The Rust tests include concurrent access, a missing acknowledgment, and a
-restart of the two services.
+The Rust tests include concurrent access, a missing acknowledgment, reads
+during a replica outage, and a restart of the two services.
 They also include hard links, symbolic links, path traversal limits, sparse
 files, quota reclamation, journal corruption, interrupted compaction,
 recovery from the oldest verifiable backup and refusal of older backups.
@@ -566,7 +587,7 @@ second node, checks the value, and removes the test file, service, and volume.
 This version keeps [data consistent during a network interruption](https://groups.csail.mit.edu/tds/papers/Gilbert/Brewer6.pdf).
 A processes only one operation at a time.
 For each operation, A must contact B and wait for a reply.
-This includes read operations.
+This includes read operations, except [during an outage of B](#if-the-computers-cannot-communicate).
 
 ### 1. Storage
 

@@ -465,8 +465,9 @@ impl Filesystem for Mount {
     }
 
     fn statfs(&self, _: &Request, _: INodeNo, reply: ReplyStatfs) {
-        match self.call(Op::Sync) {
-            Ok(Reply::Usage { bytes, inodes }) => {
+        // Unlike Sync, this also works while the replica is offline.
+        match self.call(Op::Quota) {
+            Ok(Reply::Quota { bytes, inodes, .. }) => {
                 let free = CAPACITY.saturating_sub(bytes) / BLOCK_SIZE;
                 reply.statfs(
                     CAPACITY / BLOCK_SIZE,

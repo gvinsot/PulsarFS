@@ -4,12 +4,14 @@ use super::{Result, Seek};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use std::collections::BTreeMap;
 use std::ops::Range;
+use std::sync::Arc;
 
 pub const BLOCK_SIZE: u64 = 4096;
 type Block = [u8; BLOCK_SIZE as usize];
 
-#[derive(Default)]
-pub(super) struct Blocks(BTreeMap<u64, Box<Block>>);
+// Shared with tree snapshots and copied only when a block changes.
+#[derive(Clone, Default)]
+pub(super) struct Blocks(BTreeMap<u64, Arc<Block>>);
 
 // Encode each allocated block as one byte string, including written zeros.
 // Holes have no map entry. Reject other block sizes before copying the data.
@@ -35,7 +37,7 @@ impl<'de> Deserialize<'de> for Blocks {
             let block: &Block = bytes
                 .try_into()
                 .map_err(|_| de::Error::custom("invalid block size"))?;
-            data.insert(index, Box::new(*block));
+            data.insert(index, Arc::new(*block));
         }
         Ok(Self(data))
     }
@@ -85,8 +87,8 @@ impl Blocks {
             let block = self
                 .0
                 .entry(index)
-                .or_insert_with(|| Box::new([0; BLOCK_SIZE as usize]));
-            block[range].copy_from_slice(part);
+                .or_insert_with(|| Arc::new([0; BLOCK_SIZE as usize]));
+            Arc::make_mut(block)[range].copy_from_slice(part);
             data = rest;
         }
     }
@@ -95,7 +97,7 @@ impl Blocks {
         self.0.split_off(&size.div_ceil(BLOCK_SIZE));
         // A later extension must never expose bytes beyond the new EOF.
         if let Some(block) = self.0.get_mut(&(size / BLOCK_SIZE)) {
-            block[(size % BLOCK_SIZE) as usize..].fill(0);
+            Arc::make_mut(block)[(size % BLOCK_SIZE) as usize..].fill(0);
         }
     }
 
@@ -104,7 +106,7 @@ impl Blocks {
             if range.len() == BLOCK_SIZE as usize {
                 self.0.remove(&index);
             } else if let Some(block) = self.0.get_mut(&index) {
-                block[range].fill(0);
+                Arc::make_mut(block)[range].fill(0);
             }
         }
     }

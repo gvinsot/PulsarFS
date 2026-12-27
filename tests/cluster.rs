@@ -123,7 +123,7 @@ fn exclusive_create_has_one_winner_and_concurrent_appends_are_preserved() {
 }
 
 #[test]
-fn partition_refuses_io_then_restart_replays_and_catches_up_a_prefix() {
+fn partition_refuses_changes_then_restart_replays_and_catches_up_a_prefix() {
     let tmp = tempdir().unwrap();
     let root = tmp.path();
     let b = replica(root);
@@ -137,10 +137,14 @@ fn partition_refuses_io_then_restart_replays_and_catches_up_a_prefix() {
     let before = logs(root, "a");
     assert_eq!(before, logs(root, "b"));
     drop(b);
-    for args in [&["create", "missing"][..], &["cat", "result"], &["sync"]] {
+    for args in [&["create", "missing"][..], &["sync"]] {
         assert!(!run(root, args).status.success());
     }
     assert_eq!(before, logs(root, "a"));
+    drop(a);
+    // After a restart, A cannot tell whether B acknowledged its last record.
+    let a = primary(root);
+    assert!(!run(root, &["cat", "result"]).status.success());
     drop(a);
     // Simulate restoring B from a backup at sequence 2.
     for seq in 3..=5 {
@@ -153,6 +157,63 @@ fn partition_refuses_io_then_restart_replays_and_catches_up_a_prefix() {
     assert_eq!(before, logs(root, "b"));
     ok(root, &["rm", "result"]);
     assert_eq!(logs(root, "a"), logs(root, "b"));
+}
+
+#[test]
+fn primary_serves_confirmed_data_until_the_replica_returns() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let b = replica(root);
+    let _a = primary(root);
+    ok(root, &["mkdir", "docs"]);
+    ok(root, &["create", "docs/note"]);
+    ok(root, &["write", "docs/note", "0", "confirmed"]);
+    ok(root, &["sync"]);
+    let ino = ok(root, &["stat", "docs/note", "ino"]);
+    let before = logs(root, "a");
+    drop(b);
+
+    // Two clients open (resolve), list and read through the primary.
+    let read_from_two_clients = || {
+        let barrier = Barrier::new(2);
+        thread::scope(|s| {
+            for _ in 0..2 {
+                s.spawn(|| {
+                    barrier.wait();
+                    assert_eq!(ok(root, &["stat", "docs/note", "ino"]), ino);
+                    assert_eq!(ok(root, &["ls", "docs"]), b"note\n");
+                    assert_eq!(ok(root, &["cat", "docs/note"]), b"confirmed");
+                });
+            }
+        });
+    };
+    read_from_two_clients();
+    for args in [
+        &["append", "docs/note", "lost"][..],
+        &["create", "docs/lost"],
+        &["mv", "docs/note", "lost"],
+        &["rm", "docs/note"],
+        &["compact"],
+        &["sync"],
+    ] {
+        let out = run(root, args);
+        assert!(!out.status.success(), "{args:?} succeeded without B");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("code: 5"));
+    }
+    read_from_two_clients();
+    assert_eq!(logs(root, "a"), before);
+    assert_eq!(logs(root, "b"), before);
+
+    // The first change after B returns needs no manual step or restart.
+    let b = replica(root);
+    ok(root, &["append", "docs/note", "!"]);
+    assert_eq!(ok(root, &["cat", "docs/note"]), b"confirmed!");
+    assert_eq!(logs(root, "a").len(), before.len() + 1);
+    assert_eq!(logs(root, "a"), logs(root, "b"));
+
+    // The new change is part of the confirmed state in the next outage.
+    drop(b);
+    assert_eq!(ok(root, &["cat", "docs/note"]), b"confirmed!");
 }
 
 #[test]

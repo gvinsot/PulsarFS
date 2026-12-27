@@ -70,6 +70,9 @@ pub struct Volume {
     seed: Digest,
     history: History,
     tree: Tree,
+    /// Sequence and tree last known to be durable on both nodes. Unknown
+    /// after a restart: the final record may never have been acknowledged.
+    confirmed: Option<(u64, Tree)>,
     poisoned: bool,
 }
 
@@ -143,6 +146,7 @@ impl Volume {
                 digests: vec![seed],
             },
             tree: Tree::new(),
+            confirmed: None,
             poisoned: false,
         };
         if !fresh {
@@ -250,7 +254,33 @@ impl Volume {
     }
 
     pub fn query(&self, request: Request) -> io::Result<Reply> {
+        self.query_at(self.head()?.seq, &self.tree, request)
+    }
+
+    /// Record that the replica has acknowledged the current head.
+    pub fn confirm(&mut self) -> io::Result<()> {
         let seq = self.head()?.seq;
+        if self.confirmed.as_ref().is_none_or(|(s, _)| *s != seq) {
+            self.confirmed = Some((seq, self.tree.clone()));
+        }
+        Ok(())
+    }
+
+    pub fn has_confirmed(&self) -> bool {
+        self.confirmed.is_some()
+    }
+
+    /// Answer without any local change whose replication is still uncertain.
+    pub fn query_confirmed(&self, request: Request) -> io::Result<Reply> {
+        self.head()?; // Never read from a volume fenced off by a disk error.
+        let (seq, tree) = self
+            .confirmed
+            .as_ref()
+            .ok_or_else(|| io::Error::other("no confirmed state since startup"))?;
+        self.query_at(*seq, tree, request)
+    }
+
+    fn query_at(&self, seq: u64, tree: &Tree, request: Request) -> io::Result<Reply> {
         if let Request::History = request {
             return Ok(Reply::History {
                 seq,
@@ -263,9 +293,7 @@ impl Volume {
                 },
             });
         }
-        self.tree
-            .query(request)
-            .map_err(io::Error::from_raw_os_error)
+        tree.query(request).map_err(io::Error::from_raw_os_error)
     }
 
     pub fn prepare(&self, change: Change, time: u64) -> io::Result<Vec<u8>> {

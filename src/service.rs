@@ -10,7 +10,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::FileTypeExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 const HELP: &str = "pulsarfs replica DIR PAIR
 pulsarfs primary DIR PAIR REPLICA_SOCKET
@@ -108,6 +108,14 @@ fn reconnect(volume: &Volume, path: &Path) -> io::Result<UnixStream> {
     Ok(peer)
 }
 
+/// Bring the replica up to the local head, which resolves any change whose
+/// acknowledgment was lost.
+fn synchronize(volume: &mut Volume, path: &Path) -> io::Result<UnixStream> {
+    let peer = reconnect(volume, path)?;
+    volume.confirm()?;
+    Ok(peer)
+}
+
 fn disconnected(err: io::Error) -> io::Error {
     eprintln!("replication: {err}");
     io::Error::from_raw_os_error(libc::EIO)
@@ -117,7 +125,7 @@ fn disconnected(err: io::Error) -> io::Error {
 /// touching local state. A lost ACK leaves an uncertain result: on the next
 /// request reconnect() resends the missing suffix, never the client operation.
 pub(crate) fn execute(volume: &mut Volume, path: &Path, request: Request) -> io::Result<Reply> {
-    let peer = reconnect(volume, path).map_err(disconnected)?;
+    let peer = synchronize(volume, path).map_err(disconnected)?;
     let result = match request {
         Request::Compact(keep) => {
             // Both services already have the same head. Compact independently
@@ -133,6 +141,7 @@ pub(crate) fn execute(volume: &mut Volume, path: &Path, request: Request) -> io:
             let bytes = volume.prepare(change, timestamp(SystemTime::now())?)?;
             volume.append(&bytes).and_then(|reply| {
                 replicate(volume, &peer, volume.head()?.seq, &bytes).map_err(disconnected)?;
+                volume.confirm()?;
                 Ok(reply)
             })
         }
@@ -141,6 +150,35 @@ pub(crate) fn execute(volume: &mut Volume, path: &Path, request: Request) -> io:
     // Empty frame ends the session. The last durable ACK already decided the result.
     let _ = send(&peer, &[]);
     result
+}
+
+// An unreachable host can block each attempt for several seconds. Changes and
+// sync always try the replica, but reads wait this long after a failure.
+const READ_RETRY: Duration = Duration::from_secs(15);
+
+/// Synchronize before a read while the replica is available. During an outage,
+/// answer from the last state confirmed by both nodes. A divergent replica is
+/// not an outage and still requires an operator.
+pub(crate) fn read(
+    volume: &mut Volume,
+    path: &Path,
+    retry_at: &mut Option<Instant>,
+    request: Request,
+) -> io::Result<Reply> {
+    if retry_at.is_none_or(|time| Instant::now() >= time) {
+        *retry_at = None;
+        match synchronize(volume, path) {
+            Ok(peer) => {
+                let _ = send(&peer, &[]);
+            }
+            Err(e) if e.kind() != io::ErrorKind::InvalidData && volume.has_confirmed() => {
+                eprintln!("replication: {e}, serving confirmed data");
+                *retry_at = Some(Instant::now() + READ_RETRY);
+            }
+            Err(e) => return Err(disconnected(e)),
+        }
+    }
+    volume.query_confirmed(request)
 }
 
 fn serve(dir: &Path, pair: &str, peer: Option<&Path>) -> io::Result<()> {
@@ -160,9 +198,10 @@ fn serve(dir: &Path, pair: &str, peer: Option<&Path>) -> io::Result<()> {
     }
     let listener = UnixListener::bind(&path)?;
     eprintln!("{role} {} (seq {})", path.display(), volume.head()?.seq);
+    let mut retry_at = None;
     for incoming in listener.incoming() {
         let stream = incoming?;
-        let handle = |volume: &mut Volume| -> io::Result<()> {
+        let mut handle = |volume: &mut Volume| -> io::Result<()> {
             configure(&stream, 5)?;
             match peer {
                 None => replica(volume, &stream),
@@ -170,10 +209,15 @@ fn serve(dir: &Path, pair: &str, peer: Option<&Path>) -> io::Result<()> {
                     let result = match decode(&receive(&stream)?)? {
                         // Only the standalone command may originate this
                         // record, never a request from a running mount.
-                        Request::Change(Change::Reclaim) => Err(libc::EPERM),
-                        request => execute(volume, peer, request)
-                            .map_err(|e| e.raw_os_error().unwrap_or(libc::EIO)),
-                    };
+                        Request::Change(Change::Reclaim) => {
+                            Err(io::Error::from_raw_os_error(libc::EPERM))
+                        }
+                        request @ (Request::Change(_) | Request::Compact(_) | Request::Sync) => {
+                            execute(volume, peer, request).inspect(|_| retry_at = None)
+                        }
+                        query => read(volume, peer, &mut retry_at, query),
+                    }
+                    .map_err(|e| e.raw_os_error().unwrap_or(libc::EIO));
                     send(&stream, &encode(&result)?)
                 }
             }
