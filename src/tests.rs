@@ -2,6 +2,7 @@ mod checkpoint;
 mod lease;
 mod links;
 mod locks;
+mod mandate;
 mod mount;
 mod outage;
 mod owners;
@@ -14,6 +15,7 @@ use crate::fs::{
     Seek, Store, Tree,
 };
 use crate::journal::Volume;
+use crate::service::Link;
 use crate::{rpc, service};
 use std::fs;
 use std::io::{Read, Write};
@@ -420,11 +422,15 @@ fn missing_and_lost_ack_recover_without_duplicate_append() {
             service::replica(&mut b, &client).unwrap();
             b
         });
-        let result = service::execute(&mut a, &socket, Request::Change(write(None, b"once")));
+        let result = service::execute(
+            &mut a,
+            &Link::Fixed(socket.clone()),
+            Request::Change(write(None, b"once")),
+        );
         assert_eq!(result.unwrap_err().raw_os_error(), Some(libc::EIO));
         drop(a);
         let mut a = Volume::open(&tmp.path().join("a"), "pair", "primary").unwrap();
-        service::execute(&mut a, &socket, Request::Sync).unwrap();
+        service::execute(&mut a, &Link::Fixed(socket.clone()), Request::Sync).unwrap();
         let b = peer.join().unwrap();
         assert_eq!(a.head().unwrap(), b.head().unwrap());
         assert_eq!(data(b.query(read(0)).unwrap()), b"once");

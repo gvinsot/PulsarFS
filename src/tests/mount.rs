@@ -210,7 +210,7 @@ fn pair(dir: &Path) -> std::path::PathBuf {
     let api = dir.join("api.sock");
     let listener = UnixListener::bind(&api).unwrap();
     let volume = Volume::open(&dir.join("a"), "test", "primary").unwrap();
-    let primary = Primary::new(volume, &socket).unwrap();
+    let primary = Primary::new(volume, Link::Fixed(socket.clone())).unwrap();
     thread::spawn(move || primary.run(listener));
     api
 }

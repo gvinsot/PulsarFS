@@ -143,7 +143,7 @@ fn grants_survive_lost_ack_restart_checkpoint_transfer_and_compaction() {
         service::replica(&mut b, &listener.accept().unwrap().0).unwrap();
         b
     });
-    let run = |a: &mut Volume, request| service::execute(a, &socket, request);
+    let run = |a: &mut Volume, request| service::execute(a, &Link::Fixed(socket.clone()), request);
     run(&mut a, Request::Change(create(ROOT, b"f", false))).unwrap();
     let mut session = || match run(&mut a, Request::OpenLocks).unwrap() {
         Reply::Session(id) => id,
@@ -204,7 +204,7 @@ fn expiring_an_open_file_lease_cannot_transfer_a_lock() {
         b
     });
     let a = Volume::open(&tmp.path().join("a"), "pair", "primary").unwrap();
-    let mut p = Primary::new(a, &socket).unwrap();
+    let mut p = Primary::new(a, Link::Fixed(socket.clone())).unwrap();
     p.request(Request::Change(create(ROOT, b"f", false)))
         .unwrap();
     let mut session = || match p.request(Request::OpenLocks).unwrap() {

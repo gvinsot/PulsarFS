@@ -22,7 +22,7 @@ fn peer(dir: &Path, connections: usize) -> thread::JoinHandle<Volume> {
 
 fn primary(dir: &Path) -> Primary {
     let volume = Volume::open(&dir.join("a"), "test", "primary").unwrap();
-    Primary::new(volume, &dir.join("replica.sock")).unwrap()
+    Primary::new(volume, Link::Fixed(dir.join("replica.sock"))).unwrap()
 }
 
 fn lease(p: &mut Primary, session: u128, turn: u64, action: Action) -> Result<Reply, i32> {

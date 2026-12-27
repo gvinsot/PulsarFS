@@ -3,7 +3,9 @@ mod fs;
 mod journal;
 mod lease;
 mod locks;
+mod mandate;
 mod mount;
+mod node;
 mod rpc;
 mod service;
 

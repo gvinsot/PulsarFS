@@ -8,7 +8,8 @@ Each computer keeps a journal of file data and metadata on its local disk.
 
 > **Experimental version.** Use only test data.
 > If the replica stops, you can [read confirmed data](#if-the-computers-cannot-communicate) but not change files.
-> If the primary stops, no computer can read or write files.
+> If the primary stops, no computer can read or write files, unless
+> [votes decide the roles](#automatic-promotion).
 > Each volume has [its own limits](#volume-limits), by default 64 MiB of logical
 > data and 4,096 inodes. The inode limit includes the volume's directory.
 
@@ -385,6 +386,101 @@ Then close the SSH tunnel.
 Stop the services.
 Before you restart the tunnel, make sure that the previous socket paths are available.
 
+## Automatic promotion
+
+With the `primary` and `replica` commands, you assign the roles.
+With `pulsarfs node`, either copy can become primary. If the primary stops,
+the other copy takes over and serves all confirmed data after about five seconds.
+A slow disk adds the time to synchronize a few small files.
+A third service, the witness, has a vote but stores no files.
+
+| Service | Command |
+| --- | --- |
+| Copy A | `pulsarfs node DIR PAIR a PEER_SOCKET WITNESS_SOCKET` |
+| Copy B | `pulsarfs node DIR PAIR b PEER_SOCKET WITNESS_SOCKET` |
+| Witness | `pulsarfs witness DIR PAIR` |
+
+**Run the witness on a third computer** that does not fail together with A or B.
+A Swarm manager is suitable. Votes do not depend on the Docker leader.
+To try the services on one computer, use one directory.
+
+```sh
+lab=$(mktemp -d)
+pulsarfs witness "$lab/c" test &
+pulsarfs node "$lab/a" test a "$lab/b/peer.sock" "$lab/c/witness.sock" &
+pulsarfs node "$lab/b" test b "$lab/a/peer.sock" "$lab/c/witness.sock" &
+sleep 5
+pulsarfs status "$lab/a/api.sock"
+pulsarfs status "$lab/b/api.sock"
+# role=primary term=1 primary=a seq=0 confirmed=0 access=write reason=""
+# role=replica term=1 primary=a seq=0 confirmed=0 access=none reason=""
+```
+
+On different computers, forward `peer.sock` of each copy to the other one and
+`witness.sock` to both, [as with fixed roles](#test-on-two-computers).
+Keep these sockets private.
+
+**Clients do not find the new primary automatically yet.** Mounts and Docker
+drivers keep their API socket. A replica refuses requests with `EREMOTE`, and
+a copy without a mandate with `EIO`. Use `pulsarfs status` on both copies to
+find the primary, and connect to its socket.
+
+### What each copy can do
+
+`status` works on both copies at any time.
+
+| `access` | Meaning |
+| --- | --- |
+| `write` | Both copies are online. Each change is stored on both before the answer. |
+| `read` | The other copy is offline. Reads show the confirmed data. Changes return `EIO`. |
+| `none` | This copy is not the primary, or it cannot prove which data is confirmed. `reason` explains why. |
+
+A primary needs two of the three votes and renews them every second.
+A voter waits five seconds after the last renewal before it elects another copy.
+The primary stops half a second earlier. If only the witness
+is lost, changes continue. A copy without any other vote refuses all requests.
+
+Before a copy becomes primary, it compares its journal with the other copy, if
+online, and with the *proof* on the witness. The proof is the last change that
+the primary reported as stored on both copies. The copy also checks its
+journal files again. Two votes are not sufficient for a copy that is too old,
+damaged, or from another pair or history.
+
+### After a failure
+
+Restart the stopped service with the same command. You do not have to change
+any file. The current primary keeps its role and brings the other copy up to date.
+
+- If the old primary stored a change but could not send it, the client got an
+  error. The new primary hides this change, because it does not have it. When
+  the old primary returns, the change is added once. Before you repeat an
+  append, wait for `access=write` and read the file.
+- After an interruption during a promotion, the next start holds a new election.
+- **If the last primary restarts alone, its last change can be uncertain.** If
+  the witness has a proof of it, reads resume. If not, `status` shows
+  `uncertain history` until the other copy starts. The primary sends proofs every second.
+- If the copies have different histories, neither is changed or elected.
+  Keep both journals for diagnosis.
+- If a copy is `damaged`, keep its directory and start the intact copy.
+
+Limits of this version:
+
+- An election needs a proof on the witness or the other copy. Start all three
+  services the first time, and both copies after you replace the witness.
+- The witness can lack changes from the last second, or from the time that it
+  was offline. It cannot detect the loss of these changes if you restore an old
+  backup of a copy. **Only restore a copy while the other copy is online.**
+- You cannot run `pulsarfs reclaim` with elected roles.
+
+### Convert fixed roles
+
+Stop the clients and both services. Back up both directories. Then start the
+witness and run `pulsarfs node` with each existing directory: `a` for the primary
+and `b` for the replica. The files, sequence numbers and `format` stay the same.
+Each directory now also contains the files `mandate` and `proof`. Fixed-role
+commands and earlier versions refuse this directory, so that they cannot bypass a vote.
+Never delete these files or copy them to another computer.
+
 ## Docker Swarm volumes
 
 The `pulsarfs` [Docker volume driver](https://docs.docker.com/engine/extend/plugins_volume/)
@@ -394,7 +490,8 @@ A task that moves to another node can read the same files there.
 
 **Both storage services must stay online to change files.** Without the
 replica, existing mounts can only read [confirmed data](#if-the-computers-cannot-communicate). Swarm can move a container,
-but it cannot replace the primary or the replica.
+but it cannot replace the primary or the replica. The driver does not
+follow an [automatic promotion](#automatic-promotion) to the new primary yet.
 Each named volume has [its own limits](#volume-limits), which its containers
 see in `df`.
 
@@ -712,6 +809,8 @@ the same pair can receive the checkpoint and all later records.
 
 ### If the computers cannot communicate
 
+This section applies to fixed roles. [Elected roles](#automatic-promotion) have other rules.
+
 If A cannot contact B, A continues to serve reads to all clients connected to A.
 You can open, list and read files, and check the quota. A returns `EIO` for
 all changes, `fsync`, `pulsarfs sync` and `pulsarfs compact`.
@@ -782,6 +881,13 @@ One test fills a volume with 128 MiB and 5,000 files, writes to a second one,
 and checks both after compaction, a restart and a transfer to a new replica.
 It also verifies that both working directories remain empty after these reads.
 It needs about 1 GiB in `TMPDIR` and takes one to two minutes on a slow disk.
+The tests in `tests/failover.rs` run two copies and a witness. They stop the
+primary before and after replication and after the answer to the client, with
+each copy as primary, and measure the time until reads resume. They also
+interrupt each step of a promotion, suspend a primary during an election, and
+start old, empty and damaged copies. The tests that stop a process at an exact
+step need a debug build. In release builds, Cargo omits them. These tests use
+`/dev/shm` if it exists. Set `TMPDIR` to run them on a disk.
 The last command uses two temporary mounts. It checks lock conflicts,
 shared access, independent ranges, blocking calls, interrupted waiters,
 holder exit and recovery after a broken connection. It checks the limits and `df` of

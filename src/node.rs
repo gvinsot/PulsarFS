@@ -1,0 +1,419 @@
+//! A copy that can become primary. One thread owns the volume and handles the
+//! requests of clients or of the current primary, one at a time. Votes have
+//! their own threads, so that long operations do not end a mandate.
+use crate::fs::{Reply, Request};
+use crate::journal::Volume;
+use crate::lease::Action as LeaseAction;
+use crate::mandate::{Action, Answer, Authority, Id, Message, RENEW, Voter, ask_all, failpoint};
+use crate::rpc::{PEER_TIMEOUT, configure, decode, encode, invalid, receive, send};
+use crate::service::{Link, Primary, bind, certify, follow};
+use std::io;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::mpsc::{RecvTimeoutError, SyncSender, sync_channel};
+use std::thread;
+use std::time::{Duration, Instant};
+
+const TICK: Duration = Duration::from_millis(200);
+
+// These voters have just answered, so only a slow disk can delay them. A lost
+// vote would require another election and even more writes.
+const STORE: Duration = Duration::from_secs(10);
+
+enum Event {
+    Client(UnixStream, Request),
+    // The connection thread has already accepted this mandate.
+    Session(UnixStream, Message),
+}
+
+pub(crate) struct Node {
+    primary: Primary,
+    authority: Arc<Authority>,
+    peer: PathBuf,
+    witness: PathBuf,
+    name: Id,
+    // Next attempt to be elected, or to reach the other copy as primary.
+    retry_at: Instant,
+}
+
+/// Compare the local copy with all the evidence. Return whether the last
+/// local change is known to be on both copies, or why this copy must not
+/// become primary. Votes alone never replace this check.
+pub(crate) fn examine(
+    volume: &Volume,
+    authority: &Authority,
+    answers: &[(Voter, Answer)],
+) -> Result<bool, String> {
+    let head = volume.head().map_err(|e| e.to_string())?;
+    let mut certain = !authority.authored() || volume.confirmed().as_ref() == Some(&head);
+    let mut established = false;
+    let mut equal = false;
+    let keep = "Keep both journals for diagnosis";
+    for (voter, answer) in answers {
+        if let (Voter::Peer, Some(peer)) = (voter, &answer.head) {
+            if peer.seq > head.seq {
+                return Err(format!(
+                    "the other copy is newer ({} instead of {}) and must become primary",
+                    peer.seq, head.seq
+                ));
+            }
+            volume
+                .check_prefix(peer)
+                .map_err(|e| format!("uncertain history, no copy can be chosen: {e}. {keep}"))?;
+            equal = *peer == head;
+            certain |= equal;
+            established = true;
+        }
+        established |= *voter == Voter::Witness && answer.proof.is_some();
+    }
+    let proofs = answers
+        .iter()
+        .filter_map(|(_, answer)| Some((answer.proof.clone()?, equal)));
+    // A primary does not update its own proof, and compaction can drop the
+    // digest it needs. Then a more recent external proof is sufficient.
+    let own = authority.proof().map(|proof| (proof, true));
+    for (proof, optional) in proofs.chain(own) {
+        if proof.seq > head.seq {
+            return Err(format!(
+                "this copy is too old: it ends at {}, but both copies confirmed {}. {keep}",
+                head.seq, proof.seq
+            ));
+        }
+        if optional && !volume.retains(proof.seq) {
+            continue;
+        }
+        volume.check_prefix(&proof).map_err(|e| {
+            format!(
+                "this copy does not contain the confirmed change {}: {e}. {keep}",
+                proof.seq
+            )
+        })?;
+        certain |= proof == head;
+    }
+    if !established {
+        return Err(
+            "nothing proves that this copy is current, start the other copy as well".into(),
+        );
+    }
+    Ok(certain)
+}
+
+impl Node {
+    pub(crate) fn new(
+        volume: Volume,
+        authority: Arc<Authority>,
+        name: Id,
+        peer: &Path,
+        witness: &Path,
+    ) -> io::Result<Self> {
+        authority.publish(&volume);
+        let link = Link::Elected {
+            socket: peer.into(),
+            authority: Arc::clone(&authority),
+        };
+        Ok(Self {
+            primary: Primary::new(volume, link)?,
+            authority,
+            peer: peer.into(),
+            witness: witness.into(),
+            name,
+            // Both copies often start together. Let one of them go first.
+            retry_at: Instant::now() + delay(name) - delay(Id::A),
+        })
+    }
+
+    fn voters(&self) -> [(Voter, &Path); 2] {
+        [(Voter::Peer, &self.peer), (Voter::Witness, &self.witness)]
+    }
+
+    /// Try to become primary. Every step can be interrupted: a restart only
+    /// finds a stored vote, which the next election replaces.
+    pub(crate) fn elect(&mut self, term: u64) -> Result<(), String> {
+        let head = self.primary.volume.head().map_err(|e| e.to_string())?;
+        let survey = ask_all(
+            &self.voters(),
+            &self.authority.campaign(term, head.clone(), false),
+            RENEW,
+        );
+        for (_, _, answer) in &survey {
+            self.authority.saw(answer.term);
+        }
+        let mut answers: Vec<_> = survey.into_iter().map(|(v, _, a)| (v, a)).collect();
+        examine(&self.primary.volume, &self.authority, &answers)?;
+        let voters: Vec<_> = self
+            .voters()
+            .into_iter()
+            .filter(|(voter, _)| answers.iter().any(|(v, a)| v == voter && a.granted))
+            .collect();
+        if voters.is_empty() {
+            return Err(no_votes(&answers));
+        }
+
+        self.authority.stand(term).map_err(|e| e.to_string())?;
+        failpoint("voted");
+        let ballots = ask_all(&voters, &self.authority.campaign(term, head, true), STORE);
+        let mut votes = Vec::new();
+        for (voter, sent, answer) in ballots {
+            self.authority.saw(answer.term);
+            if answer.granted {
+                votes.push((voter, sent));
+            }
+            answers.retain(|(v, _)| *v != voter);
+            answers.push((voter, answer));
+        }
+        if votes.is_empty() {
+            return Err(no_votes(&answers));
+        }
+        self.authority
+            .win(term, &votes)
+            .map_err(|e| e.to_string())?;
+        failpoint("elected");
+        self.promote(term, &votes, &answers).inspect_err(|_| {
+            // Do not make the other copy wait for the end of the promises.
+            self.authority.abandon();
+            ask_all(&self.voters(), &self.authority.resign(term), RENEW);
+        })
+    }
+
+    fn promote(
+        &mut self,
+        term: u64,
+        votes: &[(Voter, Duration)],
+        answers: &[(Voter, Answer)],
+    ) -> Result<(), String> {
+        let volume = &mut self.primary.volume;
+        let certain = examine(volume, &self.authority, answers)?;
+        if let Err(e) = volume.verify() {
+            let reason = format!("this copy is damaged and cannot become primary: {e}");
+            self.authority.set_fault(reason.clone());
+            return Err(reason);
+        }
+        let failed = |e: io::Error| format!("promotion failed: {e}");
+        if certain {
+            volume.confirm().map_err(failed)?;
+        }
+        if let Some(head) = volume.confirmed() {
+            // Keep what this copy knows for a restart: the next line makes
+            // its last record uncertain without such a proof.
+            self.authority.keep_proof(&head)?;
+        }
+        // From now on, the last record can be missing on the other copy.
+        self.authority.set_authored(true).map_err(failed)?;
+        failpoint("marked");
+        self.authority.publish(volume);
+        if let Some(head) = volume.confirmed() {
+            // A later primary must not hide what this one shows. One of the
+            // voters of this term also takes part in every later election.
+            // The witness gets a proof before the first change in any case.
+            let voted = |voter| votes.iter().any(|(v, _)| *v == voter);
+            let voters: Vec<_> = self
+                .voters()
+                .into_iter()
+                .filter(|(voter, _)| *voter == Voter::Witness || voted(*voter))
+                .collect();
+            let stored = ask_all(&voters, &self.authority.prove(term, head), STORE);
+            if !stored.iter().any(|(v, _, a)| voted(*v) && a.granted) {
+                return Err("no voter could store the last confirmed change".into());
+            }
+        }
+        failpoint("proven");
+        self.primary.promoted().map_err(failed)?;
+        self.authority.set_reason("");
+        self.authority.serve();
+        eprintln!("node: copy {} is primary in term {term}", self.name);
+        Ok(())
+    }
+
+    fn session(&mut self, stream: &UnixStream, message: &Message) -> io::Result<()> {
+        let volume = &mut self.primary.volume;
+        let Action::Replicate(primary) = &message.action else {
+            return Err(invalid("expected a replication session"));
+        };
+        if !self.authority.is_replica(message.term) {
+            return Err(invalid("the mandate of this primary has ended"));
+        }
+        if *primary == volume.head()? {
+            certify(volume, &self.authority)?;
+        }
+        self.authority.publish(volume);
+        let mut answer = self.authority.answer(message);
+        answer.head = Some(volume.head()?);
+        send(stream, &encode(&answer)?)?;
+        follow(volume, stream, Some((&self.authority, message.term)))
+    }
+
+    fn respond(&mut self, request: Request) -> io::Result<Reply> {
+        let serving = || {
+            if self.authority.is_serving() {
+                Ok(())
+            } else if self.authority.knows_primary() {
+                Err(io::Error::from_raw_os_error(libc::EREMOTE))
+            } else {
+                Err(io::Error::from_raw_os_error(libc::EIO))
+            }
+        };
+        serving()?;
+        // The acknowledgment of the other copy makes these valid. An answer
+        // from memory also needs the mandate to be valid afterwards.
+        let durable = matches!(
+            &request,
+            Request::Change(_)
+                | Request::Compact(_)
+                | Request::OpenLocks
+                | Request::Lease(_, LeaseAction::Create { .. })
+        );
+        let reply = self.primary.request(request)?;
+        if !durable {
+            serving()?;
+        }
+        Ok(reply)
+    }
+
+    fn handle(&mut self, event: Event) {
+        let result = match event {
+            Event::Client(stream, request) => {
+                let result = self
+                    .respond(request)
+                    .map_err(|e| e.raw_os_error().unwrap_or(libc::EIO));
+                encode(&result).and_then(|bytes| send(&stream, &bytes))
+            }
+            Event::Session(stream, message) => {
+                configure(&stream, PEER_TIMEOUT).and_then(|()| self.session(&stream, &message))
+            }
+        };
+        if let Err(e) = result {
+            eprintln!("node: {e}");
+        }
+    }
+
+    pub(crate) fn tick(&mut self, elapsed: Duration) -> io::Result<()> {
+        // Stop after a disk error. The next start determines what was stored.
+        self.primary.volume.head()?;
+        self.authority.publish(&self.primary.volume);
+        if self.authority.is_serving() {
+            if self.authority.peer_alive()
+                && !self.authority.is_synced()
+                && Instant::now() >= self.retry_at
+            {
+                // Resume changes without waiting for a client.
+                let _ = self.primary.request(Request::Sync);
+                self.retry_at = Instant::now() + RENEW;
+            }
+            self.primary.reclaim(elapsed);
+        } else if Instant::now() >= self.retry_at
+            && let Some(term) = self.authority.next_term()
+            && let Err(reason) = self.elect(term)
+        {
+            self.authority.set_reason(&reason);
+            self.retry_at = Instant::now() + delay(self.name);
+        }
+        self.authority.publish(&self.primary.volume);
+        self.primary.volume.head()?;
+        Ok(())
+    }
+}
+
+/// Time between two elections, different for each copy to avoid a tie.
+fn delay(name: Id) -> Duration {
+    Duration::from_millis(match name {
+        Id::A => 500,
+        Id::B => 1100,
+    })
+}
+
+fn no_votes(answers: &[(Voter, Answer)]) -> String {
+    let mut reason = "no mandate, two of three votes are necessary".to_string();
+    for (voter, name) in [(Voter::Peer, "other copy"), (Voter::Witness, "witness")] {
+        let answer = answers.iter().find(|(v, _)| *v == voter);
+        let detail = answer.map_or("no answer", |(_, answer)| &answer.reason);
+        reason += &format!("; {name}: {detail}");
+    }
+    reason
+}
+
+/// Read a message from the other copy. Everything except a replication
+/// session is answered here, even while the volume is busy.
+fn vote(stream: UnixStream, authority: &Authority, events: &SyncSender<Event>) -> io::Result<()> {
+    configure(&stream, 5)?;
+    let message: Message = decode(&receive(&stream)?)?;
+    let answer = authority.answer(&message);
+    if answer.granted && matches!(message.action, Action::Replicate(_)) {
+        let event = Event::Session(stream, message);
+        return events.send(event).map_err(io::Error::other);
+    }
+    send(&stream, &encode(&answer)?)
+}
+
+fn admit(stream: UnixStream, authority: &Authority, events: &SyncSender<Event>) -> io::Result<()> {
+    configure(&stream, 5)?;
+    let request = decode(&receive(&stream)?)?;
+    if let Request::Status = request {
+        let reply: crate::fs::Result<Reply> = Ok(Reply::Status(authority.status()));
+        return send(&stream, &encode(&reply)?);
+    }
+    let event = Event::Client(stream, request);
+    events.send(event).map_err(io::Error::other)
+}
+
+type Handler = fn(UnixStream, &Authority, &SyncSender<Event>) -> io::Result<()>;
+
+fn listen(
+    listener: UnixListener,
+    authority: &Arc<Authority>,
+    events: &SyncSender<Event>,
+    handler: Handler,
+) {
+    let (authority, events) = (Arc::clone(authority), events.clone());
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(stream) = stream else {
+                // For example too many open files. Let other threads finish.
+                thread::sleep(TICK);
+                continue;
+            };
+            let (authority, events) = (Arc::clone(&authority), events.clone());
+            thread::spawn(move || {
+                if let Err(e) = handler(stream, &authority, &events) {
+                    eprintln!("node: {e}");
+                }
+            });
+        }
+    });
+}
+
+pub(crate) fn serve(
+    dir: &Path,
+    pair: &str,
+    name: Id,
+    peer: &Path,
+    witness: &Path,
+) -> io::Result<()> {
+    let volume = Volume::open_member(dir, pair)?;
+    // A former fixed primary cannot know whether its last change arrived.
+    let authority = Authority::open(dir, pair, Some(name), volume.was_primary())?;
+    let authority = Arc::new(authority);
+    let peers = bind(&dir.join("peer.sock"))?;
+    let path = dir.join("api.sock");
+    let clients = bind(&path)?;
+    let seq = volume.head()?.seq;
+    let mut node = Node::new(volume, Arc::clone(&authority), name, peer, witness)?;
+    eprintln!("node {name} {} (seq {seq})", path.display());
+    let (sender, events) = sync_channel(0);
+    listen(peers, &authority, &sender, vote);
+    listen(clients, &authority, &sender, admit);
+    for (voter, socket) in [(Voter::Peer, peer), (Voter::Witness, witness)] {
+        authority.keep(voter, socket);
+    }
+    let mut last = Instant::now();
+    loop {
+        match events.recv_timeout(TICK) {
+            Ok(event) => node.handle(event),
+            Err(RecvTimeoutError::Timeout) => (),
+            Err(e) => return Err(io::Error::other(e)),
+        }
+        let now = Instant::now();
+        node.tick((now - last).min(Duration::from_secs(1)))?;
+        last = now;
+    }
+}

@@ -8,6 +8,7 @@ mod volume;
 
 use crate::lease::{Action, Token};
 use crate::locks::{Lock, Table};
+use crate::mandate::Status;
 use crate::rpc::{encode, invalid, read_value};
 pub use blocks::BLOCK_SIZE;
 use blocks::{Blocks, Saved};
@@ -220,6 +221,8 @@ pub enum Request {
     },
     /// Limits and use of the volume that contains this inode.
     Volume(u64),
+    /// Answered by every node, even without a primary.
+    Status,
 }
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -273,6 +276,7 @@ pub enum Reply {
         bytes: u64,
         inodes: u64,
     },
+    Status(Status),
 }
 
 // Postcard encodes the first two tags as 0 and 1, exactly like the old
@@ -822,7 +826,8 @@ impl Tree {
             | Request::OpenLocks
             | Request::Change(_)
             | Request::Compact(_)
-            | Request::History => Err(libc::EINVAL),
+            | Request::History
+            | Request::Status => Err(libc::EINVAL),
         }
     }
 

@@ -303,7 +303,7 @@ fn replica_installs_a_multi_frame_checkpoint_then_replays_the_suffix() {
         let client = listener.accept().unwrap().0;
         service::replica(&mut b, &client).unwrap();
     });
-    service::execute(&mut a, &socket, Request::Sync).unwrap();
+    service::execute(&mut a, &Link::Fixed(socket.clone()), Request::Sync).unwrap();
     peer.join().unwrap();
     let b = open();
     assert_eq!(a.head().unwrap(), b.head().unwrap());
@@ -379,9 +379,11 @@ fn retry_compact(keep: Option<NonZeroU64>) {
         service::replica(&mut b, &client).unwrap();
         b
     });
-    assert!(service::execute(&mut a, &socket, Request::Compact(keep)).is_err());
+    assert!(
+        service::execute(&mut a, &Link::Fixed(socket.clone()), Request::Compact(keep)).is_err()
+    );
     assert!(a.record(1).is_ok());
-    service::execute(&mut a, &socket, Request::Compact(keep)).unwrap();
+    service::execute(&mut a, &Link::Fixed(socket.clone()), Request::Compact(keep)).unwrap();
     let b = peer.join().unwrap();
     assert_eq!(a.head().unwrap(), b.head().unwrap());
     assert_eq!(image(&a), image(&b));

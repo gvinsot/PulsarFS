@@ -3,7 +3,7 @@ use std::path::Path;
 use std::time::Instant;
 
 fn read_all(a: &mut Volume, socket: &Path, retry: &mut Option<Instant>) -> std::io::Result<Reply> {
-    service::read(a, socket, retry, read(0))
+    service::read(a, &Link::Fixed(socket.into()), retry, read(0))
 }
 
 #[test]
@@ -29,7 +29,8 @@ fn uncertain_changes_stay_hidden_until_the_replica_confirms_them() {
         service::replica(&mut b, &client).unwrap();
         b
     });
-    let execute = |a: &mut Volume, change| service::execute(a, &socket, change);
+    let execute =
+        |a: &mut Volume, change| service::execute(a, &Link::Fixed(socket.clone()), change);
     execute(&mut a, Request::Change(create(ROOT, b"f", false))).unwrap();
     execute(&mut a, Request::Change(write(None, b"old"))).unwrap();
     let error = execute(&mut a, Request::Change(write(Some(0), b"new!"))).unwrap_err();
@@ -42,7 +43,9 @@ fn uncertain_changes_stay_hidden_until_the_replica_confirms_them() {
     assert!(retry.is_some());
     assert_eq!(data(read_all(&mut a, &socket, &mut retry).unwrap()), b"old");
     for (request, expected) in [(Request::Stat(2), 3), (Request::History, 2)] {
-        let value = match service::read(&mut a, &socket, &mut retry, request).unwrap() {
+        let value = match service::read(&mut a, &Link::Fixed(socket.clone()), &mut retry, request)
+            .unwrap()
+        {
             Reply::Attr(attr) => attr.size,
             Reply::History { seq, .. } => seq,
             reply => panic!("unexpected {reply:?}"),

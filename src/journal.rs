@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 
 type Digest = [u8; 32];
 
-#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Head {
     pub seq: u64,
     digest: Digest,
@@ -83,6 +83,10 @@ pub struct Volume {
 // so that a failed transfer leaves the current contents untouched.
 const LIVE: [&str; 2] = [".live-0", ".live-1"];
 
+/// Present once votes decide the role of a volume.
+pub const MANDATE: &str = "mandate";
+const MEMBER_FILES: [&str; 5] = [MANDATE, "mandate.new", "proof", "proof.new", "peer.sock"];
+
 fn remove_live(dir: &Path) -> io::Result<()> {
     for name in LIVE {
         match fs::remove_dir_all(dir.join(name)) {
@@ -102,16 +106,23 @@ fn checksum(previous: &Digest, bytes: &[u8]) -> Digest {
 
 impl Volume {
     pub fn open(dir: &Path, pair: &str, role: &str) -> io::Result<Self> {
-        Self::open_inner(dir, pair, role, true)
+        Self::open_inner(dir, pair, Some(role), true)
+    }
+
+    /// Open a copy whose role is decided by votes. The role in the header only
+    /// records how the volume was created: it never changes, so a promotion
+    /// does not have to touch the recovery point.
+    pub fn open_member(dir: &Path, pair: &str) -> io::Result<Self> {
+        Self::open_inner(dir, pair, None, true)
     }
 
     /// Take the same exclusive lock as the service. A typo in a maintenance
     /// command must never initialize a new volume.
     pub fn open_existing_primary(dir: &Path, pair: &str) -> io::Result<Self> {
-        Self::open_inner(dir, pair, "primary", false)
+        Self::open_inner(dir, pair, Some("primary"), false)
     }
 
-    fn open_inner(dir: &Path, pair: &str, role: &str, create: bool) -> io::Result<Self> {
+    fn open_inner(dir: &Path, pair: &str, role: Option<&str>, create: bool) -> io::Result<Self> {
         if pair.is_empty()
             || pair.len() > 64
             || !pair
@@ -141,6 +152,20 @@ impl Volume {
             return Err(invalid("volume must be private (0700)"));
         }
         let marker = dir.join("format");
+        let member = role.is_none();
+        if !member && dir.join(MANDATE).try_exists()? {
+            return Err(invalid(
+                "votes decide the role of this volume, use `pulsarfs node`",
+            ));
+        }
+        let role = role.unwrap_or_else(|| {
+            let created = |role| checkpoint::check_header(dir, &format!("{pair} {role}\n")).is_ok();
+            if !fresh && created("primary") {
+                "primary"
+            } else {
+                "replica"
+            }
+        });
         let identity = format!("{pair} {role}\n");
         let format = format!("PulsarFS/1 {identity}");
         if fresh {
@@ -184,6 +209,7 @@ impl Volume {
             match entry.file_name().to_str() {
                 Some("format" | "api.sock" | "replica.sock") => (),
                 Some(name) if name == LIVE[volume.live] => (),
+                Some(name) if member && MEMBER_FILES.contains(&name) => (),
                 Some(".pending") => fs::remove_file(entry.path())?,
                 Some(file) if file.ends_with(".log") && entry.file_type()?.is_file() => {
                     let seq =
@@ -243,7 +269,7 @@ impl Volume {
     /// Never discard a divergent history, even if the other copy is longer.
     pub fn check_prefix(&self, head: &Head) -> io::Result<()> {
         let last = self.head()?.seq;
-        if head.seq != 0 && head.seq < self.history.first {
+        if !self.retains(head.seq) {
             return Err(invalid(format!(
                 "replica sequence {} predates the first retained digest ({})",
                 head.seq, self.history.first
@@ -275,6 +301,44 @@ impl Volume {
             return Err(invalid("journal changed during replay"));
         }
         Ok(bytes)
+    }
+
+    /// Whether the volume was created or last used with the fixed primary role.
+    pub fn was_primary(&self) -> bool {
+        self.identity.ends_with(" primary\n")
+    }
+
+    /// Whether this record directly follows the local head.
+    pub fn is_next(&self, bytes: &[u8]) -> io::Result<bool> {
+        let head = self.head()?;
+        Ok(bytes
+            .split_at_checked(32)
+            .is_some_and(|(digest, body)| digest == checksum(&head.digest, body)))
+    }
+
+    /// Check that the files still contain the history verified at startup.
+    /// Checkpoint blocks are too large for this: each read verifies them.
+    pub fn verify(&self) -> io::Result<()> {
+        if self.base() != 0 {
+            self.image()?;
+        }
+        for seq in self.base()..self.head()?.seq {
+            self.record(seq + 1)?;
+        }
+        Ok(())
+    }
+
+    /// Whether the digest at this sequence is still available for a check.
+    pub fn retains(&self, seq: u64) -> bool {
+        seq == 0 || seq >= self.history.first
+    }
+
+    /// The last change known to be durable on both nodes.
+    pub fn confirmed(&self) -> Option<Head> {
+        self.confirmed.map(|seq| Head {
+            seq,
+            digest: self.history.since(seq)[0],
+        })
     }
 
     /// Logical size of all volumes, to scale maintenance timeouts.

@@ -1,6 +1,7 @@
 use crate::fs::{Attr, Change, Entry, Ids, Limits, MAX_IO, MODE, New, ROOT, Reply, Request, Seek};
 use crate::journal::{Head, Volume};
 use crate::lease::{Action, Leases, Session, Token};
+use crate::mandate::{Access, Authority, Id, Status, failpoint};
 use crate::rpc::{
     MAINTENANCE_TIMEOUT, MAX_FRAME, PEER_TIMEOUT, call, configure, decode, encode, invalid,
     receive, send,
@@ -13,6 +14,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::FileTypeExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::mpsc::{RecvTimeoutError, sync_channel};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
@@ -23,6 +25,9 @@ const TICK: Duration = Duration::from_secs(1);
 
 const HELP: &str = "pulsarfs replica DIR PAIR
 pulsarfs primary DIR PAIR REPLICA_SOCKET
+pulsarfs node DIR PAIR (a|b) PEER_SOCKET WITNESS_SOCKET  (votes decide which copy is primary)
+pulsarfs witness DIR PAIR  (third vote, stores no files)
+pulsarfs status API_SOCKET
 pulsarfs reclaim DIR PAIR REPLICA_SOCKET  (offline: ignores open files, unmount all clients first)
 pulsarfs mount API_SOCKET MOUNTPOINT [--allow-other]  (default as root)
 pulsarfs docker API_SOCKET MOUNTPOINT [PLUGIN_SOCKET]
@@ -57,6 +62,10 @@ pub fn timestamp(time: SystemTime) -> io::Result<u64> {
 // any byte, including the compact tag followed by a plausible count.
 const COMPACT: u8 = b'C';
 const INSTALL: &[u8] = b"I";
+// Only between elected nodes. Send back a record that the primary lacks, and
+// confirm that the primary has everything in the replica's journal.
+const FETCH: u8 = b'F';
+const CERTIFY: &[u8] = b"K";
 
 /// An image arrives in bounded frames, ended by an empty one.
 struct Frames<'a> {
@@ -82,8 +91,33 @@ fn maintenance_timeout(volume: &Volume) -> u64 {
 
 pub(crate) fn replica(volume: &mut Volume, peer: &UnixStream) -> io::Result<()> {
     send(peer, &encode(&volume.head()?)?)?;
+    follow(volume, peer, None)
+}
+
+/// Handle the messages of one session. With votes, each one must come from
+/// the current primary, and shows that it has the whole local journal.
+pub(crate) fn follow(
+    volume: &mut Volume,
+    peer: &UnixStream,
+    mandate: Option<(&Authority, u64)>,
+) -> io::Result<()> {
     loop {
+        if let Some((authority, term)) = mandate {
+            authority.wait(peer, || authority.is_replica(term))?;
+        }
         let bytes = receive(peer)?;
+        if let Some((authority, term)) = mandate {
+            if !authority.is_replica(term) {
+                return Err(invalid("the mandate of this primary has ended"));
+            }
+            if let [FETCH, seq @ ..] = bytes.as_slice()
+                && bytes.len() < 32
+            {
+                send(peer, &volume.record(decode(seq)?)?)?;
+                continue;
+            }
+            certify(volume, authority)?;
+        }
         match bytes.as_slice() {
             [] => return Ok(()),
             [COMPACT, limit @ ..] if bytes.len() < 32 => volume.compact(decode(limit)?)?,
@@ -92,16 +126,128 @@ pub(crate) fn replica(volume: &mut Volume, peer: &UnixStream) -> io::Result<()> 
                 chunk: io::Cursor::default(),
                 done: false,
             })?,
+            CERTIFY if mandate.is_some() => (),
             _ => {
                 volume.append(&bytes)?;
             }
+        }
+        if let Some((authority, _)) = mandate {
+            // The primary stores each record before it sends it.
+            certify(volume, authority)?;
         }
         send(peer, &encode(&volume.head()?)?)?;
     }
 }
 
-fn replicate(volume: &Volume, peer: &UnixStream, seq: u64, bytes: &[u8]) -> io::Result<()> {
+/// Record that both copies contain the entire local journal.
+pub(crate) fn certify(volume: &mut Volume, authority: &Authority) -> io::Result<()> {
+    if volume.confirmed() != Some(volume.head()?) {
+        volume.confirm()?;
+    }
+    authority.set_authored(false)?;
+    authority.publish(volume);
+    Ok(())
+}
+
+/// How the primary reaches the other copy.
+pub(crate) enum Link {
+    /// Operators assigned the roles.
+    Fixed(PathBuf),
+    /// The primary needs a valid mandate for each session.
+    Elected {
+        socket: PathBuf,
+        authority: Arc<Authority>,
+    },
+}
+
+impl Link {
+    fn connect(&self, volume: &mut Volume) -> io::Result<(UnixStream, Head)> {
+        let (socket, elected) = match self {
+            Link::Fixed(socket) => (socket, None),
+            Link::Elected { socket, authority } => (socket, Some(authority)),
+        };
+        if elected.is_some_and(|a| !a.peer_alive()) {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "the other copy is offline",
+            ));
+        }
+        let peer = UnixStream::connect(socket)?;
+        // An idle replica answers at once. Do not wait longer for a lost host.
+        configure(&peer, 5)?;
+        let Some(authority) = elected else {
+            let head = decode(&receive(&peer)?)?;
+            volume.check_prefix(&head)?;
+            return Ok((peer, head));
+        };
+        send(&peer, &authority.replicate(volume.head()?)?)?;
+        let answer: crate::mandate::Answer = decode(&receive(&peer)?)?;
+        let Some(head) = answer.head.filter(|_| answer.granted) else {
+            return Err(io::Error::other(format!(
+                "the other copy refused: {}",
+                answer.reason
+            )));
+        };
+        self.pull(volume, &peer, &head)?;
+        volume.check_prefix(&head)?;
+        Ok((peer, head))
+    }
+
+    /// Take over changes that a previous primary stored but never confirmed.
+    /// This node cannot have accepted others since: that needs both copies.
+    fn pull(&self, volume: &mut Volume, peer: &UnixStream, head: &Head) -> io::Result<()> {
+        while volume.head()?.seq < head.seq {
+            let seq = volume.head()?.seq + 1;
+            send(peer, &encode(&(FETCH, seq))?)?;
+            let bytes = receive(peer).map_err(|e| {
+                invalid(format!(
+                    "the other copy is ahead ({}) and cannot send change {seq}: {e}",
+                    head.seq
+                ))
+            })?;
+            if !volume.is_next(&bytes)? {
+                return Err(invalid(format!(
+                    "the copies have different histories before change {seq}"
+                )));
+            }
+            // The record proves that the other copy has the local journal.
+            volume.confirm()?;
+            volume.append_unconfirmed(&bytes)?;
+            // The other copy must know that this change is now on both nodes
+            // before any client sees it, in case it becomes primary again.
+            replicate(volume, self, peer, seq, CERTIFY)?;
+            volume.confirm()?;
+        }
+        Ok(())
+    }
+
+    /// Stop waiting for an acknowledgment if the other host has disappeared.
+    fn wait(&self, peer: &UnixStream) -> io::Result<()> {
+        match self {
+            Link::Fixed(_) => Ok(()),
+            Link::Elected { authority, .. } => authority.wait(peer, || authority.peer_alive()),
+        }
+    }
+
+    fn failed(&self, err: io::Error) -> io::Error {
+        if let Link::Elected { authority, .. } = self {
+            authority.set_synced(Err(&err));
+        } else {
+            eprintln!("replication: {err}");
+        }
+        io::Error::from_raw_os_error(libc::EIO)
+    }
+}
+
+fn replicate(
+    volume: &Volume,
+    link: &Link,
+    peer: &UnixStream,
+    seq: u64,
+    bytes: &[u8],
+) -> io::Result<()> {
     send(peer, bytes)?;
+    link.wait(peer)?;
     let ack: Head = decode(&receive(peer)?)?;
     if ack.seq != seq {
         return Err(invalid("unexpected replica sequence"));
@@ -109,12 +255,8 @@ fn replicate(volume: &Volume, peer: &UnixStream, seq: u64, bytes: &[u8]) -> io::
     volume.check_prefix(&ack)
 }
 
-fn reconnect(volume: &Volume, path: &Path) -> io::Result<UnixStream> {
-    let peer = UnixStream::connect(path)?;
-    // An idle replica answers at once. Do not wait longer for a lost host.
-    configure(&peer, 5)?;
-    let head: Head = decode(&receive(&peer)?)?;
-    volume.check_prefix(&head)?;
+fn reconnect(volume: &mut Volume, link: &Link) -> io::Result<UnixStream> {
+    let (peer, head) = link.connect(volume)?;
     configure(&peer, PEER_TIMEOUT)?;
     let mut synced = head.seq;
     if synced < volume.base() {
@@ -134,34 +276,32 @@ fn reconnect(volume: &Volume, path: &Path) -> io::Result<UnixStream> {
             send(&peer, &chunk[..len])?;
         }
         synced = volume.base();
-        replicate(volume, &peer, synced, &[])?;
+        replicate(volume, link, &peer, synced, &[])?;
         configure(&peer, PEER_TIMEOUT)?;
     }
     for previous in synced..volume.head()?.seq {
         let seq = previous + 1;
-        replicate(volume, &peer, seq, &volume.record(seq)?)?;
+        replicate(volume, link, &peer, seq, &volume.record(seq)?)?;
     }
     Ok(peer)
 }
 
 /// Bring the replica up to the local head, which resolves any change whose
 /// acknowledgment was lost.
-fn synchronize(volume: &mut Volume, path: &Path) -> io::Result<UnixStream> {
-    let peer = reconnect(volume, path)?;
+fn synchronize(volume: &mut Volume, link: &Link) -> io::Result<UnixStream> {
+    let peer = reconnect(volume, link)?;
     volume.confirm()?;
+    if let Link::Elected { authority, .. } = link {
+        authority.set_synced(Ok(()));
+    }
     Ok(peer)
-}
-
-fn disconnected(err: io::Error) -> io::Error {
-    eprintln!("replication: {err}");
-    io::Error::from_raw_os_error(libc::EIO)
 }
 
 /// The primary serializes requests from both mounts. Check the peer before
 /// touching local state. A lost ACK leaves an uncertain result: on the next
 /// request reconnect() resends the missing suffix, never the client operation.
-pub(crate) fn execute(volume: &mut Volume, path: &Path, request: Request) -> io::Result<Reply> {
-    let peer = synchronize(volume, path).map_err(disconnected)?;
+pub(crate) fn execute(volume: &mut Volume, link: &Link, request: Request) -> io::Result<Reply> {
+    let peer = synchronize(volume, link).map_err(|e| link.failed(e))?;
     let request = match request {
         Request::OpenLocks => {
             // A delayed cleanup must never match another mount, even if an
@@ -178,7 +318,8 @@ pub(crate) fn execute(volume: &mut Volume, path: &Path, request: Request) -> io:
             // so the common case only transfers the command and acknowledgment.
             configure(&peer, maintenance_timeout(volume))?;
             let command = encode(&(COMPACT, keep))?;
-            replicate(volume, &peer, volume.head()?.seq, &command).map_err(disconnected)?;
+            replicate(volume, link, &peer, volume.head()?.seq, &command)
+                .map_err(|e| link.failed(e))?;
             // Local cleanup can outlast the replica's idle connection timeout.
             let _ = send(&peer, &[]);
             return volume.compact(keep).map(|()| Reply::Done);
@@ -186,7 +327,10 @@ pub(crate) fn execute(volume: &mut Volume, path: &Path, request: Request) -> io:
         Request::Change(change) => {
             let bytes = volume.prepare(change, timestamp(SystemTime::now())?)?;
             volume.append_unconfirmed(&bytes).and_then(|reply| {
-                replicate(volume, &peer, volume.head()?.seq, &bytes).map_err(disconnected)?;
+                failpoint("published");
+                replicate(volume, link, &peer, volume.head()?.seq, &bytes)
+                    .map_err(|e| link.failed(e))?;
+                failpoint("replicated");
                 volume.confirm()?;
                 Ok(reply)
             })
@@ -208,13 +352,22 @@ pub(crate) const OUTAGE_RETRY: Duration = Duration::from_secs(15);
 /// not an outage and still requires an operator.
 pub(crate) fn read(
     volume: &mut Volume,
-    path: &Path,
+    link: &Link,
     retry_at: &mut Option<Instant>,
     request: Request,
 ) -> io::Result<Reply> {
+    if matches!(link, Link::Elected { .. }) {
+        // The mandate excludes another primary, and the volume hides changes
+        // that may not be on both copies. Only an unknown state needs the peer.
+        if !volume.has_confirmed() {
+            let peer = synchronize(volume, link).map_err(|e| link.failed(e))?;
+            let _ = send(&peer, &[]);
+        }
+        return volume.query_confirmed(request);
+    }
     if retry_at.is_none_or(|time| Instant::now() >= time) {
         *retry_at = None;
-        match synchronize(volume, path) {
+        match synchronize(volume, link) {
             Ok(peer) => {
                 let _ = send(&peer, &[]);
             }
@@ -222,7 +375,7 @@ pub(crate) fn read(
                 eprintln!("replication: {e}, serving confirmed data");
                 *retry_at = Some(Instant::now() + OUTAGE_RETRY);
             }
-            Err(e) => return Err(disconnected(e)),
+            Err(e) => return Err(link.failed(e)),
         }
     }
     volume.query_confirmed(request)
@@ -230,8 +383,8 @@ pub(crate) fn read(
 
 /// The only writer of the shared tree. Requests are handled one at a time.
 pub(crate) struct Primary {
-    volume: Volume,
-    replica: PathBuf,
+    pub(crate) volume: Volume,
+    link: Link,
     leases: Leases,
     // Set while reads are served without contacting the replica.
     retry_at: Option<Instant>,
@@ -240,13 +393,39 @@ pub(crate) struct Primary {
 }
 
 impl Primary {
-    pub(crate) fn new(volume: Volume, replica: &Path) -> io::Result<Self> {
+    pub(crate) fn new(volume: Volume, link: Link) -> io::Result<Self> {
         Ok(Self {
             leases: Leases::new(volume.issued()?),
             volume,
-            replica: replica.into(),
+            link,
             retry_at: None,
             reclaim_at: Duration::ZERO,
+        })
+    }
+
+    /// Forget everything that only a primary tracks. The clients send their
+    /// open files again, as after a restart.
+    pub(crate) fn promoted(&mut self) -> io::Result<()> {
+        self.leases = Leases::new(self.volume.issued()?);
+        self.reclaim_at = Duration::ZERO;
+        Ok(())
+    }
+
+    fn status(&self) -> io::Result<Status> {
+        let confirmed = self.volume.confirmed().map(|head| head.seq);
+        let (access, reason) = match (confirmed, self.retry_at) {
+            (None, _) => (Access::None, "no contact with the replica since startup"),
+            (_, Some(_)) => (Access::Read, "the replica is offline"),
+            _ => (Access::Write, ""),
+        };
+        Ok(Status {
+            role: "primary".into(),
+            term: 0,
+            primary: None::<Id>,
+            seq: self.volume.head()?.seq,
+            confirmed,
+            access,
+            reason: reason.into(),
         })
     }
 
@@ -257,9 +436,9 @@ impl Primary {
             | Request::Sync
             | Request::OpenLocks
             | Request::GetLock { .. } => {
-                execute(&mut self.volume, &self.replica, request).inspect(|_| self.retry_at = None)
+                execute(&mut self.volume, &self.link, request).inspect(|_| self.retry_at = None)
             }
-            query => read(&mut self.volume, &self.replica, &mut self.retry_at, query),
+            query => read(&mut self.volume, &self.link, &mut self.retry_at, query),
         }?;
         if self.retry_at.is_none() {
             // The replica is back: do not wait to free postponed inodes.
@@ -307,6 +486,7 @@ impl Primary {
                 Err(io::Error::from_raw_os_error(libc::EPERM))
             }
             Request::Lease(token, action) => self.lease(token, action),
+            Request::Status => self.status().map(Reply::Status),
             request => self.execute(request),
         }
     }
@@ -379,6 +559,17 @@ impl Primary {
     }
 }
 
+/// Only the owner of the volume lock may replace a stale socket.
+pub(crate) fn bind(path: &Path) -> io::Result<UnixListener> {
+    if path
+        .symlink_metadata()
+        .is_ok_and(|m| m.file_type().is_socket())
+    {
+        std::fs::remove_file(path)?;
+    }
+    UnixListener::bind(path)
+}
+
 fn serve(dir: &Path, pair: &str, peer: Option<&Path>) -> io::Result<()> {
     let (role, socket) = if peer.is_some() {
         ("primary", "api.sock")
@@ -387,17 +578,10 @@ fn serve(dir: &Path, pair: &str, peer: Option<&Path>) -> io::Result<()> {
     };
     let mut volume = Volume::open(dir, pair, role)?;
     let path = dir.join(socket);
-    // Only the owner of the volume lock may replace a stale socket.
-    if path
-        .symlink_metadata()
-        .is_ok_and(|m| m.file_type().is_socket())
-    {
-        std::fs::remove_file(&path)?;
-    }
-    let listener = UnixListener::bind(&path)?;
+    let listener = bind(&path)?;
     eprintln!("{role} {} (seq {})", path.display(), volume.head()?.seq);
     if let Some(peer) = peer {
-        return Primary::new(volume, peer)?.run(listener);
+        return Primary::new(volume, Link::Fixed(peer.into()))?.run(listener);
     }
     for incoming in listener.incoming() {
         let stream = incoming?;
@@ -429,7 +613,7 @@ fn reclaim(dir: &Path, pair: &str, replica: &Path) -> io::Result<()> {
     } else {
         Request::Change(Change::Reclaim)
     };
-    execute(&mut volume, replica, request)?;
+    execute(&mut volume, &Link::Fixed(replica.into()), request)?;
     writeln!(
         io::stdout(),
         "reclaimed_bytes={unlinked_bytes} reclaimed_inodes={unlinked_inodes}"
@@ -594,6 +778,23 @@ pub fn run(args: Vec<OsString>) -> io::Result<()> {
     let change = match (cmd, rest) {
         ("primary", [pair, peer]) => return serve(socket, text(pair)?, Some(Path::new(peer))),
         ("replica", [pair]) => return serve(socket, text(pair)?, None),
+        ("node", [pair, name, peer, witness]) => {
+            let name = text(name)?.parse()?;
+            return crate::node::serve(
+                socket,
+                text(pair)?,
+                name,
+                Path::new(peer),
+                Path::new(witness),
+            );
+        }
+        ("witness", [pair]) => return crate::mandate::witness(socket, text(pair)?),
+        ("status", []) => {
+            let Reply::Status(status) = call(socket, Request::Status)? else {
+                return Err(invalid("expected status"));
+            };
+            return writeln!(io::stdout(), "{status}");
+        }
         ("reclaim", [pair, peer]) => return reclaim(socket, text(pair)?, Path::new(peer)),
         ("watch-locks", [id]) => {
             return crate::mount::watch(socket, text(id)?.parse().map_err(invalid)?);
