@@ -1,6 +1,7 @@
 //! Deterministic inode state machine shared by both volumes and journal replay.
 mod blocks;
 mod path;
+mod shared;
 mod store;
 mod undo;
 mod volume;
@@ -11,6 +12,7 @@ use crate::rpc::{encode, invalid, read_value};
 pub use blocks::BLOCK_SIZE;
 use blocks::{Blocks, Saved};
 use serde::{Deserialize, Serialize};
+pub use shared::Positioned;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Read, Write};
 use std::num::NonZeroU64;
@@ -597,10 +599,15 @@ impl Tree {
         self.volumes == volumes
     }
 
-    /// Stream the tree without holding more than one block in memory. Apart
+    /// Stream the tree and index the new checkpoint as we go. Apart
     /// from the volumes (version 7) and owners (version 8), this is the
     /// postcard encoding used since version 2.
-    pub fn save(&self, out: &mut impl Write, version: u8) -> io::Result<()> {
+    pub fn save(
+        &self,
+        out: &mut Positioned<impl Write>,
+        version: u8,
+        target: &mut Store,
+    ) -> io::Result<()> {
         let (volumes, owners) = (version >= 7, version >= 8);
         if volumes {
             out.write_all(&encode(&self.volumes.len())?)?;
@@ -623,15 +630,21 @@ impl Tree {
             for child in &n.children {
                 out.write_all(&encode(&child)?)?;
             }
-            n.data.save(&self.store, *ino, out)?;
+            n.data.save(&self.store, *ino, out, target)?;
         }
         out.write_all(&encode(&self.bytes())?)
     }
 
-    /// Rebuild the inode table and copy the blocks to an empty store. Check
+    /// Switch only after publication. Dropping the old store frees the
+    /// previous image and all the working files incorporated into this one.
+    pub fn replace_store(&mut self, store: Store) {
+        self.store = store;
+    }
+
+    /// Rebuild the inode table and index the blocks in the image. Check
     /// limits on the way: the caller only learns at the end of the stream
     /// whether its checksum was correct. valid() must still check the tree.
-    pub fn load(input: &mut impl Read, store: Store, version: u8) -> io::Result<Self> {
+    pub fn load(input: &mut Positioned<impl Read>, store: Store, version: u8) -> io::Result<Self> {
         let (volumes, owners) = (version >= 7, version >= 8);
         let bad = || invalid("invalid checkpoint tree");
         let mut tree = Self::with_store(store);
@@ -686,7 +699,7 @@ impl Tree {
             if links == 0 {
                 tree.unlinked.insert(ino);
             }
-            node.data = Blocks::load(&tree.store, ino, size, input)?;
+            node.data = Blocks::load(&mut tree.store, ino, size, input)?;
             if tree.nodes.insert(ino, node).is_some() {
                 return Err(bad());
             }

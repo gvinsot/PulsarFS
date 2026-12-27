@@ -615,8 +615,9 @@ pulsarfs compact "$api"
 Keep both services online. Run the command when the system is quiet.
 The primary queues other requests until the operation finishes.
 Leave enough free space on **each** disk for a new checkpoint while the
-previous checkpoint and journal files are still present.
-The services stream the checkpoint, so its size does not affect their memory.
+previous checkpoint, working files and journal are still present.
+The services stream the data and build a [block index](#1-storage) in memory.
+The old index remains in use until the new checkpoint is durable.
 The timeout for each computer is 120 seconds, plus one second for each 8 MiB of
 logical data. Meanwhile, opening files and lock requests fail with `EIO` after
 15 seconds, and other requests after 120 seconds. Stop the applications before
@@ -625,13 +626,20 @@ you compact large volumes on slow disks.
 1. A synchronizes B and checks that both services have the same journal history.
 2. B saves a checkpoint in a temporary file. It synchronizes the file,
    replaces the volume's `format` file and synchronizes the directory.
-   Then it removes the journal files covered by the checkpoint.
+   Then it removes the covered journal files, switches to the new checkpoint
+   and discards the old working files.
 3. After B confirms completion, A does the same steps. The next change
    uses the next sequence number.
 
 The checkpoint contains the directory tree, allocated blocks and the
 retained journal digests. Holes use no blocks. The checkpoint also keeps
 deleted inodes that applications still have open.
+Both computers now read unchanged blocks directly from their own `format`
+file. Changing one byte of a large file puts only the affected 4 KiB block
+in the working directory. Later changes to that block use the same copy.
+The journal still records each change. The next compaction combines the
+unchanged and modified blocks into one new checkpoint.
+
 Compaction does not free logical quota. A small journal can grow on disk
 after compaction. If the disk has no space for the checkpoint, compaction
 fails and the service keeps the existing journal.
@@ -734,11 +742,16 @@ The client can get an error, but the file can contain the new data after recover
 
 ### When the services start again
 
-Each service loads its checkpoint if it has one. It copies the file data to a
-working directory, `.live-0` or `.live-1`, and later reads it from there.
-A new start always rebuilds this directory, so you do not need to back it up.
-Startup time therefore depends on the amount of data. The service removes any remaining
-records covered by that checkpoint and replays all later records.
+Each service reads its entire checkpoint once to verify it and index its
+blocks. The same check runs when a replica receives a checkpoint.
+The service removes any remaining records covered by that checkpoint and
+replays all later records. Only blocks changed by those records need space
+in the working directory, `.live-0` or `.live-1`. A new start always rebuilds
+this directory, so you do not need to back it up.
+
+The service also verifies each group of shared blocks when it reads them.
+If the data has changed on disk, the read returns `EIO` and compaction
+cannot copy the damaged group into a new checkpoint.
 The service stops if a checkpoint or record is incorrect or a sequence
 number is missing between records.
 If B has more records than A, A stops automatic recovery.
@@ -767,6 +780,7 @@ files, limits per volume, owners and permissions, quota reclamation, journal cor
 recovery from the oldest verifiable backup and refusal of older backups.
 One test fills a volume with 128 MiB and 5,000 files, writes to a second one,
 and checks both after compaction, a restart and a transfer to a new replica.
+It also verifies that both working directories remain empty after these reads.
 It needs about 1 GiB in `TMPDIR` and takes one to two minutes on a slow disk.
 The last command uses two temporary mounts. It checks lock conflicts,
 shared access, independent ranges, blocking calls, interrupted waiters,
@@ -795,15 +809,19 @@ This includes read operations, except [during an outage of B](#if-the-computers-
 
 ### 1. Storage
 
-PulsarFS keeps file data on disk and the directory tree in memory. The memory
-of each service depends on the number of inodes and names, the digest history,
-and one bit for each 4 KiB block (at most 32 MiB for each TiB of quota).
-The [volume limits](#volume-limits) set the maximum, except for the digest history.
+PulsarFS keeps file data on disk. Each service holds the directory tree,
+digest history, allocation bitmaps and checkpoint index in memory.
+The bitmaps use one bit per 4 KiB block. The index groups each file into
+256 KiB ranges and skips ranges containing only holes. Each nonempty range
+uses 56 bytes for the location, shared blocks and checksum. For one large,
+fully allocated file, the bitmap and index together use about 256 MiB per TiB.
+Even a small read can require checking up to 256 KiB of checkpoint data.
 A mount also keeps the names of each directory while a program has it open.
 
-Each service stores the data up to twice, in the checkpoint and in the working
-directory, in addition to the journal. Compaction temporarily needs space for
-one more copy. If the journal does not fit on the disk of A, a change
+Each service stores the checkpoint, the journal and the blocks written
+since the checkpoint. Rewriting all the data can still fill the working
+directory with a full copy. Compaction temporarily needs space for one
+more checkpoint. If the journal does not fit on the disk of A, a change
 returns `ENOSPC`. If the disk of B is full, changes return `EIO`. A service
 stops if it cannot update its working directory. Free some disk space, then
 restart it.
@@ -815,8 +833,7 @@ against the quota [until the last descriptor is closed](#reclaim-deleted-files).
 Each deletion adds a second record to the journal when the inode is freed.
 
 Use [limited compaction](#limit-the-digest-history) to reduce the digest
-history. The next storage change is to share blocks between the checkpoint
-and the working directory.
+history.
 
 ### 2. Linux compatibility
 

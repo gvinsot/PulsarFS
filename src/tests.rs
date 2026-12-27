@@ -10,8 +10,8 @@ mod symlinks;
 mod volumes;
 
 use crate::fs::{
-    Attr, BLOCK_SIZE, CAPACITY, Change, Entry, Ids, MAX_IO, New, ROOT, Reply, Request, Seek, Store,
-    Tree,
+    Attr, BLOCK_SIZE, CAPACITY, Change, Entry, Ids, MAX_IO, New, Positioned, ROOT, Reply, Request,
+    Seek, Store, Tree,
 };
 use crate::journal::Volume;
 use crate::{rpc, service};
@@ -32,6 +32,15 @@ fn store() -> Store {
 }
 
 impl Tree {
+    pub fn encoded(&self, version: u8) -> Vec<u8> {
+        let mut out = Positioned {
+            inner: Vec::new(),
+            position: 0,
+        };
+        self.save(&mut out, version, &mut store()).unwrap();
+        out.inner
+    }
+
     pub fn new() -> Self {
         Self::with_store(store())
     }
@@ -45,9 +54,7 @@ impl Tree {
 }
 
 fn bytes(t: &Tree) -> Vec<u8> {
-    let mut bytes = Vec::new();
-    t.save(&mut bytes, 8).unwrap();
-    bytes
+    t.encoded(8)
 }
 
 fn image(v: &Volume) -> Vec<u8> {

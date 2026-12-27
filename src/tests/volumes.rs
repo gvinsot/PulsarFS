@@ -226,6 +226,7 @@ fn block_store_matches_a_byte_array_across_random_operations() {
         state % n
     };
     const MAX: u64 = 70 * BLOCK_SIZE; // Spans two words of the bitmap.
+    let tmp = tempdir().unwrap();
     let mut t = Tree::new();
     t.apply(create(ROOT, b"f", false), 1).unwrap();
     let mut model = Vec::new();
@@ -261,7 +262,14 @@ fn block_store_matches_a_byte_array_across_random_operations() {
             // The same contents and allocation must survive a checkpoint.
             let image = bytes(&t);
             let blocks = stat(&t, 2).blocks;
-            t = Tree::load(&mut image.as_slice(), store(), 8).unwrap();
+            let mut file = tempfile::tempfile().unwrap();
+            file.write_all(&image).unwrap();
+            let store = Store::backed(&tmp.path().join(step.to_string()), file).unwrap();
+            let mut input = Positioned {
+                inner: image.as_slice(),
+                position: 0,
+            };
+            t = Tree::load(&mut input, store, 8).unwrap();
             assert!(t.valid());
             assert_eq!(bytes(&t), image);
             assert_eq!(stat(&t, 2).blocks, blocks);

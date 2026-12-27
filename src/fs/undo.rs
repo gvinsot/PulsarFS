@@ -103,7 +103,9 @@ impl Tree {
         if node.volume == ino {
             self.volumes.remove(&ino);
         }
-        if node.data.sectors() != 0 {
+        // A file truncated or punched down to zero allocated blocks can
+        // still own a working file or checkpoint index.
+        if matches!(node.kind, super::NodeKind::File) {
             self.undo.operations.push((ino, Operation::Remove));
         }
         self.unlinked.remove(&ino);

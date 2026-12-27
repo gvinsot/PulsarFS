@@ -1,12 +1,12 @@
 //! Sparse file contents. The tree validates offsets and charges logical size
 //! against the volume quota before it changes any blocks. Only the allocation
-//! bitmap stays in memory: one bit per 4 KiB up to the last allocated block,
-//! or at most 32 MiB for each TiB of quota, however fragmented the files are.
+//! bitmap is needed here: one bit per 4 KiB up to the last allocated block.
+//! The store tracks which allocated blocks still refer to the checkpoint.
+use super::shared::{Builder, Positioned};
 use super::store::{Operation, Store};
 use super::{Result, Seek};
 use crate::rpc::{encode, invalid, read_value};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::FileExt;
 
 pub const BLOCK_SIZE: u64 = 4096;
 const BLOCK: usize = BLOCK_SIZE as usize;
@@ -107,7 +107,7 @@ impl Blocks {
 
     pub fn read(&self, store: &Store, ino: u64, start: u64, end: u64) -> io::Result<Vec<u8>> {
         let mut data = vec![0; (end - start) as usize];
-        let mut file = None;
+        let mut file = store.reader(ino);
         let mut position = start;
         while let Some(index) = self.next(position / BLOCK_SIZE, true) {
             let from = position.max(index * BLOCK_SIZE);
@@ -116,15 +116,10 @@ impl Blocks {
             }
             let hole = self.next(index, false).unwrap_or(u64::MAX / BLOCK_SIZE);
             position = end.min(hole * BLOCK_SIZE);
-            if file.is_none() {
-                file = Some(store.open(ino)?);
-            }
             let range = (from - start) as usize..(position - start) as usize;
             // Allocated blocks are always complete in the store, so a short
             // read is an error and can never be mistaken for a hole.
-            file.as_ref()
-                .unwrap()
-                .read_exact_at(&mut data[range], from)?;
+            file.read_exact_at(&mut data[range], from)?;
             if position == end {
                 break;
             }
@@ -242,33 +237,51 @@ impl Blocks {
     }
 
     /// Write a postcard map from block index to a 4 KiB byte string.
-    pub fn save(&self, store: &Store, ino: u64, out: &mut impl Write) -> io::Result<()> {
+    pub fn save(
+        &self,
+        store: &Store,
+        ino: u64,
+        out: &mut Positioned<impl Write>,
+        target: &mut Store,
+    ) -> io::Result<()> {
         out.write_all(&encode(&self.count)?)?;
         if self.count == 0 {
             return Ok(());
         }
-        let file = store.open(ino)?;
+        let mut file = store.reader(ino);
+        let mut builder = Builder::default();
         let mut block = [0; BLOCK];
         let mut next = 0;
         while let Some(index) = self.next(next, true) {
             file.read_exact_at(&mut block, index * BLOCK_SIZE)?;
+            let start = out.position;
             out.write_all(&encode(&(index, BLOCK_SIZE))?)?;
             out.write_all(&block)?;
+            builder.record(index, start, out.position, &block);
             next = index + 1;
+        }
+        if let Some(groups) = builder.finish() {
+            target.index.insert(ino, groups);
         }
         Ok(())
     }
 
-    pub fn load(store: &Store, ino: u64, size: u64, input: &mut impl Read) -> io::Result<Self> {
+    pub fn load(
+        store: &mut Store,
+        ino: u64,
+        size: u64,
+        input: &mut Positioned<impl Read>,
+    ) -> io::Result<Self> {
         let mut blocks = Self::default();
         let count: u64 = read_value(input)?;
         if count == 0 {
             return Ok(blocks);
         }
-        let file = store.open_write(ino)?;
+        let mut builder = Builder::default();
         let mut block = [0; BLOCK];
         let mut next = 0;
         for _ in 0..count {
+            let start = input.position;
             let (index, len): (u64, u64) = read_value(input)?;
             // Check before growing the bitmap. Keys must also be sorted.
             if len != BLOCK_SIZE || index < next || index >= size.div_ceil(BLOCK_SIZE) {
@@ -280,9 +293,12 @@ impl Blocks {
             if block[used..].iter().any(|&b| b != 0) {
                 return Err(invalid("data past the end of a file"));
             }
-            file.write_all_at(&block, index * BLOCK_SIZE)?;
+            builder.record(index, start, input.position, &block);
             blocks.insert(index);
             next = index + 1;
+        }
+        if let Some(groups) = builder.finish() {
+            store.index.insert(ino, groups);
         }
         Ok(blocks)
     }

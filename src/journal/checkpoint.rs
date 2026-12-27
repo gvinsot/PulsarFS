@@ -14,9 +14,10 @@
 //! These prefixes identify the format even without the role header.
 //!
 //! Images are as large as the allocated data, so every path streams them:
-//! compaction from the block store, transfers and loading into a new one.
+//! compaction, transfers and loading. Each path indexes the same bytes
+//! in place, keeping a handle to the file that contains them.
 use super::{Digest, History, LIVE, Volume};
-use crate::fs::{Store, Tree};
+use crate::fs::{Positioned, Store, Tree};
 use crate::locks::Table;
 use crate::rpc::{encode, invalid, read_value};
 use std::fs::{self, File};
@@ -180,7 +181,7 @@ impl Volume {
         if header == legacy.as_bytes() && file.metadata()?.len() == header.len() as u64 {
             return Ok(());
         }
-        let (checkpoint, history, tree, _) = self.decode_image(file, None)?;
+        let (checkpoint, history, tree, _) = self.decode_image(&file, file.try_clone()?, None)?;
         if header != checkpoint.header.as_bytes() {
             return Err(invalid("wrong volume format, pair or role"));
         }
@@ -197,11 +198,12 @@ impl Volume {
         self.hidden = false;
     }
 
-    /// Decode an image into the unused working directory. With `output`,
-    /// also write a pending checkpoint that only lacks its final header.
+    /// Decode an image and pin its local backing file. During a transfer this
+    /// is the pending output file, which only lacks its final header.
     fn decode_image(
         &self,
         mut input: impl Read,
+        backing: File,
         mut output: Option<File>,
     ) -> io::Result<(Checkpoint, History, Tree, Option<File>)> {
         let mut digest = [0; 32];
@@ -218,7 +220,10 @@ impl Volume {
                 sink: &mut sink,
             },
         );
-        let input = &mut body;
+        let input = &mut Positioned {
+            inner: &mut body,
+            position: (header_len(&self.identity) + digest.len()) as u64,
+        };
         let (mut first, mut retired, mut locks) = (0u64, 0u64, Table::default());
         // Versions 2 and 3 have the same layout.
         let mut layout = 3;
@@ -270,7 +275,7 @@ impl Volume {
         if !history.extends(&self.history) {
             return Err(invalid("checkpoint does not extend local history"));
         }
-        let store = Store::create(&self.dir.join(LIVE[1 - self.live]))?;
+        let store = Store::backed(&self.dir.join(LIVE[1 - self.live]), backing)?;
         let mut tree = Tree::load(input, store, layout)?;
         if input.read(&mut [0])? != 0 {
             return Err(invalid("trailing bytes"));
@@ -345,11 +350,15 @@ impl Volume {
         Ok(())
     }
 
-    fn write_image(&self, seq: u64, first: u64, mut file: File) -> io::Result<Checkpoint> {
+    fn write_image(&self, seq: u64, first: u64, mut file: File) -> io::Result<(Checkpoint, Store)> {
         let digests = self.history.since(first);
         let header = header_len(&self.identity);
         file.write_all(&vec![0; header + size_of::<Digest>()])?;
-        let mut out = BufWriter::with_capacity(BUFFER, Sink::new(&self.seed, Some(file)));
+        let mut store = Store::backed(&self.dir.join(LIVE[1 - self.live]), file.try_clone()?)?;
+        let mut out = Positioned {
+            inner: BufWriter::with_capacity(BUFFER, Sink::new(&self.seed, Some(file))),
+            position: (header + size_of::<Digest>()) as u64,
+        };
         let retired = self.tree.retired;
         let locks = &self.tree.locks;
         let version = version(first, &self.tree);
@@ -369,13 +378,13 @@ impl Volume {
         for digest in digests {
             out.write_all(digest)?;
         }
-        self.tree.save(&mut out, version)?;
-        let sink = out.into_inner().map_err(|e| e.into_error())?;
+        self.tree.save(&mut out, version, &mut store)?;
+        let sink = out.inner.into_inner().map_err(|e| e.into_error())?;
         let checkpoint = self.checkpoint(seq, first, sink.digest(), &self.tree);
         let file = sink.file.unwrap();
         file.write_all_at(&checkpoint.digest, header as u64)?;
         seal(&file, &checkpoint)?;
-        Ok(checkpoint)
+        Ok((checkpoint, store))
     }
 
     pub fn compact(&mut self, keep: Option<NonZeroU64>) -> io::Result<()> {
@@ -404,9 +413,12 @@ impl Volume {
         if self.history.since(first).len() > MAX_DIGESTS {
             return Err(invalid("digest history too long, use --keep-digests"));
         }
-        let checkpoint = self.write_pending(|volume, file| volume.write_image(seq, first, file))?;
+        let (checkpoint, store) =
+            self.write_pending(|volume, file| volume.write_image(seq, first, file))?;
         self.publish()?;
         self.checkpoint = Some(checkpoint);
+        self.tree.replace_store(store);
+        self.live = 1 - self.live;
         // Only release memory after the new marker and its directory are durable.
         self.history.retain_from(first);
         Ok(())
@@ -414,7 +426,8 @@ impl Volume {
 
     pub fn install(&mut self, image: impl Read) -> io::Result<()> {
         let (checkpoint, history, tree) = self.write_pending(|volume, file| {
-            let (checkpoint, history, tree, file) = volume.decode_image(image, Some(file))?;
+            let (checkpoint, history, tree, file) =
+                volume.decode_image(image, file.try_clone()?, Some(file))?;
             seal(&file.unwrap(), &checkpoint)?;
             Ok((checkpoint, history, tree))
         })?;
@@ -442,7 +455,7 @@ fn limited_checkpoint_checks_sequence_ranges_before_publication() {
     let image = |first: u64, count| {
         let digests = vec![[1u8; 32]; count];
         let mut body = encode(&(0u8, 0u8, first, 0u64, digests)).unwrap();
-        Tree::new().save(&mut body, 5).unwrap();
+        body.extend(Tree::new().encoded(5));
         [super::checksum(&seed, &body).as_slice(), &body].concat()
     };
     for (first, count) in [(0, 2), (1, 2), (2, 0), (u64::MAX, 2)] {

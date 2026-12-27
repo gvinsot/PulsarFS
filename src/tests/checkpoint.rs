@@ -1,5 +1,87 @@
 use super::*;
 use std::num::NonZeroU64;
+use std::os::unix::fs::FileExt;
+
+#[test]
+fn shared_blocks_change_only_after_confirmation_and_survive_replay() {
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path().join("v");
+    let open = || Volume::open(&dir, "test", "primary").unwrap();
+    let mut v = open();
+    commit(&mut v, create(ROOT, b"f", false));
+    let mut expected = vec![b'a'; 130 * BLOCK_SIZE as usize];
+    commit(&mut v, write(None, &expected));
+    v.confirm().unwrap();
+    v.compact(None).unwrap();
+    let checkpoint = image(&v);
+    let live = dir.join(".live-1/0000000000000002");
+    assert!(!live.exists());
+
+    // Both partial edges are shared, on opposite sides of a group boundary.
+    let start = 64 * BLOCK_SIZE - 2;
+    let record = v.prepare(write(Some(start), b"edge"), 1).unwrap();
+    v.append_unconfirmed(&record).unwrap();
+    assert_eq!(data(v.query_confirmed(read(0)).unwrap()), expected);
+    assert!(!live.exists());
+    v.confirm().unwrap();
+    expected[start as usize..start as usize + 4].copy_from_slice(b"edge");
+    assert_eq!(data(v.query(read(0)).unwrap()), expected);
+    assert_eq!(live.metadata().unwrap().len(), 65 * BLOCK_SIZE);
+
+    // Whole blocks disappear without a copy. Partial edges and later writes
+    // into the hole must never bring back the discarded checkpoint data.
+    let from = BLOCK_SIZE + 1;
+    let to = 4 * BLOCK_SIZE + 2;
+    commit(&mut v, punch(from, to - from));
+    expected[from as usize..to as usize].fill(0);
+    commit(&mut v, write(Some(2 * BLOCK_SIZE + 3), b"x"));
+    expected[2 * BLOCK_SIZE as usize + 3] = b'x';
+    let cut = 128 * BLOCK_SIZE + 3;
+    commit(&mut v, truncate(cut));
+    commit(&mut v, truncate(expected.len() as u64));
+    expected[cut as usize..].fill(0);
+    assert_eq!(data(v.query(read(0)).unwrap()), expected);
+    assert_eq!(image(&v), checkpoint);
+    drop(v);
+
+    let mut v = open();
+    assert_eq!(data(v.query(read(0)).unwrap()), expected);
+    v.compact(NonZeroU64::new(1)).unwrap();
+    assert!(!live.exists());
+    assert_eq!(data(v.query(read(0)).unwrap()), expected);
+    drop(v);
+    assert_eq!(data(open().query(read(0)).unwrap()), expected);
+}
+
+#[test]
+fn damaged_shared_data_is_never_returned_or_published_in_a_new_checkpoint() {
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path().join("v");
+    let mut v = Volume::open(&dir, "test", "primary").unwrap();
+    commit(&mut v, create(ROOT, b"f", false));
+    commit(&mut v, write(None, b"checkpoint payload"));
+    v.compact(None).unwrap();
+    let marker = dir.join("format");
+    let bytes = fs::read(&marker).unwrap();
+    let pos = bytes.windows(7).position(|w| w == b"payload").unwrap() as u64;
+    let file = fs::OpenOptions::new().write(true).open(&marker).unwrap();
+    commit(&mut v, write(Some(64 * BLOCK_SIZE), b"new"));
+    file.write_all_at(b"X", pos).unwrap();
+    assert_eq!(
+        v.query(read(0)).unwrap_err().raw_os_error(),
+        Some(libc::EIO)
+    );
+    assert!(v.compact(None).is_err());
+    assert_eq!(v.base(), 2);
+    assert!(v.record(3).is_ok());
+    assert!(!dir.join(".pending").exists());
+    assert_eq!(data(v.query(read(64 * BLOCK_SIZE)).unwrap()), b"new");
+
+    file.write_all_at(b"p", pos).unwrap();
+    v.compact(None).unwrap();
+    assert!(data(v.query(read(0)).unwrap()).starts_with(b"checkpoint payload"));
+    assert_eq!(data(v.query(read(64 * BLOCK_SIZE)).unwrap()), b"new");
+}
 
 #[test]
 fn first_symlink_upgrades_only_the_checkpoint_that_contains_it() {
@@ -239,22 +321,33 @@ fn interrupted_checkpoint_transfer_keeps_the_old_replica() {
     let mut b = open();
     commit(&mut a, create(ROOT, b"f", false));
     b.append(&a.record(1).unwrap()).unwrap();
+    commit(&mut a, write(Some(BLOCK_SIZE), b"base"));
+    b.append(&a.record(2).unwrap()).unwrap();
+    b.compact(None).unwrap();
+    commit(&mut a, write(Some(0), b"live"));
+    b.append(&a.record(3).unwrap()).unwrap();
+    let expected = data(b.query(read(0)).unwrap());
     let before = b.head().unwrap();
     commit(&mut a, write(None, b"data"));
     a.compact(None).unwrap();
     let (client, server) = UnixStream::pair().unwrap();
     let peer = thread::spawn(move || {
         assert!(service::replica(&mut b, &server).is_err());
+        b
     });
     rpc::receive(&client).unwrap();
     rpc::send(&client, b"I").unwrap();
     rpc::send(&client, &image(&a)).unwrap();
     drop(client); // Even a complete image needs an explicit end frame.
-    peer.join().unwrap();
+    let b = peer.join().unwrap();
+    // Neither the pinned image nor the working file may be replaced.
+    assert_eq!(data(b.query(read(0)).unwrap()), expected);
+    drop(b);
     let b = open();
     assert_eq!(b.head().unwrap(), before);
-    assert!(b.record(1).is_ok());
-    assert!(data(b.query(read(0)).unwrap()).is_empty());
+    assert_eq!(b.base(), 2);
+    assert!(b.record(3).is_ok());
+    assert_eq!(data(b.query(read(0)).unwrap()), expected);
 }
 
 #[test]

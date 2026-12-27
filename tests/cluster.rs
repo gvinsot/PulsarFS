@@ -847,6 +847,22 @@ fn a_full_volume_does_not_affect_another_after_compaction_and_restart() {
 
     ok(root, &["compact"]);
     assert_eq!(check(), counters);
+    // The full 131 MiB should be readable on both nodes without a second
+    // copy in either working directory, including after a fresh transfer.
+    let check_shared = || {
+        for node in ["a", "b"] {
+            let mut active = 0;
+            for name in [".live-0", ".live-1"] {
+                let path = root.join(node).join(name);
+                if path.exists() {
+                    active += 1;
+                    assert_eq!(fs::read_dir(&path).unwrap().count(), 0, "{path:?}");
+                }
+            }
+            assert_eq!(active, 1);
+        }
+    };
+    check_shared();
     let same_checkpoints = || {
         let a = fs::read(root.join("a/format")).unwrap();
         let b = fs::read(root.join("b/format")).unwrap();
@@ -867,6 +883,7 @@ fn a_full_volume_does_not_affect_another_after_compaction_and_restart() {
     let b = replica(root);
     let a = primary(root);
     assert_eq!(check(), counters);
+    check_shared();
     refused(&["create", "v1/one-more"], b"");
     ok(root, &["append", "v2/f", ""]);
     drop(b);
@@ -875,6 +892,7 @@ fn a_full_volume_does_not_affect_another_after_compaction_and_restart() {
     fs::rename(root.join("b"), root.join("old")).unwrap();
     let b = replica(root);
     assert_eq!(check(), counters);
+    check_shared();
     same_checkpoints();
     ok(root, &["create", "v2/g"]);
     assert_eq!(logs(root, "a"), logs(root, "b"));

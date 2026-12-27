@@ -20,6 +20,7 @@ const READDIR: u32 = 28;
 const RELEASEDIR: u32 = 29;
 const OPEN: u32 = 14;
 const READ: u32 = 15;
+const WRITE: u32 = 16;
 const RELEASE: u32 = 18;
 const INIT: u32 = 26;
 const LOOKUP: u32 = 1;
@@ -135,6 +136,17 @@ impl Kernel {
         self.call(READ, ino, &body)
     }
 
+    fn write(&self, ino: u64, offset: u64, bytes: &[u8]) {
+        let mut body = vec![0; 40];
+        body[..8].copy_from_slice(&ino.to_ne_bytes());
+        body[8..16].copy_from_slice(&offset.to_ne_bytes());
+        body[16..20].copy_from_slice(&(bytes.len() as u32).to_ne_bytes());
+        body[32..36].copy_from_slice(&libc::O_RDWR.to_ne_bytes());
+        body.extend_from_slice(bytes);
+        let reply = self.call(WRITE, ino, &body).unwrap();
+        assert_eq!(&reply[..4], (bytes.len() as u32).to_ne_bytes());
+    }
+
     fn release(&self, ino: u64) {
         let mut body = vec![0; 24];
         body[..8].copy_from_slice(&ino.to_ne_bytes());
@@ -201,6 +213,34 @@ fn pair(dir: &Path) -> std::path::PathBuf {
     let primary = Primary::new(volume, &socket).unwrap();
     thread::spawn(move || primary.run(listener));
     api
+}
+
+#[test]
+fn open_mounts_share_changes_to_an_unlinked_file_across_compactions() {
+    let tmp = tempdir().unwrap();
+    let api = pair(tmp.path());
+    let a = Kernel::mount(&api);
+    let b = Kernel::mount(&api);
+    let ino = a.create("shared");
+    let mut expected = vec![b'x'; 3 * BLOCK_SIZE as usize];
+    a.write(ino, 0, &expected);
+    b.open(ino).unwrap();
+    b.unlink("shared");
+    rpc::call(&api, Request::Compact(None)).unwrap();
+    let read = || b.read(ino, (3 * BLOCK_SIZE) as u32).unwrap();
+    assert_eq!(read(), expected);
+
+    // The middle block becomes private to the working file. Both neighbors
+    // still come from the checkpoint, including on the other mount.
+    let at = BLOCK_SIZE as usize + 7;
+    a.write(ino, at as u64, b"new");
+    expected[at..at + 3].copy_from_slice(b"new");
+    assert_eq!(read(), expected);
+    a.release(ino);
+    rpc::call(&api, Request::Compact(None)).unwrap();
+    assert_eq!(read(), expected);
+    b.release(ino);
+    assert_eq!(usage(&api), (0, 1));
 }
 
 #[test]
