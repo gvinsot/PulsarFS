@@ -1,7 +1,7 @@
 //! Thin Linux FUSE adapter. Keep page, name and attribute caches out of the
 //! coherence protocol until we have cross-mount invalidations.
 mod locking;
-use crate::fs::{Attr, BLOCK_SIZE, Change, Entry, Kind, Reply, Request as Op, Seek};
+use crate::fs::{Attr, BLOCK_SIZE, Change, Entry, Ids, Kind, New, Reply, Request as Op, Seek};
 use crate::locks::{Lock, Owner as LockKey};
 use crate::{lease, rpc, service::timestamp};
 use fuser::*;
@@ -11,7 +11,6 @@ use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -38,29 +37,33 @@ struct Mount {
     socket: PathBuf,
     session: lease::Session,
     locks: std::sync::mpsc::Sender<Event>,
-    uid: u32,
-    gid: u32,
+    // Shown for inodes from earlier versions, which recorded no owner.
+    unowned: Ids,
     directories: Mutex<Handles>,
 }
 
 pub(crate) fn filesystem(socket: &Path) -> io::Result<impl Filesystem + use<>> {
-    let owner = std::fs::metadata("/proc/self")?;
     Ok(Mount {
         socket: socket.canonicalize()?,
         session: lease::Session::new(socket)?,
         locks: locking::worker(socket.canonicalize()?)?,
-        uid: owner.uid(),
-        gid: owner.gid(),
+        unowned: Ids::current()?,
         directories: Mutex::default(),
     })
 }
 
-pub fn session(socket: &Path, dir: &Path) -> io::Result<Session<impl Filesystem>> {
+/// Linux checks owners and permissions on every node, always with current
+/// attributes because their cache lifetime is zero. Without `shared`, it also
+/// refuses all users except the one who mounts.
+pub fn session(socket: &Path, dir: &Path, shared: bool) -> io::Result<Session<impl Filesystem>> {
     rpc::call(socket, Op::Sync)?;
     if dir.read_dir()?.next().is_some() {
         return Err(io::Error::other("mountpoint must be empty"));
     }
     let mut config = Config::default();
+    if shared {
+        config.acl = SessionACL::All;
+    }
     config.mount_options = vec![
         MountOption::FSName("pulsarfs".into()),
         MountOption::DefaultPermissions,
@@ -75,6 +78,14 @@ fn entry(parent: INodeNo, name: &OsStr) -> Entry {
     Entry {
         parent: parent.0,
         name: name.as_bytes().to_vec(),
+    }
+}
+
+/// The kernel's choice for a new inode: the caller's file system IDs.
+fn ids(owner: Owner) -> Ids {
+    Ids {
+        uid: owner.uid,
+        gid: owner.gid,
     }
 }
 
@@ -134,7 +145,9 @@ impl Mount {
             mode,
             mtime,
             links,
+            owner,
         } = attr;
+        let Ids { uid, gid } = owner.unwrap_or(self.unowned);
         let time = UNIX_EPOCH + Duration::from_nanos(mtime);
         FileAttr {
             ino: INodeNo(ino),
@@ -143,8 +156,8 @@ impl Mount {
             kind: file_type(kind),
             perm: mode,
             nlink: links,
-            uid: self.uid,
-            gid: self.gid,
+            uid,
+            gid,
             atime: time,
             mtime: time,
             ctime: time,
@@ -289,13 +302,15 @@ impl Filesystem for Mount {
         parent: INodeNo,
         name: &OsStr,
         target: &Path,
-        _: Owner,
+        owner: Owner,
         _: &[SecurityContext<'_>],
         reply: ReplyEntry,
     ) {
-        let change = Change::Symlink {
+        let change = Change::Make {
             entry: entry(parent, name),
-            target: target.as_os_str().as_bytes().to_vec(),
+            new: New::Symlink(target.as_os_str().as_bytes().to_vec()),
+            mode: 0o777,
+            owner: ids(owner),
         };
         self.respond_entry(Op::Change(change), reply);
     }
@@ -339,11 +354,6 @@ impl Filesystem for Mount {
         _: bool,
         reply: ReplyAttr,
     ) {
-        if changes.uid.is_some_and(|id| id != self.uid)
-            || changes.gid.is_some_and(|id| id != self.gid)
-        {
-            return reply.error(Errno::EPERM);
-        }
         let mtime = match changes.mtime {
             None => None,
             Some(time) => {
@@ -357,11 +367,15 @@ impl Filesystem for Mount {
                 Some(value)
             }
         };
-        let change = Change::Set {
+        // Linux has already checked that the caller may change these.
+        let change = Change::SetAttr {
             ino: ino.0,
             size: changes.size,
             mode: changes.mode.map(|m| m.bits()),
             mtime,
+            uid: changes.uid,
+            gid: changes.gid,
+            unowned: Some(self.unowned),
         };
         match self.attr(Op::Change(change)) {
             Ok(attr) => reply.attr(&TTL, &attr),
@@ -376,14 +390,15 @@ impl Filesystem for Mount {
         name: &OsStr,
         mode: Mode,
         _: Mode,
-        _: Owner,
+        owner: Owner,
         _: &[SecurityContext<'_>],
         reply: ReplyEntry,
     ) {
-        let change = Change::Create {
+        let change = Change::Make {
             entry: entry(parent, name),
-            dir: true,
+            new: New::Directory,
             mode: mode.bits(),
+            owner: ids(owner),
         };
         self.respond_entry(Op::Change(change), reply);
     }
@@ -397,11 +412,12 @@ impl Filesystem for Mount {
         _: Mode,
         _: OpenFlags,
         _: bool,
-        _: Owner,
+        owner: Owner,
         _: &[SecurityContext<'_>],
         reply: ReplyCreate,
     ) {
-        match self.session.create(entry(parent, name), mode.bits()) {
+        let entry = entry(parent, name);
+        match self.session.create(entry, mode.bits(), ids(owner)) {
             Ok(attr) => {
                 let attr = self.file_attr(attr);
                 reply.created(&TTL, &attr, Generation(0), FileHandle(attr.ino.0), DIRECT);

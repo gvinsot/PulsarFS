@@ -261,7 +261,7 @@ fn block_store_matches_a_byte_array_across_random_operations() {
             // The same contents and allocation must survive a checkpoint.
             let image = bytes(&t);
             let blocks = stat(&t, 2).blocks;
-            t = Tree::load(&mut image.as_slice(), store(), true).unwrap();
+            t = Tree::load(&mut image.as_slice(), store(), 8).unwrap();
             assert!(t.valid());
             assert_eq!(bytes(&t), image);
             assert_eq!(stat(&t, 2).blocks, blocks);
@@ -420,6 +420,31 @@ fn rollback_restores_the_tree_for_every_kind_of_change() {
             entry: entry(ROOT, b"s"), // 6
             target: b"v/f".to_vec(),
         },
+        Change::Make {
+            entry: entry(2, b"o"), // 7
+            new: New::File,
+            mode: 0o600,
+            owner: OWNER,
+        },
+        Change::SetAttr {
+            ino: 7,
+            size: Some(9),
+            mode: Some(0o1640),
+            mtime: Some(3),
+            uid: Some(1),
+            gid: None,
+            unowned: None,
+        },
+        Change::SetAttr {
+            ino: 3, // Without an owner so far.
+            size: None,
+            mode: None,
+            mtime: None,
+            uid: None,
+            gid: Some(4),
+            unowned: Some(OWNER),
+        },
+        remove(2, b"o", false),
         Change::Limit {
             ino: 2,
             limits: Limits {

@@ -1,18 +1,26 @@
 use super::Driver;
-use crate::fs::{Change, Limits, Reply, Request};
+use crate::fs::{Change, Ids, Limits, New, Reply, Request};
 use crate::rpc;
 use serde_json::json;
 use std::collections::HashMap;
 use std::fs;
-use std::os::unix::fs::{MetadataExt, symlink};
+use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use tempfile::tempdir;
 
 /// Stand in for the primary: create volumes as directories in `tmp`, where a
 /// real driver would see them through the mount.
 fn api(tmp: &Path) -> PathBuf {
+    recording_api(tmp, Arc::default())
+}
+
+type Rights = Arc<Mutex<Vec<(u16, Ids)>>>;
+
+/// Also record the initial rights of each requested volume.
+fn recording_api(tmp: &Path, asked: Rights) -> PathBuf {
     let socket = tmp.join("api.sock");
     let listener = UnixListener::bind(&socket).unwrap();
     let root = tmp.join(".pulsarfs-docker");
@@ -21,11 +29,20 @@ fn api(tmp: &Path) -> PathBuf {
         for peer in listener.incoming() {
             let peer = peer.unwrap();
             let reply = match rpc::decode(&rpc::receive(&peer).unwrap()).unwrap() {
-                Request::Change(Change::Volume { entry, limits, .. }) => {
+                Request::Change(Change::Make {
+                    entry,
+                    new: New::Volume(limits),
+                    mode,
+                    owner,
+                }) => {
                     assert_eq!(entry.parent, root.metadata().unwrap().ino());
                     let path = root.join(str::from_utf8(&entry.name).unwrap());
+                    // Only root could apply the owner here.
+                    asked.lock().unwrap().push((mode, owner));
                     fs::create_dir(&path)
                         .map(|()| {
+                            let rights = fs::Permissions::from_mode(mode.into());
+                            fs::set_permissions(&path, rights).unwrap();
                             volumes.insert(path.metadata().unwrap().ino(), limits);
                             Reply::Done
                         })
@@ -78,6 +95,43 @@ fn volume_options_set_limits_and_never_silently_differ() {
     create("old", json!({})).unwrap();
     assert!(create("old", json!({"size": "64M"})).is_err());
     assert!(!root.join("bad").exists());
+}
+
+#[test]
+fn volume_options_set_initial_rights_only_once() {
+    let tmp = tempdir().unwrap();
+    let asked = Rights::default();
+    let api = recording_api(tmp.path(), Arc::clone(&asked));
+    let mut driver = Driver::open(&api, tmp.path()).unwrap();
+    let mut create = |name: &str, opts: serde_json::Value| {
+        let body = json!({"Name": name, "Opts": opts}).to_string();
+        driver.request("/VolumeDriver.Create", body.as_bytes())
+    };
+    let app = json!({"uid": "1000", "gid": "1001", "mode": "1770"});
+    create("app", app.clone()).unwrap();
+    create("root", json!({})).unwrap();
+    let rights = |mode, uid, gid| (mode, Ids { uid, gid });
+    let expected = [rights(0o1770, 1000, 1001), rights(0o700, 0, 0)];
+    assert_eq!(*asked.lock().unwrap(), expected);
+
+    // The application changed the mode. Its next node repeats the request.
+    let path = tmp.path().join(".pulsarfs-docker/app");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o750)).unwrap();
+    create("app", app).unwrap();
+    assert_eq!(path.metadata().unwrap().mode() & 0o7777, 0o750);
+    assert_eq!(asked.lock().unwrap().len(), 2);
+
+    for opts in [
+        json!({"uid": "alice"}),
+        json!({"uid": "-1"}),
+        json!({"gid": "4294967295"}),
+        json!({"gid": ""}),
+        json!({"mode": "rwx"}),
+        json!({"mode": "0800"}),
+        json!({"mode": "10000"}),
+    ] {
+        assert!(create("bad", opts).is_err());
+    }
 }
 
 #[test]

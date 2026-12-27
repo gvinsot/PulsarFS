@@ -15,6 +15,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Read, Write};
 use std::num::NonZeroU64;
 use std::ops::Bound;
+use std::os::unix::fs::MetadataExt;
 use store::Operation;
 pub use store::Store;
 use undo::Undo;
@@ -32,7 +33,43 @@ pub const EXTRA_LINKS: u64 = 2048;
 // Approximate encoded size of one directory page. It must leave room for one
 // more entry in an RPC frame and keep the primary responsive between pages.
 const PAGE: usize = 256 * 1024;
+const SETGID: u16 = libc::S_ISGID as u16;
+/// Permission bits, including set-user-ID, set-group-ID and sticky.
+pub const MODE: u16 = 0o7777;
 pub type Result<T> = std::result::Result<T, i32>;
+
+/// Numeric owner of an inode, identical on every node.
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Ids {
+    pub uid: u32,
+    pub gid: u32,
+}
+
+impl Ids {
+    /// Linux reserves the highest value for "no change".
+    pub fn valid(self) -> bool {
+        self.uid != u32::MAX && self.gid != u32::MAX
+    }
+
+    /// The owner of the current process. A mount shows it for inodes without
+    /// a recorded owner.
+    pub fn current() -> io::Result<Self> {
+        let process = std::fs::metadata("/proc/self")?;
+        Ok(Self {
+            uid: process.uid(),
+            gid: process.gid(),
+        })
+    }
+}
+
+/// The kind of an inode to create with an owner.
+#[derive(Debug, Serialize, Deserialize)]
+pub enum New {
+    File,
+    Directory,
+    Symlink(Vec<u8>),
+    Volume(Limits),
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Entry {
@@ -115,6 +152,26 @@ pub enum Change {
         ino: u64,
         limits: Limits,
     },
+    /// Replaces Create, Symlink and Volume, which record no owner. Older
+    /// journals still contain them.
+    Make {
+        entry: Entry,
+        new: New,
+        mode: u16,
+        owner: Ids,
+    },
+    /// Like Set, but with an owner and all permission bits.
+    SetAttr {
+        ino: u64,
+        size: Option<u64>,
+        mode: Option<u16>,
+        mtime: Option<u64>,
+        uid: Option<u32>,
+        gid: Option<u32>,
+        /// The owner that the client sees if the inode has none. A change of
+        /// the owner or permissions records it.
+        unowned: Option<Ids>,
+    },
 }
 
 #[derive(Debug, Copy, Clone, Serialize, Deserialize)]
@@ -179,6 +236,8 @@ pub struct Attr {
     pub mode: u16,
     pub mtime: u64,
     pub links: u32,
+    /// Absent if an earlier version created the inode.
+    pub owner: Option<Ids>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -230,6 +289,7 @@ struct Node {
     kind: NodeKind,
     size: u64,
     mode: u16,
+    owner: Option<Ids>,
     mtime: u64,
     links: u32,
     // Only directories have a unique parent. For other inodes this field
@@ -249,7 +309,8 @@ impl Node {
         Self {
             ino,
             volume,
-            mode: mode & 0o777,
+            mode,
+            owner: None,
             size,
             mtime,
             links: if matches!(kind, NodeKind::Directory) {
@@ -312,6 +373,7 @@ impl Node {
             size: self.size,
             blocks: self.data.sectors(),
             mode: self.mode,
+            owner: self.owner,
             mtime: self.mtime,
             links: self.links,
         }
@@ -354,6 +416,13 @@ impl Tree {
     /// Older checkpoint formats only know a root volume with default limits.
     pub fn has_volumes(&self) -> bool {
         self.volumes.len() > 1 || self.volumes[&ROOT].limits != Limits::default()
+    }
+
+    /// Whether an inode needs a format with owners and all permission bits.
+    pub fn has_owners(&self) -> bool {
+        self.nodes
+            .values()
+            .any(|n| n.owner.is_some() || n.mode > 0o777)
     }
 
     pub fn has_symlinks(&self) -> bool {
@@ -510,7 +579,8 @@ impl Tree {
             // Without retired inodes this still requires consecutive IDs.
             if !(ROOT..=issued).contains(&ino)
                 || node.ino != ino
-                || node.mode > 0o777
+                || node.mode > MODE
+                || !node.owner.is_none_or(Ids::valid)
                 || (ino == ROOT && node.parent != ROOT)
                 || !self.nodes.get(&node.parent).is_some_and(Node::is_dir)
                 || (node.is_dir() && (node.links != 0) != names.contains_key(&ino))
@@ -528,8 +598,10 @@ impl Tree {
     }
 
     /// Stream the tree without holding more than one block in memory. Apart
-    /// from the volumes, this is the postcard encoding used since version 2.
-    pub fn save(&self, out: &mut impl Write, volumes: bool) -> io::Result<()> {
+    /// from the volumes (version 7) and owners (version 8), this is the
+    /// postcard encoding used since version 2.
+    pub fn save(&self, out: &mut impl Write, version: u8) -> io::Result<()> {
+        let (volumes, owners) = (version >= 7, version >= 8);
         if volumes {
             out.write_all(&encode(&self.volumes.len())?)?;
             for (ino, domain) in &self.volumes {
@@ -541,6 +613,9 @@ impl Tree {
             out.write_all(&encode(ino)?)?;
             if volumes {
                 out.write_all(&encode(&n.volume)?)?;
+            }
+            if owners {
+                out.write_all(&encode(&n.owner)?)?;
             }
             let fields = (n.ino, &n.kind, n.size, n.mode, n.mtime, n.links, n.parent);
             out.write_all(&encode(&fields)?)?;
@@ -556,7 +631,8 @@ impl Tree {
     /// Rebuild the inode table and copy the blocks to an empty store. Check
     /// limits on the way: the caller only learns at the end of the stream
     /// whether its checksum was correct. valid() must still check the tree.
-    pub fn load(input: &mut impl Read, store: Store, volumes: bool) -> io::Result<Self> {
+    pub fn load(input: &mut impl Read, store: Store, version: u8) -> io::Result<Self> {
+        let (volumes, owners) = (version >= 7, version >= 8);
         let bad = || invalid("invalid checkpoint tree");
         let mut tree = Self::with_store(store);
         tree.nodes.clear();
@@ -581,6 +657,7 @@ impl Tree {
         for _ in 0..count {
             let key: u64 = read_value(input)?;
             let volume = if volumes { read_value(input)? } else { ROOT };
+            let owner = if owners { read_value(input)? } else { None };
             let (ino, kind, size, mode, mtime, links, parent) = read_value(input)?;
             let mut node = Node {
                 ino,
@@ -588,6 +665,7 @@ impl Tree {
                 kind,
                 size,
                 mode,
+                owner,
                 mtime,
                 links,
                 parent,
@@ -811,7 +889,7 @@ impl Tree {
         &mut self,
         entry: Entry,
         kind: NodeKind,
-        mode: u16,
+        (mut mode, mut owner): (u16, Option<Ids>),
         limits: Option<Limits>,
         now: u64,
     ) -> Result<Reply> {
@@ -833,12 +911,51 @@ impl Tree {
             }
             None => self.nodes[&entry.parent].volume,
         };
-        let node = Node::new(ino, volume, entry.parent, kind, mode, now);
+        let parent = &self.nodes[&entry.parent];
+        // As on a local file system, a directory with the set-group-ID bit
+        // passes its group on. Linux leaves this to the file system.
+        if let (Some(ids), Some(group)) = (&mut owner, parent.owner)
+            && parent.mode & SETGID != 0
+        {
+            match kind {
+                NodeKind::Directory => mode |= SETGID,
+                // The caller might not be a member of the inherited group.
+                NodeKind::File if ids.gid != group.gid => mode &= !SETGID,
+                _ => (),
+            }
+            ids.gid = group.gid;
+        }
+        let mut node = Node::new(ino, volume, entry.parent, kind, mode, now);
+        node.owner = owner;
         // An empty volume always accepts its own directory.
         self.edit_domain(volume).charge(&node)?;
         self.add_node(ino, node);
         self.attach(entry, ino, now);
         Ok(Reply::Attr(self.nodes[&ino].attr()))
+    }
+
+    fn set(
+        &mut self,
+        ino: u64,
+        size: Option<u64>,
+        mode: Option<u16>,
+        mtime: Option<u64>,
+        now: u64,
+    ) -> Result<Reply> {
+        if let Some(size) = size {
+            self.resize(ino, size, now)?;
+        }
+        let n = self.edit(ino).ok_or(libc::ENOENT)?;
+        if let Some(mode) = mode {
+            if matches!(n.kind, NodeKind::Symlink(_)) {
+                return Err(libc::EOPNOTSUPP);
+            }
+            n.mode = mode;
+        }
+        if let Some(time) = mtime {
+            n.mtime = time;
+        }
+        Ok(Reply::Attr(n.attr()))
     }
 
     /// Apply a change that rollback() can still take back. The caller must
@@ -880,7 +997,32 @@ impl Tree {
                 entry,
                 mode,
                 limits,
-            } => self.create(entry, NodeKind::Directory, mode, Some(limits), now),
+            } => {
+                let rights = (mode & 0o777, None);
+                self.create(entry, NodeKind::Directory, rights, Some(limits), now)
+            }
+            Change::Make {
+                entry,
+                new,
+                mode,
+                owner,
+            } => {
+                if !owner.valid() {
+                    return Err(libc::EINVAL);
+                }
+                let mut rights = (mode & MODE, Some(owner));
+                let (kind, limits) = match new {
+                    New::File => (NodeKind::File, None),
+                    New::Directory => (NodeKind::Directory, None),
+                    New::Volume(limits) => (NodeKind::Directory, Some(limits)),
+                    New::Symlink(target) => {
+                        path::check_target(&target)?;
+                        rights.0 = 0o777;
+                        (NodeKind::Symlink(target), None)
+                    }
+                };
+                self.create(entry, kind, rights, limits, now)
+            }
             Change::Limit { ino, limits } => {
                 limits.check()?;
                 if self.node(ino)?.links == 0 {
@@ -899,11 +1041,11 @@ impl Tree {
                 } else {
                     NodeKind::File
                 };
-                self.create(entry, kind, mode, None, now)
+                self.create(entry, kind, (mode & 0o777, None), None, now)
             }
             Change::Symlink { entry, target } => {
                 path::check_target(&target)?;
-                self.create(entry, NodeKind::Symlink(target), 0o777, None, now)
+                self.create(entry, NodeKind::Symlink(target), (0o777, None), None, now)
             }
             Change::Link { ino, entry } => {
                 let source = self.node(ino)?;
@@ -973,19 +1115,29 @@ impl Tree {
                 size,
                 mode,
                 mtime,
+            } => self.set(ino, size, mode.map(|m| m & 0o777), mtime, now),
+            Change::SetAttr {
+                ino,
+                size,
+                mode,
+                mtime,
+                uid,
+                gid,
+                unowned,
             } => {
-                if let Some(size) = size {
-                    self.resize(ino, size, now)?;
+                self.set(ino, size, mode.map(|m| m & MODE), mtime, now)?;
+                let n = self.edit(ino).unwrap();
+                if uid.is_some() || gid.is_some() || mode.is_some() {
+                    n.owner = n.owner.or(unowned);
                 }
-                let n = self.edit(ino).ok_or(libc::ENOENT)?;
-                if let Some(mode) = mode {
-                    if matches!(n.kind, NodeKind::Symlink(_)) {
-                        return Err(libc::EOPNOTSUPP);
-                    }
-                    n.mode = mode & 0o777;
+                if uid.is_some() || gid.is_some() {
+                    let old = n.owner;
+                    let uid = uid.or(old.map(|o| o.uid)).ok_or(libc::EINVAL)?;
+                    let gid = gid.or(old.map(|o| o.gid)).ok_or(libc::EINVAL)?;
+                    n.owner = Some(Ids { uid, gid });
                 }
-                if let Some(time) = mtime {
-                    n.mtime = time;
+                if !n.owner.is_none_or(Ids::valid) {
+                    return Err(libc::EINVAL);
                 }
                 Ok(Reply::Attr(n.attr()))
             }

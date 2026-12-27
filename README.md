@@ -39,7 +39,7 @@ When A processes an `O_APPEND` request, it writes the data at the end of the fil
 
 You can create, list, rename, and delete files and directories.
 You can read, write, truncate, and synchronize files.
-You can also change file permissions.
+You can also change file owners and [permissions](#owners-and-permissions).
 PulsarFS supports [hard links](#hard-links), [symbolic links](#symbolic-links)
 and [sparse files](#sparse-files) on both mounts.
 
@@ -118,6 +118,43 @@ Files cannot move or have hard links between two volumes. As between two
 file systems, `rename` and `link` return `EXDEV`, and `mv` copies the file.
 A write that would make one file larger than the entire volume returns
 `EFBIG`. Other changes beyond a limit return `ENOSPC`.
+
+### Owners and permissions
+
+Each file, directory and symbolic link has a numeric user ID (UID), group ID
+(GID) and mode. Both computers store the same values. On each mount, Linux
+uses them to check every access, with the usual rules for owner, group and others.
+A changed mode applies to the next access on both mounts. Files that are already
+open stay open, as on a local file system.
+
+- A new file belongs to the process that creates it. In a directory with the
+  set-group-ID bit, it gets the group of the directory.
+- `chown`, `chmod`, and the sticky bit work as usual. PulsarFS mounts ignore the
+  set-user-ID and set-group-ID bits of programs (`nosuid`).
+- PulsarFS compares only numbers. Use the same UID and GID for an account
+  on all computers.
+
+If root starts `pulsarfs mount`, all users can use the mount within these
+permissions. The root directory starts with mode `0700`, so grant access first.
+Mounts of other users only accept their own user. To change this, enable
+`user_allow_other` in `/etc/fuse.conf` and add `--allow-other`.
+
+You can also use the command-line client. Its new files belong to the user
+who runs the command.
+
+```sh
+pulsarfs volume "$api" /team
+pulsarfs chown "$api" /team 1000:1000
+pulsarfs chmod "$api" /team 750
+pulsarfs stat "$api" /team owner    # 1000:1000
+pulsarfs stat "$api" /team mode     # 750
+```
+
+The permissions apply to mounts only. **A user or computer with access to the
+API socket can read and change everything**, so keep the socket private.
+The root directory of the tree and inodes from earlier versions have no owner
+at first. `stat` shows `none`, and each mount shows the user who started it.
+The first `chown` or `chmod` on a mount, or `pulsarfs chown`, records an owner.
 
 ### Hard links
 
@@ -284,7 +321,8 @@ kill "$primary" "$replica"
 
 Use the same executable file on the two computers.
 In this example, user `alice` has an account on each computer and SSH access
-from A to B.
+from A to B. The account must have the same UID and GID on both computers
+(`id alice`), because PulsarFS [compares only numbers](#owners-and-permissions).
 Change the absolute paths as necessary.
 
 On **each computer**, create the two directories.
@@ -363,7 +401,8 @@ see in `df`.
 ### Start the driver on each node
 
 Use a test Swarm with rootful Docker Engine and no user namespace remapping.
-The driver and the processes that use the volume must run as UID and GID 0.
+The driver must run as root. Containers can use any
+[UID and GID](#owners-and-permissions).
 The containers do not need privileged mode, a Docker socket, or a FUSE device.
 
 1. Start the storage services and SSH tunnel as in
@@ -433,6 +472,24 @@ pulsarfs limit "$api" /.pulsarfs-docker/media 20G 200000   # Change them later
 The driver returns an error if you request different limits for a volume that
 already exists. Use `pulsarfs limit` instead.
 
+By default, only root in a container can use a new volume. Set the initial
+owner and mode of its directory with the options `uid`, `gid` and `mode`.
+For example, a service with `user: "1000:1000"` can use this volume.
+
+```sh
+docker volume create --driver pulsarfs -o uid=1000 -o gid=1000 -o mode=0750 app
+docker run --rm --user 1000:1000 \
+  --mount type=volume,source=app,target=/data,volume-nocopy \
+  busybox:1.37 sh -c 'umask 077; echo secret > /data/note'
+```
+
+The defaults are UID 0, GID 0 and mode `0700`. The options accept only numbers.
+The rights apply when the driver creates the volume. For a volume that
+already exists, the driver keeps the current rights and logs any difference.
+Change them with `pulsarfs chown` and `pulsarfs chmod`, for example on
+`/.pulsarfs-docker/app`. Root in a container without `cap_drop` can bypass the
+permissions in its volumes, as with local volumes.
+
 Volumes from earlier versions keep their files but continue to share the
 limits of the root volume. You can increase these with `pulsarfs limit "$api" /`.
 To give such a volume its own limits, create a new one and copy the files.
@@ -459,14 +516,20 @@ old mount point and remove the stale plugin socket.
 
 Stop the clients, unmount the file systems and stop both services before
 you replace the executable files. Use the same version on both computers,
-including the Docker drivers. The socket protocol (`PFS9`) rejects
+including the Docker drivers. The socket protocol (`PF10`) rejects
 earlier versions before the primary records a change that an older
 replica cannot process.
 
 This version can read existing journals and checkpoints without conversion.
-After you create a volume or change a limit, checkpoints use `PulsarFS/7`.
-Earlier versions cannot replay these records or read these checkpoints. They
-also refuse a directory that contains `.live-0` or `.live-1`.
+New files record their owner, and checkpoints that contain an owner use
+`PulsarFS/8`. Earlier versions cannot replay these records or read these
+checkpoints. Existing files keep their mode and
+[have no owner](#owners-and-permissions) until you change it. The Docker driver
+shows them as owned by root. To use an existing volume with another user,
+run `chown -R` once in a container as root. Mounts started by root
+now also accept other users, so check the modes of existing files first.
+Without owners, volumes with their own limits use `PulsarFS/7`. Versions without
+limits per volume also refuse a directory that contains `.live-0` or `.live-1`.
 In other cases, the older formats below still apply.
 Earlier versions cannot replay lock records. While lock sessions exist,
 compaction uses `PulsarFS/6` checkpoints to preserve their state.
@@ -700,7 +763,7 @@ The Rust tests include concurrent access, a missing acknowledgment, reads
 during a replica outage, and a restart of the two services.
 They also send raw FUSE messages to two mounts of the same volume.
 They also include hard links, symbolic links, path traversal limits, sparse
-files, limits per volume, quota reclamation, journal corruption, interrupted compaction,
+files, limits per volume, owners and permissions, quota reclamation, journal corruption, interrupted compaction,
 recovery from the oldest verifiable backup and refusal of older backups.
 One test fills a volume with 128 MiB and 5,000 files, writes to a second one,
 and checks both after compaction, a restart and a transfer to a new replica.
@@ -712,12 +775,16 @@ two volumes. It fills the root volume,
 deletes the file while the other mount has it open and uses the space again. One cycle
 restarts the primary and waits about one minute. The command requires FUSE,
 Python 3 and `fallocate` from util-linux. The test also
-checks `SEEK_DATA` and `SEEK_HOLE` on a mount.
+checks `SEEK_DATA` and `SEEK_HOLE` on a mount. Run it as root to also check
+that Linux refuses access to other users on both mounts.
 
 To test a Swarm with the driver on the manager and both test nodes, run
 `sh tests/swarm.sh machine-a machine-b` on the manager.
-The test writes a unique value on the first node, moves the service to the
-second node, checks the value, and removes the test file, service, and volume.
+The test runs a service as UID and GID 1000 without capabilities. It creates a
+file with mode `0600` on the first node. Then the test moves the service to the
+second node, and checks the value, owner, mode and write access. On both nodes, a
+service with UID 2000 must not be able to read, change or delete the file.
+At the end, the test removes the file, services and volume.
 
 ## Limits and proposed changes
 
@@ -754,10 +821,9 @@ and the working directory.
 ### 2. Linux compatibility
 
 PulsarFS keeps only one file timestamp, the modification time.
-Only the user who mounted the file system can use that mount.
-A user with access to the sockets controls the volume.
-
-A proposed change adds support for multiple users.
+It supports [owners and modes](#owners-and-permissions), but not access control
+lists or other extended attributes. A user with access to the sockets
+controls the volume.
 
 ### 3. Application tests
 

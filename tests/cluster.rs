@@ -355,16 +355,16 @@ fn limited_history_rejects_an_old_backup_then_recovers_at_the_boundary() {
     assert_eq!(logs(root, "b"), records);
     ok(root, &["compact"]);
     let full = fs::read(&marker).unwrap();
-    assert!(full.starts_with(b"PulsarFS/2 "));
+    assert!(full.starts_with(b"PulsarFS/8 "));
     let compact = ["compact", "--keep-digests", "3"];
     ok(root, &compact);
     let limited = fs::read(&marker).unwrap();
     assert!(limited.len() < full.len());
     assert_eq!(
-        limited.strip_prefix(b"PulsarFS/5 lab replica\n").unwrap(),
+        limited.strip_prefix(b"PulsarFS/8 lab replica\n").unwrap(),
         fs::read(root.join("a/format"))
             .unwrap()
-            .strip_prefix(b"PulsarFS/5 lab primary\n")
+            .strip_prefix(b"PulsarFS/8 lab primary\n")
             .unwrap()
     );
     ok(root, &compact);
@@ -540,14 +540,14 @@ fn reclaim_requires_exclusive_access_and_a_matching_replica() {
     assert!(String::from_utf8_lossy(&active.stderr).contains("volume already in use"));
     assert!(!reclaim(root, "typo", "b/replica.sock").status.success());
     assert!(!root.join("typo").exists());
-    // A client cannot bypass the lock with a raw PFS9 request. Postcard
+    // A client cannot bypass the lock with a raw PF10 request. Postcard
     // tags 0 and 8 encode Request::Change(Change::Reclaim).
     let mut client = UnixStream::connect(root.join("a/api.sock")).unwrap();
-    client.write_all(b"PFS9\0\0\0\x02\0\x08").unwrap();
+    client.write_all(b"PF10\0\0\0\x02\0\x08").unwrap();
     let mut response = Vec::new();
     client.read_to_end(&mut response).unwrap();
     let error = postcard::to_stdvec(&Err::<(), _>(libc::EPERM)).unwrap();
-    assert_eq!(response.strip_prefix(b"PFS9\0\0\0\x02").unwrap(), error);
+    assert_eq!(response.strip_prefix(b"PF10\0\0\0\x02").unwrap(), error);
     drop(a);
     drop(b);
     assert!(!reclaim(root, "a", "b/replica.sock").status.success());
@@ -611,7 +611,7 @@ fn reclaim_survives_replay_retry_and_checkpoint_transfer() {
     assert!(
         fs::read(root.join("a/format"))
             .unwrap()
-            .starts_with(b"PulsarFS/4 ")
+            .starts_with(b"PulsarFS/8 ")
     );
     drop(a);
     drop(b);
@@ -631,8 +631,8 @@ fn reclaim_survives_replay_retry_and_checkpoint_transfer() {
     let a = fs::read(root.join("a/format")).unwrap();
     let b = fs::read(root.join("b/format")).unwrap();
     assert_eq!(
-        a.strip_prefix(b"PulsarFS/4 lab primary\n").unwrap(),
-        b.strip_prefix(b"PulsarFS/4 lab replica\n").unwrap()
+        a.strip_prefix(b"PulsarFS/8 lab primary\n").unwrap(),
+        b.strip_prefix(b"PulsarFS/8 lab replica\n").unwrap()
     );
 }
 
@@ -692,6 +692,50 @@ fn deleted_file_stays_readable_until_closed_then_frees_both_copies() {
             .strip_prefix(b.as_bytes())
             .unwrap()
     );
+}
+
+#[test]
+fn owners_and_modes_are_the_same_on_both_copies_after_a_restart() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let b = replica(root);
+    let a = primary(root);
+    ok(root, &["volume", "app"]);
+    let user = ok(root, &["stat", "app", "owner"]);
+    ok(root, &["chown", "app", "1000:1001"]);
+    ok(root, &["chmod", "app", "1770"]);
+    ok(root, &["create", "app/f"]);
+    for refused in [
+        ["chown", "app", "1000"],
+        ["chown", "app", "1000:4294967295"],
+        ["chown", "app", "alice:users"],
+        ["chmod", "app", "u+x"],
+        ["chmod", "app", "17777"],
+    ] {
+        assert!(!run(root, &refused).status.success());
+    }
+    let check = || {
+        assert_eq!(ok(root, &["stat", "/", "owner"]), b"none\n");
+        assert_eq!(ok(root, &["stat", "app", "owner"]), b"1000:1001\n");
+        assert_eq!(ok(root, &["stat", "app", "mode"]), b"1770\n");
+        // A new file belongs to the caller.
+        assert_eq!(ok(root, &["stat", "app/f", "owner"]), user);
+        assert_eq!(ok(root, &["stat", "app/f", "mode"]), b"600\n");
+    };
+    check();
+    assert_eq!(logs(root, "a"), logs(root, "b"));
+    ok(root, &["compact"]);
+    drop(a);
+    drop(b);
+    let _b = replica(root);
+    let _a = primary(root);
+    check();
+    let copy = |name: &str, role: &str| {
+        let format = fs::read(root.join(name).join("format")).unwrap();
+        let header = format!("PulsarFS/8 lab {role}\n");
+        format.strip_prefix(header.as_bytes()).unwrap().to_vec()
+    };
+    assert_eq!(copy("a", "primary"), copy("b", "replica"));
 }
 
 #[test]
@@ -808,8 +852,8 @@ fn a_full_volume_does_not_affect_another_after_compaction_and_restart() {
         let b = fs::read(root.join("b/format")).unwrap();
         assert!(a.len() > 128 * MIB);
         assert!(
-            a.strip_prefix(b"PulsarFS/7 lab primary\n").unwrap()
-                == b.strip_prefix(b"PulsarFS/7 lab replica\n").unwrap()
+            a.strip_prefix(b"PulsarFS/8 lab primary\n").unwrap()
+                == b.strip_prefix(b"PulsarFS/8 lab replica\n").unwrap()
         );
     };
     same_checkpoints();

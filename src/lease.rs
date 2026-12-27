@@ -4,7 +4,7 @@
 //! Open files are not journaled. Each client (a mount or `pulsarfs cat`)
 //! repeats its complete set at every renewal. This rebuilds the state after
 //! a primary restart and repairs any lost or uncertain message.
-use crate::fs::{Attr, Entry, Reply, Request};
+use crate::fs::{Attr, Entry, Ids, Reply, Request};
 use crate::rpc::{self, invalid};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -35,7 +35,7 @@ pub enum Action {
     Open(u64),
     // Create and open in one step: another node may unlink the new name
     // before a separate open request arrives.
-    Create { entry: Entry, mode: u16 },
+    Create { entry: Entry, mode: u16, owner: Ids },
     Close(u64),
     // The complete set of open inodes. This also starts a session.
     Renew(BTreeSet<u64>),
@@ -224,8 +224,8 @@ impl Session {
         self.acquire(Action::Open(ino))
     }
 
-    pub fn create(&self, entry: Entry, mode: u16) -> io::Result<Attr> {
-        self.acquire(Action::Create { entry, mode })
+    pub fn create(&self, entry: Entry, mode: u16, owner: Ids) -> io::Result<Attr> {
+        self.acquire(Action::Create { entry, mode, owner })
     }
 
     /// Never fails: if the primary cannot be reached, the next successful

@@ -3,7 +3,7 @@ version: "3.8"
 services:
   writer:
     image: busybox:1.37
-    user: "0:0"
+    user: "1000:1000"
     hostname: "{{.Node.Hostname}}"
     command:
       - sh
@@ -30,3 +30,7 @@ volumes:
     driver_opts:
       size: 1G
       inodes: "10000"
+      # Initial owner and mode of the volume directory.
+      uid: "1000"
+      gid: "1000"
+      mode: "0700"

@@ -1,6 +1,6 @@
 //! Docker's VolumeDriver v1 API. All nodes mount the same PulsarFS tree.
 //! Docker bind-mounts one directory per volume into each container.
-use crate::fs::{Change, Entry, Limits, Reply, Request as Op};
+use crate::fs::{Change, Entry, Ids, Limits, New, Reply, Request as Op};
 use crate::rpc::{call, invalid};
 use crate::{mount, service};
 use axum::body::Bytes;
@@ -57,11 +57,15 @@ fn ensure_directory(path: &Path) -> io::Result<()> {
     }
 }
 
-/// Limits requested with `docker volume create -o size=10G -o inodes=100000`.
+/// Options of `docker volume create`, for example `-o size=10G -o uid=1000`.
 #[derive(Default)]
 struct Options {
     bytes: Option<u64>,
     inodes: Option<u64>,
+    // Initial rights of the volume directory.
+    uid: Option<u32>,
+    gid: Option<u32>,
+    mode: Option<u16>,
 }
 
 impl Options {
@@ -71,6 +75,9 @@ impl Options {
             match key.as_str() {
                 "size" => options.bytes = Some(service::size(&value)?),
                 "inodes" => options.inodes = Some(value.parse().map_err(invalid)?),
+                "uid" => options.uid = Some(service::id(&value)?),
+                "gid" => options.gid = Some(service::id(&value)?),
+                "mode" => options.mode = Some(service::mode(&value)?),
                 _ => return Err(invalid(format!("unknown volume option {key:?}"))),
             }
         }
@@ -112,13 +119,18 @@ impl Driver {
 
     fn create(&self, name: &str, path: &Path, options: &Options) -> io::Result<()> {
         if matches!(path.symlink_metadata(), Err(e) if e.kind() == io::ErrorKind::NotFound) {
-            let volume = Change::Volume {
+            let volume = Change::Make {
                 entry: Entry {
                     parent: self.handle.metadata()?.ino(),
                     name: name.into(),
                 },
-                mode: 0o700,
-                limits: options.over(Limits::default()),
+                new: New::Volume(options.over(Limits::default())),
+                mode: options.mode.unwrap_or(0o700),
+                // Only root can use a volume unless the options say otherwise.
+                owner: Ids {
+                    uid: options.uid.unwrap_or(0),
+                    gid: options.gid.unwrap_or(0),
+                },
             };
             match call(&self.api, Op::Change(volume)) {
                 // Several nodes may race to create the same volume.
@@ -128,8 +140,18 @@ impl Driver {
         }
         directory(path)?;
         // Docker repeats this request. Accept it, but never let a different
-        // size look as if it had been applied.
-        let ino = path.symlink_metadata()?.ino();
+        // size look as if it had been applied. The rights are only initial
+        // values: a container may have changed them before it moved here.
+        let metadata = path.symlink_metadata()?;
+        let ino = metadata.ino();
+        if options.uid.is_some_and(|uid| uid != metadata.uid())
+            || options.gid.is_some_and(|gid| gid != metadata.gid())
+            || options
+                .mode
+                .is_some_and(|m| u32::from(m) != metadata.mode() & 0o7777)
+        {
+            eprintln!("docker: volume {name} keeps its current owner and mode");
+        }
         let Reply::Volume { root, limits, .. } = call(&self.api, Op::Volume(ino))? else {
             return Err(invalid("expected volume limits"));
         };
@@ -242,7 +264,7 @@ pub async fn serve(api: &Path, dir: &Path, plugin: &Path) -> io::Result<()> {
         return Err(invalid("Docker requires a UTF-8 mount path"));
     }
     let before = dir.metadata()?.dev();
-    let session = mount::session(api, &dir)?.spawn()?;
+    let session = mount::session(api, &dir, true)?.spawn()?;
     if dir.metadata()?.dev() == before {
         return Err(invalid("PulsarFS mount unavailable"));
     }

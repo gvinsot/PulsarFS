@@ -1,5 +1,6 @@
 #!/bin/sh
 # Usage: sh tests/fuse.sh [path-to-pulsarfs]. Requires a real Linux FUSE device.
+# Run it as root to include the test with several users.
 set -eu
 bin=${1:-target/debug/pulsarfs}
 work=$(mktemp -d)
@@ -199,5 +200,49 @@ test "$(find "$b/small" -type f | wc -l)" -eq 998
 # Deletion while reading a directory with several pages must not skip names.
 rm -r "$a/small"
 test ! -e "$b/small"
+
+# Owners and modes are the same on both mounts, and Linux enforces them there.
+if [ "$(id -u)" = 0 ]; then
+    as() { # Usage: as ID COMMAND...
+        id=$1
+        shift
+        setpriv --reuid "$id" --regid "$id" --clear-groups "$@"
+    }
+    refused() {
+        if as 2000 "$@" 2>/dev/null; then echo "Not refused: $*" >&2; exit 1; fi
+    }
+    chmod 711 "$work"
+    chmod 755 "$a"
+    mkdir "$a/app"
+    chown 1000:1000 "$a/app"
+    chmod 755 "$b/app"
+    as 1000 sh -c 'umask 077; echo one > "$1"' sh "$a/app/private"
+    as 1000 sh -c 'echo two >> "$1"' sh "$b/app/private"
+    for dir in "$a" "$b"; do
+        test "$(as 2000 stat -c '%u:%g %a' "$dir/app/private")" = "1000:1000 600"
+        test "$(as 1000 cat "$dir/app/private")" = "$(printf 'one\ntwo')"
+        refused cat "$dir/app/private"
+        refused sh -c 'echo bad >> "$1"' sh "$dir/app/private"
+        refused rm -f "$dir/app/private"
+        refused touch "$dir/app/other"
+        refused chmod 666 "$dir/app/private"
+        refused chown 2000 "$dir/app/private"
+    done
+    # A change on one mount applies to the next access on the other.
+    as 1000 chmod 644 "$a/app/private"
+    as 2000 cat "$b/app/private" >/dev/null
+    as 1000 chmod 600 "$b/app/private"
+    refused cat "$a/app/private"
+    # Sticky and set-group-ID directories.
+    mkdir "$a/shared"
+    chown 0:3000 "$a/shared"
+    chmod 3777 "$a/shared"
+    as 1000 touch "$b/shared/file"
+    test "$(stat -c '%u:%g' "$a/shared/file")" = 1000:3000
+    refused rm -f "$a/shared/file"
+    as 1000 rm "$a/shared/file"
+else
+    echo "Skipped the test with several users: not root"
+fi
 "$bin" sync "$api"
 echo "PulsarFS FUSE smoke test passed"

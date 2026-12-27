@@ -1,4 +1,4 @@
-use crate::fs::{Attr, Change, Entry, Limits, MAX_IO, ROOT, Reply, Request, Seek};
+use crate::fs::{Attr, Change, Entry, Ids, Limits, MAX_IO, MODE, New, ROOT, Reply, Request, Seek};
 use crate::journal::{Head, Volume};
 use crate::lease::{Action, Leases, Session, Token};
 use crate::rpc::{
@@ -24,7 +24,7 @@ const TICK: Duration = Duration::from_secs(1);
 const HELP: &str = "pulsarfs replica DIR PAIR
 pulsarfs primary DIR PAIR REPLICA_SOCKET
 pulsarfs reclaim DIR PAIR REPLICA_SOCKET  (offline: ignores open files, unmount all clients first)
-pulsarfs mount API_SOCKET MOUNTPOINT
+pulsarfs mount API_SOCKET MOUNTPOINT [--allow-other]  (default as root)
 pulsarfs docker API_SOCKET MOUNTPOINT [PLUGIN_SOCKET]
 pulsarfs (sync|history) API_SOCKET
 pulsarfs quota API_SOCKET [PATH]
@@ -32,7 +32,9 @@ pulsarfs volume API_SOCKET NEW [SIZE INODES]  (creates a directory with its own 
 pulsarfs limit API_SOCKET VOLUME SIZE INODES
 pulsarfs compact API_SOCKET [--keep-digests COUNT]  (permanently drops older digests if set)
 pulsarfs (create|mkdir|ls|cat|rm|rmdir) API_SOCKET PATH
-pulsarfs stat API_SOCKET PATH [ino|links]
+pulsarfs stat API_SOCKET PATH [ino|links|owner|mode]
+pulsarfs chown API_SOCKET PATH UID:GID
+pulsarfs chmod API_SOCKET PATH MODE  (octal)
 pulsarfs ln API_SOCKET EXISTING NEW
 pulsarfs symlink API_SOCKET TARGET NEW
 pulsarfs readlink API_SOCKET PATH
@@ -270,10 +272,11 @@ impl Primary {
         self.leases.admit(token, &action)?;
         let request = match action {
             Action::Open(ino) => Request::Stat(ino),
-            Action::Create { entry, mode } => Request::Change(Change::Create {
+            Action::Create { entry, mode, owner } => Request::Change(Change::Make {
                 entry,
-                dir: false,
+                new: New::File,
                 mode,
+                owner,
             }),
             // These work without the replica: they do not read the volume.
             Action::Close(ino) => {
@@ -459,6 +462,21 @@ pub fn size(input: &str) -> io::Result<u64> {
         .ok_or_else(|| invalid("size too large"))
 }
 
+/// A numeric user or group. Names can differ between the nodes.
+pub fn id(input: &str) -> io::Result<u32> {
+    match input.parse().map_err(invalid)? {
+        u32::MAX => Err(invalid("user or group out of range")),
+        id => Ok(id),
+    }
+}
+
+pub fn mode(input: &str) -> io::Result<u16> {
+    u16::from_str_radix(input, 8)
+        .ok()
+        .filter(|&mode| mode <= MODE)
+        .ok_or_else(|| invalid("expected an octal mode up to 7777"))
+}
+
 fn limits(bytes: &OsStr, inodes: &OsStr) -> io::Result<Limits> {
     let limits = Limits {
         bytes: size(text(bytes)?)?,
@@ -491,6 +509,16 @@ fn entry(socket: &Path, path: &OsStr) -> io::Result<Entry> {
         Some(path) => resolve(socket, path)?,
     };
     Ok(Entry { parent, name })
+}
+
+/// Create an inode that belongs to the caller, like on a mount.
+fn make(socket: &Path, path: &OsStr, new: New, mode: u16) -> io::Result<Change> {
+    Ok(Change::Make {
+        entry: entry(socket, path)?,
+        new,
+        mode,
+        owner: Ids::current()?,
+    })
 }
 
 fn cat(socket: &Path, ino: u64) -> io::Result<()> {
@@ -570,7 +598,14 @@ pub fn run(args: Vec<OsString>) -> io::Result<()> {
         ("watch-locks", [id]) => {
             return crate::mount::watch(socket, text(id)?.parse().map_err(invalid)?);
         }
-        ("mount", [dir]) => return crate::mount::session(socket, Path::new(dir))?.run(),
+        ("mount", [dir]) => {
+            // Permissions decide who can access a mount started by root.
+            let shared = Ids::current()?.uid == 0;
+            return crate::mount::session(socket, Path::new(dir), shared)?.run();
+        }
+        ("mount", [dir, flag]) if flag == "--allow-other" => {
+            return crate::mount::session(socket, Path::new(dir), true)?.run();
+        }
         ("docker", [dir] | [dir, _]) => {
             let plugin = rest
                 .get(1)
@@ -647,6 +682,11 @@ pub fn run(args: Vec<OsString>) -> io::Result<()> {
                 None => writeln!(io::stdout(), "size={} blocks={}", attr.size, attr.blocks),
                 Some(b"ino") => writeln!(io::stdout(), "{}", attr.ino),
                 Some(b"links") => writeln!(io::stdout(), "{}", attr.links),
+                Some(b"mode") => writeln!(io::stdout(), "{:o}", attr.mode),
+                Some(b"owner") => match attr.owner {
+                    Some(Ids { uid, gid }) => writeln!(io::stdout(), "{uid}:{gid}"),
+                    None => writeln!(io::stdout(), "none"),
+                },
                 _ => Err(invalid(HELP)),
             };
         }
@@ -670,24 +710,38 @@ pub fn run(args: Vec<OsString>) -> io::Result<()> {
             return list(socket, resolve(socket, path.as_bytes())?);
         }
         ("append", [path]) => return append(socket, resolve(socket, path.as_bytes())?),
-        ("volume", [path]) => Change::Volume {
-            entry: entry(socket, path)?,
-            mode: 0o700,
-            limits: Limits::default(),
-        },
-        ("volume", [path, bytes, inodes]) => Change::Volume {
-            entry: entry(socket, path)?,
-            mode: 0o700,
-            limits: limits(bytes, inodes)?,
-        },
+        ("volume", [path]) => make(socket, path, New::Volume(Limits::default()), 0o700)?,
+        ("volume", [path, bytes, inodes]) => {
+            make(socket, path, New::Volume(limits(bytes, inodes)?), 0o700)?
+        }
         ("limit", [path, bytes, inodes]) => Change::Limit {
             ino: resolve(socket, path.as_bytes())?,
             limits: limits(bytes, inodes)?,
         },
-        ("mkdir" | "create", [path]) => Change::Create {
-            entry: entry(socket, path)?,
-            dir: cmd == "mkdir",
-            mode: if cmd == "mkdir" { 0o700 } else { 0o600 },
+        ("mkdir", [path]) => make(socket, path, New::Directory, 0o700)?,
+        ("create", [path]) => make(socket, path, New::File, 0o600)?,
+        ("chown", [path, owner]) => {
+            let (uid, gid) = text(owner)?
+                .split_once(':')
+                .ok_or_else(|| invalid("expected UID:GID"))?;
+            Change::SetAttr {
+                ino: resolve(socket, path.as_bytes())?,
+                size: None,
+                mode: None,
+                mtime: None,
+                uid: Some(id(uid)?),
+                gid: Some(id(gid)?),
+                unowned: None,
+            }
+        }
+        ("chmod", [path, bits]) => Change::SetAttr {
+            ino: resolve(socket, path.as_bytes())?,
+            size: None,
+            mode: Some(mode(text(bits)?)?),
+            mtime: None,
+            uid: None,
+            gid: None,
+            unowned: None,
         },
         ("rm" | "rmdir", [path]) => Change::Remove {
             entry: entry(socket, path)?,
@@ -718,10 +772,10 @@ pub fn run(args: Vec<OsString>) -> io::Result<()> {
             ino: lookup_path(socket, from.as_bytes(), false)?.ino,
             entry: entry(socket, to)?,
         },
-        ("symlink", [target, to]) => Change::Symlink {
-            entry: entry(socket, to)?,
-            target: target.as_bytes().to_vec(),
-        },
+        ("symlink", [target, to]) => {
+            let target = target.as_bytes().to_vec();
+            make(socket, to, New::Symlink(target), 0o777)?
+        }
         ("mv", [from, to]) => Change::Rename {
             from: entry(socket, from)?,
             to: entry(socket, to)?,

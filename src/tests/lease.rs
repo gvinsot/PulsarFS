@@ -59,6 +59,7 @@ fn late_messages_and_unknown_sessions_never_drop_a_reference() {
     let new = Action::Create {
         entry: entry(ROOT, b"f"),
         mode: 0o600,
+        owner: OWNER,
     };
     // Nothing may happen before the session is known.
     assert_eq!(
@@ -229,7 +230,7 @@ fn client_reports_all_open_files_to_a_restarted_primary() {
     });
     let session = Session::new(&api).unwrap();
     for name in [b"a", b"b"] {
-        session.create(entry(ROOT, name), 0o600).unwrap();
+        session.create(entry(ROOT, name), 0o600, OWNER).unwrap();
     }
     {
         let mut server = server.lock().unwrap();

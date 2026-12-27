@@ -4,12 +4,14 @@ mod links;
 mod locks;
 mod mount;
 mod outage;
+mod owners;
 mod reclaim;
 mod symlinks;
 mod volumes;
 
 use crate::fs::{
-    Attr, BLOCK_SIZE, CAPACITY, Change, Entry, MAX_IO, ROOT, Reply, Request, Seek, Store, Tree,
+    Attr, BLOCK_SIZE, CAPACITY, Change, Entry, Ids, MAX_IO, New, ROOT, Reply, Request, Seek, Store,
+    Tree,
 };
 use crate::journal::Volume;
 use crate::{rpc, service};
@@ -18,6 +20,9 @@ use std::io::{Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::thread;
 use tempfile::tempdir;
+
+/// An arbitrary user for tests in which the owner does not matter.
+const OWNER: Ids = Ids { uid: 20, gid: 30 };
 
 /// An empty block store in a temporary directory, which it removes itself.
 fn store() -> Store {
@@ -41,7 +46,7 @@ impl Tree {
 
 fn bytes(t: &Tree) -> Vec<u8> {
     let mut bytes = Vec::new();
-    t.save(&mut bytes, true).unwrap();
+    t.save(&mut bytes, 8).unwrap();
     bytes
 }
 
@@ -422,7 +427,8 @@ fn missing_and_lost_ack_recover_without_duplicate_append() {
 #[test]
 fn framing_rejects_oversize_bad_version_and_trailing_bytes() {
     for header in [
-        b"PFS9\xff\xff\xff\xff",
+        b"PF10\xff\xff\xff\xff",
+        b"PFS9\0\0\0\0",
         b"PFS8\0\0\0\0",
         b"PFS7\0\0\0\0",
         b"PFS6\0\0\0\0",

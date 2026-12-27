@@ -8,7 +8,7 @@
 use super::blocks::Saved;
 use super::store::Operation;
 use super::volume::Domain;
-use super::{Node, Tree};
+use super::{Ids, Node, Tree};
 use crate::locks::Table;
 
 /// The fields of an inode that ordinary changes can modify.
@@ -16,6 +16,7 @@ use crate::locks::Table;
 struct Meta {
     size: u64,
     mode: u16,
+    owner: Option<Ids>,
     mtime: u64,
     links: u32,
     parent: u64,
@@ -52,6 +53,7 @@ impl Tree {
         let meta = Meta {
             size: n.size,
             mode: n.mode,
+            owner: n.owner,
             mtime: n.mtime,
             links: n.links,
             parent: n.parent,
@@ -139,6 +141,7 @@ impl Tree {
             let n = self.nodes.get_mut(&ino).unwrap();
             n.size = meta.size;
             n.mode = meta.mode;
+            n.owner = meta.owner;
             n.mtime = meta.mtime;
             n.links = meta.links;
             n.parent = meta.parent;

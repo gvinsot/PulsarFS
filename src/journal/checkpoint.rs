@@ -10,6 +10,7 @@
 //! count. PulsarFS/6 adds a third zero and the active lock table. The first
 //! sequence can also be zero there, but never one. PulsarFS/7 therefore puts a
 //! one before the same fields, and adds the limits of each volume to the tree.
+//! PulsarFS/8 repeats that one, and adds the owner of each inode to the tree.
 //! These prefixes identify the format even without the role header.
 //!
 //! Images are as large as the allocated data, so every path streams them:
@@ -142,7 +143,9 @@ impl Read for Image {
 }
 
 fn version(first: u64, tree: &Tree) -> u8 {
-    if tree.has_volumes() {
+    if tree.has_owners() {
+        8
+    } else if tree.has_volumes() {
         7
     } else if !tree.locks.is_empty() {
         6
@@ -236,6 +239,10 @@ impl Volume {
                 if first == 1 {
                     layout = 7;
                     first = read_value(input)?;
+                    if first == 1 {
+                        layout = 8;
+                        first = read_value(input)?;
+                    }
                 }
             }
             if first == 1 {
@@ -264,7 +271,7 @@ impl Volume {
             return Err(invalid("checkpoint does not extend local history"));
         }
         let store = Store::create(&self.dir.join(LIVE[1 - self.live]))?;
-        let mut tree = Tree::load(input, store, layout == 7)?;
+        let mut tree = Tree::load(input, store, layout)?;
         if input.read(&mut [0])? != 0 {
             return Err(invalid("trailing bytes"));
         }
@@ -345,8 +352,11 @@ impl Volume {
         let mut out = BufWriter::with_capacity(BUFFER, Sink::new(&self.seed, Some(file)));
         let retired = self.tree.retired;
         let locks = &self.tree.locks;
-        let volumes = self.tree.has_volumes();
-        if volumes {
+        let version = version(first, &self.tree);
+        if version == 8 {
+            let prefix = (0u8, 0u8, 0u8, 1u8, 1u8, first, retired, locks);
+            out.write_all(&encode(&prefix)?)?;
+        } else if version == 7 {
             out.write_all(&encode(&(0u8, 0u8, 0u8, 1u8, first, retired, locks))?)?;
         } else if !locks.is_empty() {
             out.write_all(&encode(&(0u8, 0u8, 0u8, first, retired, locks))?)?;
@@ -359,7 +369,7 @@ impl Volume {
         for digest in digests {
             out.write_all(digest)?;
         }
-        self.tree.save(&mut out, volumes)?;
+        self.tree.save(&mut out, version)?;
         let sink = out.into_inner().map_err(|e| e.into_error())?;
         let checkpoint = self.checkpoint(seq, first, sink.digest(), &self.tree);
         let file = sink.file.unwrap();
@@ -432,7 +442,7 @@ fn limited_checkpoint_checks_sequence_ranges_before_publication() {
     let image = |first: u64, count| {
         let digests = vec![[1u8; 32]; count];
         let mut body = encode(&(0u8, 0u8, first, 0u64, digests)).unwrap();
-        Tree::new().save(&mut body, false).unwrap();
+        Tree::new().save(&mut body, 5).unwrap();
         [super::checksum(&seed, &body).as_slice(), &body].concat()
     };
     for (first, count) in [(0, 2), (1, 2), (2, 0), (u64::MAX, 2)] {

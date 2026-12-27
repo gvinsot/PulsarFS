@@ -5,12 +5,14 @@ use crate::mount;
 use crate::service::Primary;
 use fuser::{Config, Session, SessionACL};
 use std::net::Shutdown;
-use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixDatagram;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
 const GETATTR: u32 = 3;
+const SETATTR: u32 = 4;
+const SYMLINK: u32 = 6;
+const MKDIR: u32 = 9;
 const UNLINK: u32 = 10;
 const STATFS: u32 = 17;
 const OPENDIR: u32 = 27;
@@ -26,6 +28,8 @@ const CREATE: u32 = 35;
 struct Kernel {
     socket: UnixDatagram,
     server: UnixDatagram,
+    // The process that makes the system calls.
+    user: Ids,
     thread: Option<thread::JoinHandle<()>>,
 }
 
@@ -35,6 +39,12 @@ fn words(values: &[u32]) -> Vec<u8> {
 
 fn id(reply: &[u8]) -> u64 {
     u64::from_ne_bytes(reply[..8].try_into().unwrap())
+}
+
+fn rights(reply: &[u8]) -> (u32, u32, u32) {
+    let [mode, _, uid, gid] =
+        [76, 80, 84, 88].map(|at| u32::from_ne_bytes(reply[at..at + 4].try_into().unwrap()));
+    (mode & 0o7777, uid, gid)
 }
 
 impl Kernel {
@@ -53,6 +63,7 @@ impl Kernel {
         let kernel = Self {
             socket,
             server,
+            user: Ids::current().unwrap(),
             thread: Some(thread),
         };
         // Protocol 7.31, all original capability flags.
@@ -63,11 +74,11 @@ impl Kernel {
     }
 
     fn call(&self, opcode: u32, node: u64, body: &[u8]) -> Result<Vec<u8>, i32> {
-        let owner = fs::metadata("/proc/self").unwrap();
+        let Ids { uid, gid } = self.user;
         let mut message = words(&[40 + body.len() as u32, opcode]);
         message.extend(7u64.to_ne_bytes());
         message.extend(node.to_ne_bytes());
-        message.extend(words(&[owner.uid(), owner.gid(), 1, 0]));
+        message.extend(words(&[uid, gid, 1, 0]));
         message.extend(body);
         self.socket.send(&message).unwrap();
         let mut reply = vec![0; 65536];
@@ -84,6 +95,27 @@ impl Kernel {
         body.extend(name.as_bytes());
         body.push(0);
         id(&self.call(CREATE, ROOT, &body).unwrap())
+    }
+
+    fn mkdir(&self, name: &str, mode: u32) -> u64 {
+        let mut body = words(&[mode, 0]);
+        body.extend(name.as_bytes());
+        body.push(0);
+        id(&self.call(MKDIR, ROOT, &body).unwrap())
+    }
+
+    /// Permission bits, user and group in a reply with attributes.
+    fn rights(&self, ino: u64) -> (u32, u32, u32) {
+        rights(&self.call(GETATTR, ino, &[0; 16]).unwrap())
+    }
+
+    fn setattr(&self, ino: u64, valid: u32, [mode, uid, gid]: [u32; 3]) -> (u32, u32, u32) {
+        let mut body = vec![0; 88];
+        body[..4].copy_from_slice(&valid.to_ne_bytes());
+        for (at, value) in [(68, mode), (76, uid), (80, gid)] {
+            body[at..at + 4].copy_from_slice(&value.to_ne_bytes());
+        }
+        rights(&self.call(SETATTR, ino, &body).unwrap())
     }
 
     fn lookup(&self, name: &str) -> Result<u64, i32> {
@@ -294,4 +326,40 @@ fn each_volume_reports_its_own_space_and_lists_all_names_on_both_mounts() {
     body[..8].copy_from_slice(&handle.to_ne_bytes());
     a.call(RELEASEDIR, 2, &body).unwrap();
     assert_eq!(a.readdir(2, handle, 0), Err(libc::EBADF));
+}
+
+#[test]
+fn both_mounts_report_the_owner_that_the_kernel_chose() {
+    const MODE: u32 = 1;
+    const UID: u32 = 2;
+    const GID: u32 = 4;
+    let tmp = tempdir().unwrap();
+    let api = pair(tmp.path());
+    let mut a = Kernel::mount(&api);
+    let b = Kernel::mount(&api);
+    let own = Ids::current().unwrap();
+    // The mount's own user stands in where no owner is recorded.
+    assert_eq!(b.rights(ROOT), (0o700, own.uid, own.gid));
+
+    a.user = Ids {
+        uid: 1000,
+        gid: 1001,
+    };
+    let file = a.create("private");
+    let link = id(&a.call(SYMLINK, ROOT, b"link\0private\0").unwrap());
+    let dir = a.mkdir("tmp", 0o1777);
+    for kernel in [&a, &b] {
+        assert_eq!(kernel.rights(file), (0o600, 1000, 1001));
+        assert_eq!(kernel.rights(link), (0o777, 1000, 1001));
+        assert_eq!(kernel.rights(dir), (0o1777, 1000, 1001));
+    }
+
+    // The kernel only sends changes that it allows to the caller.
+    let changed = b.setattr(file, MODE | GID, [0o2640, 9, 50]);
+    assert_eq!(changed, (0o2640, 1000, 50));
+    b.setattr(file, UID, [0, 2000, 9]);
+    assert_eq!(a.rights(file), (0o2640, 2000, 50));
+    // Claiming an unowned inode keeps the group that the caller saw.
+    a.setattr(ROOT, UID, [0, 1000, 9]);
+    assert_eq!(b.rights(ROOT), (0o700, 1000, own.gid));
 }
