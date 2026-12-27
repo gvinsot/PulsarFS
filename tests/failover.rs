@@ -976,3 +976,231 @@ fn an_isolated_copy_a_stops_and_copy_b_stays_outdated() {
 fn an_isolated_copy_b_stops_and_copy_a_stays_outdated() {
     isolate_current("b");
 }
+
+impl Cluster {
+    fn cut(&self, from: &str, to: &str) {
+        fs::remove_file(self.path(&format!("{from}-{to}"))).unwrap();
+    }
+
+    fn term(&self, name: &str) -> u64 {
+        field(&self.status(name), "term").parse().unwrap()
+    }
+
+    fn submit(&self, name: &str, data: &str) {
+        let out = Command::new(BIN)
+            .current_dir(self.root.path())
+            .args(["append", &format!("{name}/submit.sock"), "f", data])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}\n{}", self.logs());
+    }
+}
+
+#[test]
+fn both_ingresses_share_one_order_while_c_is_isolated() {
+    let c = Cluster::new();
+    let primary = c.writable();
+    let term = c.term(primary);
+    c.ok(primary, &["create", "f"]);
+    c.cut("a", "c");
+    c.cut("b", "c");
+    thread::sleep(Duration::from_secs(6));
+    let c = &c;
+    thread::scope(|scope| {
+        for name in ["a", "b"] {
+            scope.spawn(move || {
+                for _ in 0..10 {
+                    c.submit(name, name);
+                }
+            });
+        }
+    });
+    let content = c.ok(primary, &["cat", "f"]);
+    assert_eq!(content.matches('a').count(), 10);
+    assert_eq!(content.matches('b').count(), 10);
+    assert_eq!(c.journal("a"), c.journal("b"));
+    assert_eq!(c.term(primary), term);
+    assert_eq!(c.primaries(), [primary]);
+}
+
+// Check the direct validation endpoints throughout the handoff. Both
+// processes stay alive. The old one may stage a change but can never ACK it.
+fn partition_primary(old: &'static str) {
+    let c = Cluster::led_by(old);
+    let new = other(old);
+    c.ok(old, &["create", "f"]);
+    c.ok(old, &["degraded", "allow", "1h"]);
+    c.proven(old);
+    let term = c.term(old);
+    c.isolate(old);
+    let start = Instant::now();
+    loop {
+        // Sample the prospective winner first, so a transition between
+        // samples cannot be mistaken for overlapping mandates.
+        let winner = c.status(new);
+        let previous = c.status(old);
+        assert!(
+            !(winner.contains("role=primary") && previous.contains("role=primary")),
+            "{}",
+            c.logs()
+        );
+        c.refused(old, &["append", "f", "old"]);
+        if c.run(new, &["append", "f", "new"]).status.success() {
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(12), "{}", c.logs());
+        thread::sleep(Duration::from_millis(100));
+    }
+    assert!(c.term(new) > term);
+    assert_eq!(c.primaries(), [new]);
+    c.refused(old, &["append", "f", "late"]);
+    assert_eq!(c.ok(new, &["cat", "f"]), "new");
+}
+
+#[test]
+fn isolated_a_cannot_commit_while_b_takes_over() {
+    partition_primary("a");
+}
+
+#[test]
+fn isolated_b_cannot_commit_while_a_takes_over() {
+    partition_primary("b");
+}
+
+#[test]
+fn asymmetric_partition_then_no_majority() {
+    let c = Cluster::new();
+    let primary = c.writable();
+    let peer = other(primary);
+    c.ok(primary, &["create", "f"]);
+    c.ok(primary, &["degraded", "allow", "1h"]);
+    c.proven(primary);
+    // The peer can campaign with both voters, but cannot receive
+    // heartbeats from the primary. Keep both journals equal through
+    // expiry so that only the promise at C prevents a second leader.
+    c.cut(primary, peer);
+    let term = c.term(primary);
+    for _ in 0..12 {
+        assert_eq!(c.primaries(), [primary]);
+        c.refused(peer, &["append", "f", "y"]);
+        thread::sleep(Duration::from_millis(500));
+    }
+    assert_eq!(c.term(primary), term);
+    c.ok(primary, &["append", "f", "single"]);
+    assert_ne!(c.journal("a"), c.journal("b"));
+    // Reverse the cut. Only the primary can now initiate replication.
+    c.cut(peer, primary);
+    c.connect(primary, peer);
+    c.wait(primary, "copies=2");
+    for _ in 0..12 {
+        assert_eq!(c.primaries(), [primary]);
+        c.ok(primary, &["append", "f", "x"]);
+        c.refused(peer, &["append", "f", "y"]);
+        thread::sleep(Duration::from_millis(500));
+    }
+    assert_eq!(c.journal("a"), c.journal("b"));
+    // All processes are still running, now with no links.
+    c.cut(primary, peer);
+    c.cut("a", "c");
+    c.cut("b", "c");
+    for name in ["a", "b"] {
+        c.refused(name, &["append", "f", "z"]);
+    }
+    c.wait(primary, "access=none");
+    for _ in 0..10 {
+        assert!(c.primaries().is_empty(), "{}", c.logs());
+        for name in ["a", "b"] {
+            c.refused(name, &["append", "f", "z"]);
+            c.refused(name, &["sync"]);
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn suspended_after_replication_cannot_ack_under_a_later_mandate() {
+    let mut c = Cluster::new();
+    let old = c.writable();
+    let new = other(old);
+    c.ok(old, &["create", "f"]);
+    let term = c.term(old);
+    c.arm(old, "pause replicated");
+    let mut writer = Server(
+        Command::new(BIN)
+            .current_dir(c.root.path())
+            .args(["append", &format!("{old}/api.sock"), "f", "once"])
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let marker = c.path(&format!("{old}.fail"));
+    let deadline = Instant::now() + PATIENCE;
+    while !fs::read_to_string(&marker).is_ok_and(|s| s == "paused") {
+        assert!(Instant::now() < deadline, "{}", c.logs());
+        thread::sleep(Duration::from_millis(10));
+    }
+    c.signal(old, "-STOP");
+    c.wait(new, "access=read");
+    assert!(c.term(new) > term);
+    assert_eq!(c.ok(new, &["cat", "f"]), "once");
+    fs::remove_file(marker).unwrap();
+    c.signal(old, "-CONT");
+    assert!(!writer.0.wait().unwrap().success());
+    c.wait(old, "role=replica");
+    let next = c.term(old);
+    assert!(next > term);
+    c.stop(old);
+    c.start(old);
+    c.wait(old, "role=replica");
+    assert!(c.term(old) >= next);
+    assert_eq!(c.writable(), new);
+    c.refused(old, &["append", "f", "late"]);
+    assert_eq!(c.ok(new, &["cat", "f"]), "once");
+}
+
+#[test]
+fn moved_voters_require_the_same_durable_configuration() {
+    let mut c = Cluster::new();
+    let primary = c.writable();
+    c.ok(primary, &["create", "f"]);
+    c.ok(primary, &["append", "f", "before"]);
+    c.proven(primary);
+    let change = |c: &Cluster, name: &str| {
+        Command::new(BIN)
+            .current_dir(c.root.path())
+            .args(["reconfigure", name, "lab", "1", "east", "west", "north"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    };
+    for name in ["a", "b", "c"] {
+        assert!(!change(&c, name));
+        c.stop(name);
+    }
+    assert!(change(&c, "a"));
+    c.start("a");
+    c.start("c");
+    c.wait("a", "access=none");
+    c.refused("a", &["append", "f", "wrong"]);
+    c.stop("c");
+    assert!(change(&c, "c"));
+    assert!(change(&c, "b"));
+    c.start("b");
+    c.start("c");
+    let primary = c.writable();
+    let term = c.term(primary);
+    assert!(term > (1 << 32));
+    c.submit(other(primary), "after");
+    assert_eq!(c.ok(primary, &["cat", "f"]), "beforeafter");
+    for name in ["a", "b", "c"] {
+        c.stop(name);
+    }
+    for name in ["c", "a", "b"] {
+        c.start(name);
+    }
+    let primary = c.writable();
+    assert!(c.term(primary) > term);
+    assert_eq!(c.ok(primary, &["cat", "f"]), "beforeafter");
+}

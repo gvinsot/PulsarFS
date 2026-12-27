@@ -3,7 +3,6 @@
 //! their own threads, so that long operations do not end a mandate.
 use crate::fs::{Reply, Request};
 use crate::journal::Volume;
-use crate::lease::Action as LeaseAction;
 use crate::mandate::{
     Access, Action, Allowance, Answer, Authority, Id, Message, Origin, RENEW, STORE, Voter, ask,
     ask_all, failpoint,
@@ -21,7 +20,12 @@ use std::time::{Duration, Instant};
 const TICK: Duration = Duration::from_millis(200);
 
 enum Event {
-    Client(UnixStream, Request, Option<u64>),
+    Client {
+        stream: UnixStream,
+        request: Request,
+        term: u64,
+        discovered: bool,
+    },
     // The connection thread has already accepted this mandate.
     Session(UnixStream, Message),
 }
@@ -160,7 +164,7 @@ impl Node {
         let mut votes = Vec::new();
         for (voter, sent, answer) in ballots {
             self.authority.saw(answer.term);
-            if answer.granted {
+            if answer.granted && answer.term == term {
                 votes.push((voter, sent));
             }
             answers.retain(|(v, _)| *v != voter);
@@ -228,7 +232,7 @@ impl Node {
         failpoint("proven");
         self.primary.promoted().map_err(failed)?;
         self.authority.set_reason("");
-        self.authority.serve();
+        self.authority.finish_promotion(term)?;
         eprintln!("node: copy {} is primary in term {term}", self.name);
         Ok(())
     }
@@ -251,32 +255,36 @@ impl Node {
         follow(volume, stream, Some((&self.authority, message.term)))
     }
 
-    fn respond(&mut self, request: Request) -> io::Result<Reply> {
-        let serving = || {
-            if self.authority.is_serving() {
-                Ok(())
-            } else if self.authority.knows_primary() {
-                Err(io::Error::from_raw_os_error(libc::EREMOTE))
-            } else {
-                Err(io::Error::from_raw_os_error(libc::EIO))
+    fn respond(&mut self, term: u64, request: Request, discovered: bool) -> io::Result<Reply> {
+        // A request can sit in the queue across an election. Only a
+        // rejection before execution permits an HA client to reroute it.
+        let current = self.authority.status();
+        if discovered {
+            if current.term != term || current.access == Access::None {
+                return Ok(Reply::Reroute);
             }
-        };
-        serving()?;
-        // The acknowledgment of the other copy makes these valid. An answer
-        // from memory also needs the mandate to be valid afterwards.
-        let durable = matches!(
-            &request,
-            Request::Change(_)
-                | Request::Compact(_)
-                | Request::OpenLocks
-                | Request::Lease(_, LeaseAction::Create { .. })
-        );
-        if let Request::Degraded(allowance) = request {
-            return self.set_degraded(allowance);
+            if current.access == Access::Read && crate::rpc::needs_write(&request) {
+                return Err(io::Error::from_raw_os_error(libc::EROFS));
+            }
         }
-        let reply = self.primary.request(request)?;
-        if !durable {
-            serving()?;
+        if current.term != term || !self.authority.is_serving() {
+            return Err(io::Error::from_raw_os_error(
+                if self.authority.knows_primary() {
+                    libc::EREMOTE
+                } else {
+                    libc::EIO
+                },
+            ));
+        }
+        let reply = match request {
+            Request::Degraded(allowance) => self.set_degraded(allowance)?,
+            request => self.primary.request(request)?,
+        };
+        // A durable ACK may have been queued while the process was
+        // suspended. Never return success under a different or expired
+        // mandate. EIO means unknown outcome, never safe to reroute.
+        if self.authority.term() != Some(term) {
+            return Err(io::Error::from_raw_os_error(libc::EIO));
         }
         Ok(reply)
     }
@@ -304,26 +312,16 @@ impl Node {
         Ok(alone || self.authority.peer_alive() && !self.authority.is_synced())
     }
 
-    fn routed(&mut self, term: Option<u64>, request: Request) -> io::Result<Reply> {
-        if let Some(term) = term {
-            let current = self.authority.status();
-            if current.term != term || current.access == Access::None {
-                return Ok(Reply::Reroute);
-            }
-            if current.access == Access::Read && crate::rpc::needs_write(&request) {
-                return Err(io::Error::from_raw_os_error(libc::EROFS));
-            }
-        }
-        self.respond(request)
-    }
-
     fn handle(&mut self, event: Event) {
         let result = match event {
-            Event::Client(stream, request, term) => {
-                // A request can sit in the queue across an election. Only a
-                // rejection *before* execution permits a client to reroute it.
+            Event::Client {
+                stream,
+                request,
+                term,
+                discovered,
+            } => {
                 let result = self
-                    .routed(term, request)
+                    .respond(term, request, discovered)
                     .map_err(|e| e.raw_os_error().unwrap_or(libc::EIO));
                 encode(&result).and_then(|bytes| send(&stream, &bytes))
             }
@@ -390,6 +388,19 @@ fn vote(stream: UnixStream, authority: &Authority, events: &SyncSender<Event>) -
     configure(&stream, 5)?;
     let message: Message = decode(&receive(&stream)?)?;
     let answer = authority.answer(&message);
+    if matches!(message.action, Action::Forward) {
+        if !answer.granted {
+            return Err(invalid(answer.reason));
+        }
+        let request = decode(&receive(&stream)?)?;
+        let event = Event::Client {
+            stream,
+            request,
+            term: message.term,
+            discovered: false,
+        };
+        return events.send(event).map_err(io::Error::other);
+    }
     if answer.granted && matches!(message.action, Action::Replicate(_)) {
         let event = Event::Session(stream, message);
         return events.send(event).map_err(io::Error::other);
@@ -397,14 +408,21 @@ fn vote(stream: UnixStream, authority: &Authority, events: &SyncSender<Event>) -
     send(&stream, &encode(&answer)?)
 }
 
-fn admit(stream: UnixStream, authority: &Authority, events: &SyncSender<Event>) -> io::Result<()> {
+fn admit(
+    stream: UnixStream,
+    authority: &Authority,
+    events: &SyncSender<Event>,
+    relay: Option<&Path>,
+) -> io::Result<()> {
     configure(&stream, 5)?;
-    let request = decode(&receive(&stream)?)?;
+    let initial = authority.status();
+    let bytes = receive(&stream)?;
+    let request = decode(&bytes)?;
     if let Request::Status = request {
         let reply: crate::fs::Result<Reply> = Ok(Reply::Status(authority.status()));
         return send(&stream, &encode(&reply)?);
     }
-    let (request, term) = if let Request::Discover = request {
+    let (request, term, discovered) = if let Request::Discover = request {
         let (pair, member) = authority.identity();
         let status = authority.status();
         let term = status.term;
@@ -424,21 +442,40 @@ fn admit(stream: UnixStream, authority: &Authority, events: &SyncSender<Event>) 
             Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
             result => result?,
         };
-        (decode(&bytes)?, Some(term))
+        (decode(&bytes)?, term, true)
+    } else if let Some(path) = relay
+        && authority.is_replica(initial.term)
+    {
+        // Relay once, outside the volume thread. The primary can now
+        // replicate back to this node while the client waits for its ACK.
+        let peer = UnixStream::connect(path)?;
+        configure(&peer, crate::rpc::MAINTENANCE_TIMEOUT)?;
+        send(&peer, &encode(&authority.forward(initial.term))?)?;
+        send(&peer, &bytes)?;
+        return send(&stream, &receive(&peer)?);
     } else {
-        (request, None)
+        (request, initial.term, false)
     };
-    let event = Event::Client(stream, request, term);
+    let event = Event::Client {
+        stream,
+        request,
+        term,
+        discovered,
+    };
     events.send(event).map_err(io::Error::other)
 }
 
-type Handler = fn(UnixStream, &Authority, &SyncSender<Event>) -> io::Result<()>;
+#[derive(Clone)]
+enum Endpoint {
+    Peer,
+    Client(Option<PathBuf>),
+}
 
 fn listen(
     listener: UnixListener,
     authority: &Arc<Authority>,
     events: &SyncSender<Event>,
-    handler: Handler,
+    endpoint: Endpoint,
 ) {
     let (authority, events) = (Arc::clone(authority), events.clone());
     thread::spawn(move || {
@@ -449,8 +486,13 @@ fn listen(
                 continue;
             };
             let (authority, events) = (Arc::clone(&authority), events.clone());
+            let endpoint = endpoint.clone();
             thread::spawn(move || {
-                if let Err(e) = handler(stream, &authority, &events) {
+                let result = match endpoint {
+                    Endpoint::Peer => vote(stream, &authority, &events),
+                    Endpoint::Client(relay) => admit(stream, &authority, &events, relay.as_deref()),
+                };
+                if let Err(e) = result {
                     eprintln!("node: {e}");
                 }
             });
@@ -472,12 +514,19 @@ pub(crate) fn serve(
     let peers = bind(&dir.join("peer.sock"))?;
     let path = dir.join("api.sock");
     let clients = bind(&path)?;
+    let submissions = bind(&dir.join("submit.sock"))?;
     let seq = volume.head()?.seq;
     let mut node = Node::new(volume, Arc::clone(&authority), name, peer, witness)?;
     eprintln!("node {name} {} (seq {seq})", path.display());
     let (sender, events) = sync_channel(0);
-    listen(peers, &authority, &sender, vote);
-    listen(clients, &authority, &sender, admit);
+    listen(peers, &authority, &sender, Endpoint::Peer);
+    listen(clients, &authority, &sender, Endpoint::Client(None));
+    listen(
+        submissions,
+        &authority,
+        &sender,
+        Endpoint::Client(Some(peer.into())),
+    );
     for (voter, socket) in [(Voter::Peer, peer), (Voter::Witness, witness)] {
         authority.keep(voter, socket);
     }

@@ -85,7 +85,14 @@ const LIVE: [&str; 2] = [".live-0", ".live-1"];
 
 /// Present once votes decide the role of a volume.
 pub const MANDATE: &str = "mandate";
-const MEMBER_FILES: [&str; 5] = [MANDATE, "mandate.new", "proof", "proof.new", "peer.sock"];
+const MEMBER_FILES: [&str; 6] = [
+    MANDATE,
+    "mandate.new",
+    "proof",
+    "proof.new",
+    "peer.sock",
+    "submit.sock",
+];
 
 fn remove_live(dir: &Path) -> io::Result<()> {
     for name in LIVE {

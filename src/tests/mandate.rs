@@ -19,6 +19,7 @@ fn volume(dir: &Path, pair: &str, changes: &[&[u8]]) -> Volume {
 
 fn message(node: Id, term: u64, action: Action) -> Message {
     Message {
+        membership: None,
         pair: "pair".into(),
         node,
         term,
@@ -39,7 +40,7 @@ fn agree(socket: &Path, proof: Option<Head>, head: Option<Head>) {
                 term: message.term,
                 reason: String::new(),
                 proof: proof.clone(),
-                report: None,
+                report: socket.ends_with("c").then(crate::mandate::Report::strict),
                 head: head.clone(),
             };
             rpc::send(&stream, &rpc::encode(&answer).unwrap()).unwrap();
@@ -287,4 +288,90 @@ fn proofs_of_the_previous_version_stay_valid() {
     drop(voter);
     fs::write(dir.join("proof"), &bytes[..bytes.len() - 1]).unwrap();
     assert!(Authority::open(&dir, "pair", None, false).is_err());
+}
+
+#[test]
+fn expired_votes_and_released_terms_cannot_be_reused() {
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path().join("a");
+    let copy = volume(&dir, "pair", &[b"x"]);
+    let a = Authority::open(&dir, "pair", Some(Id::A), false).unwrap();
+    a.stand(1).unwrap();
+    assert!(a.win(1, &[]).is_err());
+    let expired = [(Voter::Witness, std::time::Duration::ZERO)];
+    assert!(a.win(1, &expired).is_err());
+    assert!(a.finish_promotion(1).is_err());
+
+    let witness = tempdir().unwrap();
+    let open = || Authority::open(witness.path(), "pair", None, false).unwrap();
+    let c = open();
+    assert!(c.answer(&a.campaign(1, head(&copy), true)).granted);
+    thread::sleep(crate::mandate::LEASE);
+    // No new ballot yet. A delayed report is still not a heartbeat.
+    let late = a.prove(1, head(&copy), Origin::Both);
+    assert!(!c.answer(&late).granted);
+    assert!(c.proof().is_none());
+    assert!(c.answer(&a.resign(1)).granted);
+    for c in [c, open()] {
+        for action in [
+            Action::Renew(Some(head(&copy))),
+            Action::Prove(head(&copy), Origin::Both),
+            Action::Allow(Some(Allowance {
+                seconds: 60,
+                changes: None,
+            })),
+            Action::Replicate(head(&copy)),
+            Action::Forward,
+        ] {
+            assert!(!c.answer(&message(Id::A, 1, action)).granted);
+        }
+        assert!(c.proof().is_none());
+    }
+}
+
+#[test]
+fn membership_is_durable_and_fences_old_or_conflicting_placements() {
+    use crate::mandate::reconfigure;
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path().join("a");
+    let copy = volume(&dir, "pair", &[]);
+    let c = tempdir().unwrap();
+    let open = || Authority::open(c.path(), "pair", None, false).unwrap();
+    let old = Authority::open(&dir, "pair", Some(Id::A), false).unwrap();
+    assert!(open().answer(&old.campaign(1, head(&copy), true)).granted);
+    let hosts = ["alpha", "beta", "gamma"].map(String::from);
+    assert!(reconfigure(&dir, "pair", 1, hosts.clone()).is_err());
+    drop(copy);
+    let voters = [&dir as &Path, c.path()];
+    for path in voters {
+        assert!(reconfigure(path, "other", 1, hosts.clone()).is_err());
+        assert!(reconfigure(path, "pair", 1, ["a", "b", "b"].map(String::from)).is_err());
+        reconfigure(path, "pair", 2, hosts.clone()).unwrap();
+        reconfigure(path, "pair", 2, hosts.clone()).unwrap();
+        assert!(reconfigure(path, "pair", 1, hosts.clone()).is_err());
+    }
+    let copy = volume(&dir, "pair", &[]);
+    let new = Authority::open(&dir, "pair", Some(Id::A), false).unwrap();
+    let term = new.next_term().unwrap();
+    assert_eq!(term, (2 << 32) + 1);
+    let different = tempdir().unwrap();
+    Authority::open(different.path(), "pair", None, false).unwrap();
+    reconfigure(
+        different.path(),
+        "pair",
+        2,
+        ["a", "b", "c"].map(String::from),
+    )
+    .unwrap();
+    let other = Authority::open(different.path(), "pair", None, false).unwrap();
+    let campaign = new.campaign(term, head(&copy), true);
+    assert!(!other.answer(&campaign).granted);
+    assert!(
+        !open()
+            .answer(&old.campaign(term, head(&copy), true))
+            .granted
+    );
+    assert!(open().answer(&campaign).granted);
+    assert!(!open().answer(&old.allow(1, None)).granted);
+    assert_eq!(open().status().term, term);
 }

@@ -27,6 +27,7 @@ const HELP: &str = "pulsarfs replica DIR PAIR
 pulsarfs primary DIR PAIR REPLICA_SOCKET
 pulsarfs node DIR PAIR (a|b) PEER_SOCKET WITNESS_SOCKET  (votes decide which copy is primary)
 pulsarfs witness DIR PAIR  (third vote, stores no files)
+pulsarfs reconfigure DIR PAIR GENERATION HOST_A HOST_B HOST_C  (offline, all three voters stopped)
 pulsarfs status API_SOCKET
 pulsarfs degraded API_SOCKET (allow DURATION [CHANGES]|deny)  (changes on one copy, can lose data)
 pulsarfs reclaim DIR PAIR REPLICA_SOCKET  (offline: ignores open files, unmount all clients first)
@@ -133,9 +134,16 @@ pub(crate) fn follow(
                 volume.append(&bytes)?;
             }
         }
-        if let Some((authority, _)) = mandate {
-            // The primary stores each record before it sends it.
+        if let Some((authority, term)) = mandate {
+            // A disk stall or checkpoint transfer can outlast the promise.
+            // A later session will reconcile an unacknowledged record.
+            if !authority.is_replica(term) {
+                return Err(invalid("the mandate expired during replication"));
+            }
             certify(volume, authority)?;
+            if !authority.is_replica(term) {
+                return Err(invalid("the mandate expired before acknowledgment"));
+            }
         }
         send(peer, &encode(&volume.head()?)?)?;
     }
@@ -276,6 +284,11 @@ fn replicate(
     seq: u64,
     bytes: &[u8],
 ) -> io::Result<()> {
+    if let Link::Elected { authority, .. } = link
+        && !authority.peer_alive()
+    {
+        return Err(invalid("the peer promise has expired"));
+    }
     send(peer, bytes)?;
     link.wait(peer)?;
     let ack: Head = decode(&receive(peer)?)?;
@@ -366,6 +379,11 @@ pub(crate) fn execute(volume: &mut Volume, link: &Link, request: Request) -> io:
         }
         Request::Change(change) => {
             let bytes = volume.prepare(change, timestamp(SystemTime::now())?)?;
+            if let Link::Elected { authority, .. } = link
+                && !authority.is_serving()
+            {
+                return Err(io::Error::from_raw_os_error(libc::EIO));
+            }
             volume.append_unconfirmed(&bytes).and_then(|reply| {
                 failpoint("published");
                 let head = volume.head()?;
@@ -896,6 +914,14 @@ pub fn run(args: Vec<OsString>) -> io::Result<()> {
             );
         }
         ("witness", [pair]) => return crate::mandate::witness(socket, text(pair)?),
+        ("reconfigure", [pair, generation, a, b, c]) => {
+            return crate::mandate::reconfigure(
+                socket,
+                text(pair)?,
+                text(generation)?.parse().map_err(invalid)?,
+                [text(a)?.into(), text(b)?.into(), text(c)?.into()],
+            );
+        }
         ("status", []) => {
             let Reply::Status(status) = call(socket, Request::Status)? else {
                 return Err(invalid("expected status"));

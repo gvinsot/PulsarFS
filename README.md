@@ -17,7 +17,9 @@ Each computer keeps a journal of file data and metadata on its local disk.
 ## One directory tree on two computers
 
 Applications can write to files on each FUSE mount (*write/write*).
-The primary service on computer A controls the sequence of all operations.
+In the fixed-role example below, the primary service on computer A controls
+the sequence of all operations. With [automatic promotion](#automatic-promotion),
+either copy can hold that role and both can receive requests.
 Computer B runs the replica service.
 A also processes all read requests.
 
@@ -401,9 +403,23 @@ A third service, the witness, has a vote but stores no files.
 | Copy B | `pulsarfs node DIR PAIR b PEER_SOCKET WITNESS_SOCKET` |
 | Witness | `pulsarfs witness DIR PAIR` |
 
-**Run the witness on a third computer** that does not fail together with A or B.
-A Swarm manager is suitable. Votes do not depend on the Docker leader.
-To try the services on one computer, use one directory.
+A and B are data slots and C is the witness slot. Each has one vote.
+**Place C in a third failure domain.** For example, use the third existing
+Swarm manager if A and B run on the other two hosts and C has independent
+power, storage and network paths. Check the underlying hypervisors and
+switches too. Give C a private persistent directory outside PulsarFS.
+Keep its state across container replacements. Never schedule a second
+instance of a slot against an empty directory.
+
+The [Docker manager quorum](https://docs.docker.com/engine/swarm/admin_guide/#maintain-the-quorum)
+controls Swarm management. With three managers, it takes two to change
+Swarm state. PulsarFS counts only A, B and C for this pair. It never uses
+Docker leadership, manager availability or scheduling as a grant or fence.
+A running pair can keep writing during a Docker election. A healthy Docker
+quorum cannot authorize a write to an isolated copy.
+
+To try the services on one computer, use one directory. This exercises the
+protocol but provides no protection against host failure.
 
 ```sh
 lab=$(mktemp -d)
@@ -420,6 +436,26 @@ pulsarfs status "$lab/b/api.sock"
 On different computers, forward `peer.sock` of each copy to the other one and
 `witness.sock` to both, [as with fixed roles](#test-on-two-computers).
 Keep these sockets private.
+
+### Submit changes through either copy
+
+Each node exposes `submit.sock` for direct file operations. In the lab,
+try these commands with both copies online.
+
+```sh
+pulsarfs create "$lab/a/submit.sock" notes
+pulsarfs append "$lab/b/submit.sock" notes first
+pulsarfs append "$lab/a/submit.sock" notes second
+pulsarfs cat "$lab/b/submit.sock" notes
+```
+
+The replica relays a request once over the peer tunnel with the pair,
+membership and current term. The primary orders local and relayed operations
+in one queue. Only the primary validates a change. Loss of the return path
+can leave the outcome unknown. The relay never retries a write. Use
+`api.sock` for local diagnosis and HA discovery. Direct file operations
+on that socket still require the local node to be primary. Status always
+describes the local node.
 
 ### Follow the primary from a mount or Docker
 
@@ -470,16 +506,59 @@ issuing a new operation. An application retry is a separate request.
 | `read` | Reads show the confirmed data. HA mounts refuse changes with `EROFS`. Direct changes can return `EIO`. |
 | `none` | This copy is not the primary, or it cannot prove which data is confirmed. `reason` explains why. |
 
-A primary needs two of the three votes and renews them every second.
-A voter waits five seconds after the last renewal before it elects another copy.
-The primary stops half a second earlier. If only the witness
-is lost, changes continue on both copies. A copy without any other vote refuses all requests.
+### Storage quorum and fencing
 
-Before a copy becomes primary, it compares its journal with the other copy, if
-online, and with the *proof* on the witness. The proof is the last change that
-the primary reported as complete. The copy also checks its
-journal files again. Two votes are not sufficient for a copy that is too old,
-damaged, or from another pair or history.
+A candidate stores its own vote and needs at least one other durable vote
+in the same term. A voter writes the pair, slot, configuration, term and
+chosen primary with a checksum, file sync, atomic rename and directory
+sync before granting the vote. Every two-vote majority intersects every
+other one. The common voter either gives up its own leadership or waits
+out its promise to the previous primary before voting for a different one.
+A rebooted voter conservatively waits a full promise interval for a foreign
+primary. An explicit release closes that term durably.
+
+Promises last 5 seconds. The primary renews every second and stops counting
+a vote 4.5 seconds after **sending** the request. It checks the majority
+again at the end of promotion and before reporting success. Expiration
+requires a fresh election. A delayed renewal cannot revive an expired lead.
+Replication checks the session term on receipt and before acknowledgment.
+In degraded mode C orders its durable proof and permission changes with
+votes. A reply already sent can arrive late. Its delivery time does not
+determine the order of writes.
+
+This assumes trusted, authenticated private tunnels, one live instance
+and one non-rollback disk per slot, correct durable syncs and Linux
+`CLOCK_BOOTTIME` advancing through suspension. Over a promise interval,
+4.5 seconds on the primary must elapse before 5 seconds on a voter.
+Do not freeze or restore VM clocks or snapshots. The degraded time limit
+also needs a reliable wall clock on C. Network delays, one-way cuts, process
+pauses and crashes can stop service. Cloned voters, malicious peers and
+correlated disk loss are outside this model.
+
+**Choosing a copy.** A candidate verifies its local journal, checks that
+the reachable peer's head is an identical prefix, and compares sequence
+numbers and digests against the proofs. An equal sequence with a different
+digest is a conflict. An older copy waits for the newer one. A proof or
+a peer head is needed even for an empty tree. After compaction, identical
+heads on both copies can supersede an obsolete proof outside retained
+history. An uncertain tail from a former primary stays hidden until
+confirmed. C stores evidence only and cannot reconstruct lost bytes.
+
+### Recovery objectives
+
+These are targets for a single failure with responsive disks, a small
+journal, healthy remaining links and a verifiable current copy. Allow extra
+time for verification, tunnel recovery, blocked I/O and copying missing
+data. RPO counts acknowledged changes. An interrupted request can still
+appear once.
+
+| Availability and policy | Recovery time objective (RTO) | Recovery point objective (RPO) |
+| --- | --- | --- |
+| A and B synchronized, C lost | No planned interruption to writes or reads | Zero |
+| Strict mode, one data copy lost | Confirmed reads continue or resume within 12 s of primary loss. Writes wait for both copies and catch-up. | Zero for either single data disk loss |
+| Degraded mode allowed, one current copy and C | Continue or resume reads and writes within 12 s of loss, while limits permit | Zero for the initial failure. If the remaining disk is then lost, all unreplicated changes are at risk, up to the configured count if set. The time limit bounds admission. Exposure lasts until catch-up. |
+| Degraded allowance exhausted or denied | Confirmed reads only. Writes wait for catch-up or renewed permission with C. | Same exposure for changes already accepted on one disk |
+| No majority or unverifiable history | No bounded recovery time. Restore a majority and a provably current copy. | No additional acknowledged changes. Existing exposure depends on the last mode. |
 
 ### After a failure
 
@@ -504,7 +583,7 @@ Limits of this version:
   services the first time, and both copies after you replace the witness.
 - With both copies online, the witness can lack changes from the last second, or
   from the time that it was offline. It cannot detect the loss of these changes if you restore an old
-  backup of a copy. **Only restore a copy while the other copy is online.**
+  backup of a copy. **Never roll back a live voter or its ballot.**
 - You cannot run `pulsarfs reclaim` with elected roles.
 
 ### Continue with one copy
@@ -565,7 +644,45 @@ and failed during that change. If the other copy has accepted changes since
 then, the histories differ. The primary then shows `divergent` and continues with
 one copy within the limits. To restore two copies, stop the returned copy,
 rename its directory to keep it, and start the same command with an empty
-location. It receives all data from the primary.
+location. It receives all data from the primary. This empty-directory
+procedure applies only to the initial generation. For a reconfigured pair
+see [Move a voter](#move-a-voter-to-another-host).
+
+### Move a voter to another host
+
+A placement change is an **offline operation**. Use the same binary version
+on all voters. This version reads the previous ballot format and extends
+the voter protocol. Stop all three before upgrading. Keep a backup of
+all three directories together. Do not mix voter versions or downgrade.
+
+1. With both copies synchronized, stop clients, then stop all three voters.
+   Disable automatic restarts and fence the retired hosts from the storage
+   network. Wait at least five seconds. Never run two copies of a voter.
+2. Move each affected private directory intact to its new host, including
+   the mandate, proof and any degraded policy. Preserve the A, B and C slot
+   of each directory. Exclude stale Unix sockets. This procedure requires
+   the original state of every voter.
+3. On **each** host run the following command against its local directory.
+   Use the same unique pair and three distinct host identifiers in A, B, C
+   order. A new pair starts at generation zero. Increase the generation
+   for every change of membership.
+
+   ```sh
+   pulsarfs reconfigure "$dir" test 1 data-east data-west manager-north
+   ```
+
+4. If interrupted, repeat the same command with the same arguments on all
+   three. Never roll back a directory. Update the authenticated forwards,
+   restart the voters and verify one primary and `copies=2` before restarting
+   clients. Check host placement yourself. The labels identify the agreed
+   configuration and do not authenticate the physical machines.
+
+The generation occupies the high 32 bits of the term. The low 32 bits count
+elections and cannot wrap. A change clears the previous vote and preserves
+the journals and proofs. Different generations or host lists cannot vote,
+relay or replicate together. Empty replacement directories start at generation
+zero and cannot join a reconfigured pair. For an irrecoverable disk failure
+in such a pair, keep the surviving state for manual recovery.
 
 ### Convert fixed roles
 
@@ -574,7 +691,8 @@ witness and run `pulsarfs node` with each existing directory: `a` for the primar
 and `b` for the replica. The files, sequence numbers and `format` stay the same.
 Each directory now also contains the files `mandate` and `proof`. Fixed-role
 commands and earlier versions refuse this directory, so that they cannot bypass a vote.
-Never delete these files or copy them to another computer.
+Never delete or clone these files. For a planned migration, follow
+[Move a voter](#move-a-voter-to-another-host).
 
 ## Docker Swarm volumes
 
@@ -983,7 +1101,12 @@ One test fills a volume with 128 MiB and 5,000 files, writes to a second one,
 and checks both after compaction, a restart and a transfer to a new replica.
 It also verifies that both working directories remain empty after these reads.
 It needs about 1 GiB in `TMPDIR` and takes one to two minutes on a slow disk.
-The tests in `tests/failover.rs` run two copies and a witness. They stop the
+The tests in `tests/failover.rs` run two copies and a witness. Run
+`cargo test --locked --test failover` to exercise isolation of each voter,
+asymmetric links, loss of all links, concurrent submissions through both
+nodes, and an offline change of placement. The debug tests suspend a
+process after replication but before its client reply, promote the other
+copy and check the term after restarting the old primary. They stop the
 primary before and after replication and after the answer to the client, with
 each copy as primary, and measure the time until reads resume. They also
 interrupt each step of a promotion, suspend a primary during an election, and
