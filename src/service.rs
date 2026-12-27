@@ -30,8 +30,9 @@ pulsarfs witness DIR PAIR  (third vote, stores no files)
 pulsarfs status API_SOCKET
 pulsarfs degraded API_SOCKET (allow DURATION [CHANGES]|deny)  (changes on one copy, can lose data)
 pulsarfs reclaim DIR PAIR REPLICA_SOCKET  (offline: ignores open files, unmount all clients first)
-pulsarfs mount API_SOCKET MOUNTPOINT [--allow-other]  (default as root)
-pulsarfs docker API_SOCKET MOUNTPOINT [PLUGIN_SOCKET]
+pulsarfs mount API MOUNTPOINT [--allow-other]  (default as root)
+pulsarfs docker API MOUNTPOINT [PLUGIN_SOCKET]
+  API is API_SOCKET or --ha PAIR A_API_SOCKET B_API_SOCKET
 pulsarfs (sync|history) API_SOCKET
 pulsarfs quota API_SOCKET [PATH]
 pulsarfs volume API_SOCKET NEW [SIZE INODES]  (creates a directory with its own limits)
@@ -504,7 +505,7 @@ impl Primary {
     fn lease(&mut self, token: Token, action: Action) -> io::Result<Reply> {
         self.leases.admit(token, &action)?;
         let request = match action {
-            Action::Open(ino) => Request::Stat(ino),
+            Action::Open(ino) | Action::OpenWrite(ino) => Request::Stat(ino),
             Action::Create { entry, mode, owner } => Request::Change(Change::Make {
                 entry,
                 new: New::File,
@@ -848,6 +849,39 @@ pub fn run(args: Vec<OsString>) -> io::Result<()> {
     };
     let cmd = text(cmd)?;
     let socket = Path::new(socket);
+    if matches!(cmd, "mount" | "docker" | "watch-locks") {
+        let (api, rest) = if socket == Path::new("--ha") {
+            let [pair, a, b, rest @ ..] = rest else {
+                return Err(invalid(HELP));
+            };
+            (
+                crate::rpc::Client::elected(text(pair)?, Path::new(a), Path::new(b))?,
+                rest,
+            )
+        } else {
+            (crate::rpc::Client::fixed(socket)?, rest)
+        };
+        match (cmd, rest) {
+            ("watch-locks", [id]) => {
+                return crate::mount::watch(&api, text(id)?.parse().map_err(invalid)?);
+            }
+            ("mount", [dir]) => {
+                // Permissions decide who can access a mount started by root.
+                let shared = Ids::current()?.uid == 0;
+                return crate::mount::session(&api, Path::new(dir), shared)?.run();
+            }
+            ("mount", [dir, flag]) if flag == "--allow-other" => {
+                return crate::mount::session(&api, Path::new(dir), true)?.run();
+            }
+            ("docker", [dir] | [dir, _]) => {
+                let plugin = rest
+                    .get(1)
+                    .map_or_else(|| Path::new("/run/docker/plugins/pulsarfs.sock"), Path::new);
+                return crate::docker::serve(api, Path::new(dir), plugin);
+            }
+            _ => return Err(invalid(HELP)),
+        }
+    }
     let change = match (cmd, rest) {
         ("primary", [pair, peer]) => return serve(socket, text(pair)?, Some(Path::new(peer))),
         ("replica", [pair]) => return serve(socket, text(pair)?, None),
@@ -888,23 +922,6 @@ pub fn run(args: Vec<OsString>) -> io::Result<()> {
             return Ok(());
         }
         ("reclaim", [pair, peer]) => return reclaim(socket, text(pair)?, Path::new(peer)),
-        ("watch-locks", [id]) => {
-            return crate::mount::watch(socket, text(id)?.parse().map_err(invalid)?);
-        }
-        ("mount", [dir]) => {
-            // Permissions decide who can access a mount started by root.
-            let shared = Ids::current()?.uid == 0;
-            return crate::mount::session(socket, Path::new(dir), shared)?.run();
-        }
-        ("mount", [dir, flag]) if flag == "--allow-other" => {
-            return crate::mount::session(socket, Path::new(dir), true)?.run();
-        }
-        ("docker", [dir] | [dir, _]) => {
-            let plugin = rest
-                .get(1)
-                .map_or_else(|| Path::new("/run/docker/plugins/pulsarfs.sock"), Path::new);
-            return crate::docker::serve(socket, Path::new(dir), plugin);
-        }
         ("sync", []) => return call(socket, Request::Sync).map(|_| ()),
         ("history", []) => {
             let Reply::History {

@@ -421,10 +421,44 @@ On different computers, forward `peer.sock` of each copy to the other one and
 `witness.sock` to both, [as with fixed roles](#test-on-two-computers).
 Keep these sockets private.
 
-**Clients do not find the new primary automatically yet.** Mounts and Docker
-drivers keep their API socket. A replica refuses requests with `EREMOTE`, and
-a copy without a mandate with `EIO`. Use `pulsarfs status` on both copies to
-find the primary, and connect to its socket.
+### Follow the primary from a mount or Docker
+
+On **every eligible client host**, provide independent private routes to the
+two `api.sock` sockets. A route can be local or an authenticated SSH stream
+forward. Keep each local socket path stable across tunnel restarts. A third
+Swarm node needs both forwards and no local copy. Use the same unique pair
+name everywhere, with the socket for A first and B second. For example, with
+the lab above, choose one of these commands per mount point.
+
+```sh
+mkdir "$lab/mnt"
+pulsarfs mount --ha test "$lab/a/api.sock" "$lab/b/api.sock" "$lab/mnt"
+# Or, on each Swarm node with the two forwarding paths shown here
+sudo mkdir -p /srv/pulsarfs /run/docker/plugins
+sudo pulsarfs docker --ha test /run/pulsarfs/a.sock /run/pulsarfs/b.sock /srv/pulsarfs
+```
+
+With `--ha`, the client checks the pair, copy, elected primary, term and
+access on the connection that carries each operation. The node rechecks the
+mandate before execution. The client remembers the highest term it has seen
+and rejects conflicting primaries and regressions in confirmed data. Protect
+the socket directories and authenticate both tunnels. The single-socket
+forms still use a fixed endpoint. Use `pulsarfs status` on each API socket for diagnosis.
+
+Existing mounts keep their paths and open inodes. A new mount requires a
+readable confirmed root. It can start with one copy. While `access=read`,
+write opens, changes and `fsync` return `EROFS`. They resume automatically
+when the primary permits writes, including [with the witness](#continue-with-one-copy).
+An unavailable or reclaimed open inode causes an error such as `ESTALE`.
+Reopen the intended file after checking its identity.
+
+Each HA RPC has a nine-second budget, including discovery and retries.
+A probe has up to 750 ms. Reads can retry automatically. If discovery
+cannot find a usable primary, the client returns `EHOSTUNREACH`.
+**A lost reply to a change means the result is unknown.** The client
+returns `EIO` and never automatically repeats an uncertain create, append
+or rename. Wait for recovery and check the confirmed contents before
+issuing a new operation. An application retry is a separate request.
 
 ### What each copy can do
 
@@ -433,7 +467,7 @@ find the primary, and connect to its socket.
 | `access` | Meaning |
 | --- | --- |
 | `write` | Changes are possible. With `copies=2`, each change is stored on both copies before the answer. With `copies=1`, the [degraded mode](#continue-with-one-copy) is active. |
-| `read` | The other copy is offline. Reads show the confirmed data. Changes return `EIO`. |
+| `read` | Reads show the confirmed data. HA mounts refuse changes with `EROFS`. Direct changes can return `EIO`. |
 | `none` | This copy is not the primary, or it cannot prove which data is confirmed. `reason` explains why. |
 
 A primary needs two of the three votes and renews them every second.
@@ -549,10 +583,13 @@ runs on each Linux host. It mounts PulsarFS once and gives Docker a separate
 directory for each named volume. The driver reports `global` scope.
 A task that moves to another node can read the same files there.
 
-**Both storage services must stay online to change files.** Without the
-replica, existing mounts can only read [confirmed data](#if-the-computers-cannot-communicate). Swarm can move a container,
-but it cannot replace the primary or the replica. The driver does not
-follow an [automatic promotion](#automatic-promotion) to the new primary yet.
+For elected roles, [start the driver with both API sockets](#follow-the-primary-from-a-mount-or-docker)
+on each eligible node. The driver follows promotions without remounting.
+It can attach an existing named volume during a read-only outage. A missing
+namespace or volume then requires a write and is refused. The driver checks
+the mounted directory against the primary before returning a bind path.
+A detached or replaced mount requires restarting the driver after recovery.
+For fixed roles, use the single-socket setup below.
 Each named volume has [its own limits](#volume-limits), which its containers
 see in `df`.
 
@@ -884,8 +921,8 @@ A hides this change until B confirms it.
 A returns `EIO` for reads in these cases:
 
 - **A restarted and has not contacted B since then.** A cannot tell if B
-  confirmed the last record in its journal. You also cannot start a new
-  mount while B is offline.
+  confirmed the last record in its journal. A new mount also needs
+  confirmed data.
 - B has a different journal or an incompatible version. An operator must
   correct the problem.
 
@@ -935,7 +972,11 @@ sh tests/fuse.sh target/release/pulsarfs
 The Rust tests include concurrent access, a missing acknowledgment, reads
 during a replica outage, and a restart of the two services.
 They also send raw FUSE messages to two mounts of the same volume.
-They also include hard links, symbolic links, path traversal limits, sparse
+`cargo test two_mounts_follow_promotion` interrupts a numbered append after
+replication, removes the primary's socket forward, checks both open handles
+and mounts a third client. It exercises strict mode, a two-change degraded
+allowance and recovery with both copies.
+The other tests include hard links, symbolic links, path traversal limits, sparse
 files, limits per volume, owners and permissions, quota reclamation, journal corruption, interrupted compaction,
 recovery from the oldest verifiable backup and refusal of older backups.
 One test fills a volume with 128 MiB and 5,000 files, writes to a second one,
@@ -967,6 +1008,15 @@ file with mode `0600` on the first node. Then the test moves the service to the
 second node, and checks the value, owner, mode and write access. On both nodes, a
 service with UID 2000 must not be able to read, change or delete the file.
 At the end, the test removes the file, services and volume.
+
+On an isolated test Swarm with `--ha` and strict mode, optionally run
+`sh tests/swarm.sh machine-a machine-b /path/to/outage-hook`. Supply an executable
+for the test environment. On `stop` it must stop the current primary and its
+API tunnel, leaving the other copy and witness online. On `restore` it must
+restart both stopped services and wait for `access=write copies=2`. Make
+`restore` safe to repeat on error. The test moves the service during the
+outage, checks its original file and refusal of writes, then verifies that
+writes resume on the second node.
 
 ## Limits and proposed changes
 

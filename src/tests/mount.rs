@@ -1,5 +1,8 @@
 //! Drives the FUSE adapter with raw kernel messages over a socket pair. This
 //! covers opens and releases on two mounts without /dev/fuse or privileges.
+#[cfg(debug_assertions)]
+mod ha;
+
 use super::*;
 use crate::mount;
 use crate::service::Primary;
@@ -50,6 +53,10 @@ fn rights(reply: &[u8]) -> (u32, u32, u32) {
 
 impl Kernel {
     fn mount(api: &Path) -> Self {
+        Self::connect(&rpc::Client::fixed(api).unwrap())
+    }
+
+    fn connect(api: &rpc::Client) -> Self {
         let (socket, server) = UnixDatagram::pair().unwrap();
         socket
             .set_read_timeout(Some(Duration::from_secs(20)))

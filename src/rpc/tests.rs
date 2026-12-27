@@ -1,0 +1,187 @@
+use super::*;
+use crate::fs::{Entry, Ids, ROOT};
+use crate::lease::Token;
+use crate::mandate::Degraded;
+use std::os::unix::net::UnixListener;
+use std::thread;
+use tempfile::tempdir;
+
+pub(crate) fn identity(member: Id, term: u64) -> Reply {
+    Reply::Identity {
+        pair: "pair".into(),
+        member,
+        status: Status {
+            primary: Some(member),
+            role: "primary".into(),
+            term,
+            seq: 10,
+            confirmed: Some(10),
+            access: Access::Write,
+            copies: 2,
+            unreplicated: 0,
+            degraded: Degraded::Off,
+            reason: String::new(),
+        },
+    }
+}
+
+// One tunnel endpoint. Record whether it received a file operation after
+// discovery. Dropping the stream after that operation simulates a lost reply.
+pub(crate) fn endpoint(
+    path: &Path,
+    hello: Reply,
+    reply: Option<Reply>,
+) -> thread::JoinHandle<Option<Request>> {
+    let _ = std::fs::remove_file(path);
+    let listener = UnixListener::bind(path).unwrap();
+    thread::spawn(move || {
+        let stream = listener.accept().unwrap().0;
+        configure(&stream, 3).unwrap();
+        assert!(matches!(
+            decode(&receive(&stream).unwrap()).unwrap(),
+            Request::Discover
+        ));
+        let answer = |reply| {
+            let result: fs::Result<Reply> = Ok(reply);
+            send(&stream, &encode(&result).unwrap()).unwrap();
+        };
+        answer(hello);
+        let request = decode(&receive(&stream).ok()?).unwrap();
+        if let Some(reply) = reply {
+            answer(reply);
+        }
+        Some(request)
+    })
+}
+
+#[test]
+fn discovery_rejects_foreign_conflicting_and_regressing_mandates() {
+    let tmp = tempdir().unwrap();
+    let [a, b] = ["a", "b"].map(|name| tmp.path().join(name));
+    let api = Client::elected("pair", &a, &b).unwrap();
+    let foreign = endpoint(&a, identity(Id::A, 10), None);
+    assert!(
+        Client::elected("other", &a, &b)
+            .unwrap()
+            .call(Request::Stat(ROOT))
+            .is_err()
+    );
+    assert!(foreign.join().unwrap().is_none());
+    let swapped = endpoint(&a, identity(Id::B, 10), None);
+    assert!(api.call(Request::Stat(ROOT)).is_err());
+    assert!(swapped.join().unwrap().is_none());
+
+    let left = endpoint(&a, identity(Id::A, 4), None);
+    let right = endpoint(&b, identity(Id::B, 4), None);
+    assert!(api.call(Request::Stat(ROOT)).is_err());
+    assert!(left.join().unwrap().is_none() && right.join().unwrap().is_none());
+
+    let old = endpoint(&a, identity(Id::A, 4), None);
+    let current = endpoint(&b, identity(Id::B, 5), Some(Reply::Done));
+    api.call(Request::Sync).unwrap();
+    assert!(old.join().unwrap().is_none());
+    assert!(matches!(current.join().unwrap(), Some(Request::Sync)));
+
+    // The old primary is now the only reachable endpoint.
+    let old = endpoint(&a, identity(Id::A, 4), None);
+    let e = api.election.as_ref().unwrap();
+    assert!(
+        e.route(&a, Instant::now() + BUDGET, false)
+            .unwrap()
+            .is_none()
+    );
+    assert!(old.join().unwrap().is_none());
+    let conflict = endpoint(&a, identity(Id::A, 5), None);
+    let error = api.clone().call(Request::Sync).unwrap_err();
+    assert_eq!(error.raw_os_error(), Some(libc::ESTALE));
+    assert!(conflict.join().unwrap().is_none());
+}
+
+#[test]
+fn lost_replies_do_not_repeat_creates_appends_or_renames() {
+    let tmp = tempdir().unwrap();
+    let [a, b] = ["a", "b"].map(|name| tmp.path().join(name));
+    let api = Client::elected("pair", &a, &b).unwrap();
+    let entry = |name| Entry {
+        parent: ROOT,
+        name: vec![name],
+    };
+    for request in [
+        Request::Lease(
+            Token {
+                session: 42,
+                turn: 1,
+            },
+            Action::Create {
+                entry: entry(b'x'),
+                mode: 0o600,
+                owner: Ids::current().unwrap(),
+            },
+        ),
+        Request::Change(Change::Write {
+            ino: 2,
+            offset: None,
+            data: vec![1],
+        }),
+        Request::Change(Change::Rename {
+            from: entry(b'x'),
+            to: entry(b'y'),
+            no_replace: false,
+        }),
+    ] {
+        let sent = encode(&request).unwrap();
+        let server = endpoint(&a, identity(Id::A, 1), None);
+        let error = api.call(request).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::EIO));
+        assert_eq!(encode(&server.join().unwrap().unwrap()).unwrap(), sent);
+    }
+}
+
+#[test]
+fn a_silent_tunnel_does_not_block_the_other_copy() {
+    let tmp = tempdir().unwrap();
+    let [a, b] = ["a", "b"].map(|name| tmp.path().join(name));
+    let silent = UnixListener::bind(&a).unwrap();
+    let current = endpoint(&b, identity(Id::B, 2), Some(Reply::Done));
+    let api = Client::elected("pair", &a, &b).unwrap();
+    let start = Instant::now();
+    api.call(Request::Sync).unwrap();
+    assert!(start.elapsed() < 4 * PROBE);
+    assert!(current.join().unwrap().is_some());
+    drop(silent);
+}
+
+#[test]
+fn retry_a_lost_read_and_an_explicitly_unexecuted_change() {
+    for rejected in [false, true] {
+        let tmp = tempdir().unwrap();
+        let [a, b] = ["a", "b"].map(|name| tmp.path().join(name));
+        let api = Client::elected("pair", &a, &b).unwrap();
+        let initial = endpoint(&a, identity(Id::A, 1), Some(Reply::Done));
+        api.call(Request::Sync).unwrap();
+        initial.join().unwrap();
+
+        // Start on the cached primary. Only the second attempt should
+        // discover B. A refuses the change or loses the reply to the read.
+        let first = endpoint(&a, identity(Id::A, 1), rejected.then_some(Reply::Reroute));
+        let second = endpoint(&b, identity(Id::B, 2), Some(Reply::Done));
+        let request = if rejected {
+            Request::Change(Change::Write {
+                ino: 2,
+                offset: None,
+                data: vec![1],
+            })
+        } else {
+            Request::Read {
+                ino: 2,
+                offset: 0,
+                size: 1,
+            }
+        };
+        let expected = encode(&request).unwrap();
+        api.call(request).unwrap();
+        for server in [first, second] {
+            assert_eq!(encode(&server.join().unwrap().unwrap()).unwrap(), expected);
+        }
+    }
+}

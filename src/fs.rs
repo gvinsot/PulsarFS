@@ -225,6 +225,8 @@ pub enum Request {
     Status,
     /// Allow changes on a single copy within limits, or require both copies.
     Degraded(Option<Allowance>),
+    /// Start a two-frame exchange with an elected copy.
+    Discover,
 }
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -279,6 +281,13 @@ pub enum Reply {
         inodes: u64,
     },
     Status(Status),
+    Identity {
+        pair: String,
+        member: crate::mandate::Id,
+        status: Status,
+    },
+    /// The election changed before the operation reached the volume.
+    Reroute,
 }
 
 // Postcard encodes the first two tags as 0 and 1, exactly like the old
@@ -829,6 +838,7 @@ impl Tree {
             | Request::Change(_)
             | Request::Compact(_)
             | Request::History
+            | Request::Discover
             | Request::Status
             | Request::Degraded(_) => Err(libc::EINVAL),
         }

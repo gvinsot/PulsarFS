@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -30,11 +30,11 @@ struct Listing {
 #[derive(Default)]
 struct Handles {
     last: u64,
-    open: HashMap<u64, Listing>,
+    open: HashMap<u64, (u64, Listing)>,
 }
 
 struct Mount {
-    socket: PathBuf,
+    api: rpc::Client,
     session: lease::Session,
     locks: std::sync::mpsc::Sender<Event>,
     // Shown for inodes from earlier versions, which recorded no owner.
@@ -42,11 +42,19 @@ struct Mount {
     directories: Mutex<Handles>,
 }
 
-pub(crate) fn filesystem(socket: &Path) -> io::Result<impl Filesystem + use<>> {
+pub(crate) fn filesystem(api: &rpc::Client) -> io::Result<impl Filesystem + use<>> {
+    // A readable, confirmed root is sufficient. The primary authorizes
+    // writes per request, including after a change of mandate or policy.
+    let Reply::Attr(root) = api.call(Op::Stat(crate::fs::ROOT))? else {
+        return Err(rpc::invalid("missing PulsarFS root"));
+    };
+    if root.ino != crate::fs::ROOT || root.kind != Kind::Directory {
+        return Err(rpc::invalid("invalid PulsarFS root"));
+    }
     Ok(Mount {
-        socket: socket.canonicalize()?,
-        session: lease::Session::new(socket)?,
-        locks: locking::worker(socket.canonicalize()?)?,
+        api: api.clone(),
+        session: lease::Session::connect(api.clone())?,
+        locks: locking::worker(api.clone())?,
         unowned: Ids::current()?,
         directories: Mutex::default(),
     })
@@ -55,8 +63,11 @@ pub(crate) fn filesystem(socket: &Path) -> io::Result<impl Filesystem + use<>> {
 /// Linux checks owners and permissions on every node, always with current
 /// attributes because their cache lifetime is zero. Without `shared`, it also
 /// refuses all users except the one who mounts.
-pub fn session(socket: &Path, dir: &Path, shared: bool) -> io::Result<Session<impl Filesystem>> {
-    rpc::call(socket, Op::Sync)?;
+pub fn session(
+    api: &rpc::Client,
+    dir: &Path,
+    shared: bool,
+) -> io::Result<Session<impl Filesystem>> {
     if dir.read_dir()?.next().is_some() {
         return Err(io::Error::other("mountpoint must be empty"));
     }
@@ -71,7 +82,7 @@ pub fn session(socket: &Path, dir: &Path, shared: bool) -> io::Result<Session<im
         MountOption::NoDev,
         MountOption::NoAtime,
     ];
-    Session::new(filesystem(socket)?, dir, &config)
+    Session::new(filesystem(api)?, dir, &config)
 }
 
 fn entry(parent: INodeNo, name: &OsStr) -> Entry {
@@ -108,6 +119,12 @@ fn stale(error: Errno) -> Errno {
 }
 
 impl Mount {
+    // Inode numbers are never reused. Never reopen by pathname after a
+    // promotion, since the path may already refer to a replacement.
+    fn open_file(&self, ino: INodeNo, handle: FileHandle) -> bool {
+        handle.0 == ino.0 && self.session.holds(ino.0)
+    }
+
     fn directories(&self) -> MutexGuard<'_, Handles> {
         self.directories
             .lock()
@@ -126,7 +143,7 @@ impl Mount {
     }
 
     fn call(&self, op: Op) -> Result<Reply, Errno> {
-        rpc::call(&self.socket, op).map_err(Errno::from)
+        self.api.call(op).map_err(Errno::from)
     }
 
     fn attr(&self, op: Op) -> Result<FileAttr, Errno> {
@@ -426,8 +443,13 @@ impl Filesystem for Mount {
         }
     }
 
-    fn open(&self, _: &Request, ino: INodeNo, _: OpenFlags, _: bool, reply: ReplyOpen) {
-        let error = match self.session.open(ino.0).map(|a| a.kind) {
+    fn open(&self, _: &Request, ino: INodeNo, flags: OpenFlags, _: bool, reply: ReplyOpen) {
+        let opened = if flags.0 & libc::O_ACCMODE == libc::O_RDONLY {
+            self.session.open(ino.0)
+        } else {
+            self.session.open_write(ino.0)
+        };
+        let error = match opened.map(|a| a.kind) {
             Ok(Kind::File) => return reply.opened(FileHandle(ino.0), DIRECT),
             Err(e) => return reply.error(stale(e.into())),
             Ok(Kind::Directory) => Errno::EISDIR,
@@ -468,7 +490,7 @@ impl Filesystem for Mount {
                 let mut handles = self.directories();
                 handles.last += 1;
                 let id = handles.last;
-                handles.open.insert(id, Listing::default());
+                handles.open.insert(id, (ino.0, Listing::default()));
                 reply.opened(FileHandle(id), FopenFlags::empty());
             }
             Err(e) => reply.error(stale(e.into())),
@@ -483,7 +505,13 @@ impl Filesystem for Mount {
         _: OpenFlags,
         reply: ReplyEmpty,
     ) {
-        self.directories().open.remove(&handle.0);
+        {
+            let mut handles = self.directories();
+            if !matches!(handles.open.get(&handle.0), Some((opened, _)) if *opened == ino.0) {
+                return reply.error(Errno::EBADF);
+            }
+            handles.open.remove(&handle.0);
+        }
         self.session.close(ino.0);
         reply.ok();
     }
@@ -497,9 +525,12 @@ impl Filesystem for Mount {
         mut reply: ReplyDirectory,
     ) {
         let mut handles = self.directories();
-        let Some(listing) = handles.open.get_mut(&handle.0) else {
+        let Some((opened, listing)) = handles.open.get_mut(&handle.0) else {
             return reply.error(Errno::EBADF);
         };
+        if *opened != ino.0 {
+            return reply.error(Errno::ESTALE);
+        }
         if offset == 0 {
             // rewinddir() must show the current contents.
             *listing = Listing::default();
@@ -507,7 +538,7 @@ impl Filesystem for Mount {
         for i in offset.. {
             while i >= listing.entries.len() as u64 && !listing.complete {
                 if let Err(e) = self.extend(ino.0, listing) {
-                    return reply.error(e);
+                    return reply.error(stale(e));
                 }
             }
             let Some((name, id, kind)) = listing.entries.get(i as usize) else {
@@ -525,13 +556,16 @@ impl Filesystem for Mount {
         &self,
         _: &Request,
         ino: INodeNo,
-        _: FileHandle,
+        handle: FileHandle,
         offset: u64,
         size: u32,
         _: OpenFlags,
         _: Option<LockOwner>,
         reply: ReplyData,
     ) {
+        if !self.open_file(ino, handle) {
+            return reply.error(Errno::ESTALE);
+        }
         match self.call(Op::Read {
             ino: ino.0,
             offset,
@@ -547,7 +581,7 @@ impl Filesystem for Mount {
         &self,
         _: &Request,
         ino: INodeNo,
-        _: FileHandle,
+        handle: FileHandle,
         offset: u64,
         data: &[u8],
         _: WriteFlags,
@@ -555,6 +589,9 @@ impl Filesystem for Mount {
         _: Option<LockOwner>,
         reply: ReplyWrite,
     ) {
+        if !self.open_file(ino, handle) {
+            return reply.error(Errno::ESTALE);
+        }
         let offset = (flags.0 & libc::O_APPEND == 0).then_some(offset);
         let change = Change::Write {
             ino: ino.0,
@@ -572,12 +609,15 @@ impl Filesystem for Mount {
         &self,
         _: &Request,
         ino: INodeNo,
-        _: FileHandle,
+        handle: FileHandle,
         offset: u64,
         length: u64,
         mode: FallocateFlags,
         reply: ReplyEmpty,
     ) {
+        if !self.open_file(ino, handle) {
+            return reply.error(Errno::ESTALE);
+        }
         let punch = FallocateFlags::FALLOC_FL_PUNCH_HOLE | FallocateFlags::FALLOC_FL_KEEP_SIZE;
         if mode != punch {
             return reply.error(Errno::EOPNOTSUPP);
@@ -597,11 +637,14 @@ impl Filesystem for Mount {
         &self,
         _: &Request,
         ino: INodeNo,
-        _: FileHandle,
+        handle: FileHandle,
         offset: u64,
         whence: Whence,
         reply: ReplyLseek,
     ) {
+        if !self.open_file(ino, handle) {
+            return reply.error(Errno::ESTALE);
+        }
         let whence = match whence {
             Whence::Data => Seek::Data,
             Whence::Hole => Seek::Hole,
@@ -659,7 +702,10 @@ impl Filesystem for Mount {
         self.empty(Op::Change(change), reply);
     }
 
-    fn fsync(&self, _: &Request, _: INodeNo, _: FileHandle, _: bool, reply: ReplyEmpty) {
+    fn fsync(&self, _: &Request, ino: INodeNo, handle: FileHandle, _: bool, reply: ReplyEmpty) {
+        if !self.open_file(ino, handle) {
+            return reply.error(Errno::ESTALE);
+        }
         self.empty(Op::Sync, reply);
     }
 

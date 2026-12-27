@@ -1,8 +1,14 @@
 #!/bin/sh
 # Run on a Linux Swarm manager with the driver on the manager and both test nodes.
 set -eu
-if [ "$#" -ne 2 ]; then
-    echo "Usage: sh tests/swarm.sh FIRST_NODE SECOND_NODE" >&2
+if [ "$#" -ne 2 ] && [ "$#" -ne 3 ]; then
+    echo "Usage: sh tests/swarm.sh FIRST_NODE SECOND_NODE [OUTAGE_HOOK]" >&2
+    exit 2
+fi
+hook=${3:-}
+outage=no
+if [ -n "$hook" ] && [ ! -x "$hook" ]; then
+    echo "Expected an executable outage hook" >&2
     exit 2
 fi
 first=$(docker node inspect -f '{{.ID}}' "$1")
@@ -15,6 +21,7 @@ name=pulsarfs-test-$(cat /proc/sys/kernel/random/uuid)
 services=""
 
 cleanup() {
+    if [ "$outage" = yes ]; then "$hook" restore || echo "Restore failed" >&2; fi
     for service in $services; do docker service rm "$service" >/dev/null || true; done
 }
 trap cleanup EXIT
@@ -60,6 +67,11 @@ run() {
             test "$(stat -c "%u:%g %a" /data/probe)" = "1000:1000 600"
             case "$STEP" in
                 write) ;;
+                readonly)
+                    test "$(cat /data/probe)" = "$TOKEN"
+                    if (echo bad >> /data/probe); then exit 1; fi
+                    test "$(cat /data/probe)" = "$TOKEN"
+                    ;;
                 move)
                     test "$(cat /data/probe)" = "$TOKEN"
                     echo moved >> /data/probe
@@ -85,10 +97,22 @@ run "$name" "$first" 1000:1000 write
 test "$(docker volume inspect -f '{{.Driver}}/{{.Scope}}' "$name")" = pulsarfs/global
 run "$name-a" "$first" 2000:2000 refuse
 
-# Move the service. The file must keep its owner, mode and write access.
+# On an isolated HA pair the hook stops the primary and its client
+# tunnel. The same service must reach the confirmed volume on a new node.
+step=move
+if [ -n "$hook" ]; then
+    outage=yes
+    "$hook" stop
+    step=readonly
+fi
 docker service update --detach --constraint-rm "node.id==$first" \
-    --constraint-add "node.id==$second" --env-add STEP=move "$name"
+    --constraint-add "node.id==$second" --env-add "STEP=$step" "$name"
 wait_for_task "$name" "$second"
+if [ "$outage" = yes ]; then
+    "$hook" restore
+    outage=no
+    run "$name-resumed" "$second" 1000:1000 move
+fi
 run "$name-b" "$second" 2000:2000 refuse
 run "$name-c" "$first" 1000:1000 remove
 

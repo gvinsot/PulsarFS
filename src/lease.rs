@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::File;
 use std::io::{self, Read};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -40,6 +40,8 @@ pub enum Action {
     // The complete set of open inodes. This also starts a session.
     Renew(BTreeSet<u64>),
     End,
+    // Same lifetime as Open, but require a writable primary at admission.
+    OpenWrite(u64),
 }
 
 struct Lease {
@@ -139,7 +141,7 @@ impl Leases {
 }
 
 struct Client {
-    socket: PathBuf,
+    api: rpc::Client,
     session: u128,
     turn: u64,
     // Number of local handles for each inode.
@@ -154,7 +156,7 @@ impl Client {
             session: self.session,
             turn: self.turn,
         };
-        rpc::call(&self.socket, Request::Lease(token, action))
+        self.api.call(Request::Lease(token, action))
     }
 
     fn renew(&mut self) -> io::Result<()> {
@@ -188,10 +190,14 @@ pub struct Session {
 
 impl Session {
     pub fn new(socket: &Path) -> io::Result<Self> {
+        Self::connect(rpc::Client::fixed(socket)?)
+    }
+
+    pub fn connect(api: rpc::Client) -> io::Result<Self> {
         let mut id = [0; 16];
         File::open("/dev/urandom")?.read_exact(&mut id)?;
         let mut client = Client {
-            socket: socket.canonicalize()?,
+            api,
             session: u128::from_ne_bytes(id),
             turn: 0,
             open: BTreeMap::new(),
@@ -220,8 +226,16 @@ impl Session {
         result
     }
 
+    pub fn holds(&self, ino: u64) -> bool {
+        self.client.lock().unwrap().open.contains_key(&ino)
+    }
+
     pub fn open(&self, ino: u64) -> io::Result<Attr> {
         self.acquire(Action::Open(ino))
+    }
+
+    pub fn open_write(&self, ino: u64) -> io::Result<Attr> {
+        self.acquire(Action::OpenWrite(ino))
     }
 
     pub fn create(&self, entry: Entry, mode: u16, owner: Ids) -> io::Result<Attr> {

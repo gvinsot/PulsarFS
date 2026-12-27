@@ -1,5 +1,5 @@
 use super::Driver;
-use crate::fs::{Change, Ids, Limits, New, Reply, Request};
+use crate::fs::{Attr, Change, Ids, Kind, Limits, New, Reply, Request};
 use crate::rpc;
 use serde_json::json;
 use std::collections::HashMap;
@@ -10,6 +10,23 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use tempfile::tempdir;
+
+fn driver_at(api: &Path, dir: &Path) -> std::io::Result<Driver> {
+    Driver::open(rpc::Client::fixed(api)?, dir, &fs::File::open(dir)?)
+}
+
+fn directory(ino: u64) -> Reply {
+    Reply::Attr(Attr {
+        ino,
+        kind: Kind::Directory,
+        size: 0,
+        blocks: 0,
+        mode: 0o700,
+        mtime: 0,
+        links: 1,
+        owner: None,
+    })
+}
 
 /// Stand in for the primary: create volumes as directories in `tmp`, where a
 /// real driver would see them through the mount.
@@ -48,6 +65,12 @@ fn recording_api(tmp: &Path, asked: Rights) -> PathBuf {
                         })
                         .map_err(|e| e.raw_os_error().unwrap())
                 }
+                Request::Lookup(entry) => {
+                    let path = root.join(str::from_utf8(&entry.name).unwrap());
+                    path.symlink_metadata()
+                        .map(|m| directory(m.ino()))
+                        .map_err(|e| e.raw_os_error().unwrap())
+                }
                 Request::Volume(ino) => Ok(Reply::Volume {
                     root: if volumes.contains_key(&ino) { ino } else { 1 },
                     limits: volumes.get(&ino).copied().unwrap_or_default(),
@@ -65,7 +88,7 @@ fn recording_api(tmp: &Path, asked: Rights) -> PathBuf {
 #[test]
 fn volume_options_set_limits_and_never_silently_differ() {
     let tmp = tempdir().unwrap();
-    let mut driver = Driver::open(&api(tmp.path()), tmp.path()).unwrap();
+    let mut driver = driver_at(&api(tmp.path()), tmp.path()).unwrap();
     let mut create = |name: &str, opts: serde_json::Value| {
         let body = json!({"Name": name, "Opts": opts}).to_string();
         driver.request("/VolumeDriver.Create", body.as_bytes())
@@ -102,7 +125,7 @@ fn volume_options_set_initial_rights_only_once() {
     let tmp = tempdir().unwrap();
     let asked = Rights::default();
     let api = recording_api(tmp.path(), Arc::clone(&asked));
-    let mut driver = Driver::open(&api, tmp.path()).unwrap();
+    let mut driver = driver_at(&api, tmp.path()).unwrap();
     let mut create = |name: &str, opts: serde_json::Value| {
         let body = json!({"Name": name, "Opts": opts}).to_string();
         driver.request("/VolumeDriver.Create", body.as_bytes())
@@ -138,8 +161,8 @@ fn volume_options_set_initial_rights_only_once() {
 fn docker_discovers_a_shared_namespace_across_driver_instances() {
     let tmp = tempdir().unwrap();
     let api = api(tmp.path());
-    let mut a = Driver::open(&api, tmp.path()).unwrap();
-    let mut b = Driver::open(&api, tmp.path()).unwrap();
+    let mut a = driver_at(&api, tmp.path()).unwrap();
+    let mut b = driver_at(&api, tmp.path()).unwrap();
     assert_eq!(
         a.request("/Plugin.Activate", b"").unwrap(),
         json!({"Implements": ["VolumeDriver"]})
@@ -162,7 +185,7 @@ fn docker_discovers_a_shared_namespace_across_driver_instances() {
         b.request("/VolumeDriver.List", b"").unwrap()["Volumes"],
         json!([volume])
     );
-    let mut restart = Driver::open(&api, tmp.path()).unwrap();
+    let mut restart = driver_at(&api, tmp.path()).unwrap();
     assert_eq!(
         restart.request("/VolumeDriver.Path", body).unwrap()["Mountpoint"],
         json!(path)
@@ -175,7 +198,7 @@ fn docker_discovers_a_shared_namespace_across_driver_instances() {
 fn mount_retries_do_not_leak_references_or_release_other_containers() {
     let tmp = tempdir().unwrap();
     let api = api(tmp.path());
-    let mut driver = Driver::open(&api, tmp.path()).unwrap();
+    let mut driver = driver_at(&api, tmp.path()).unwrap();
     let a = br#"{"Name":"shared","ID":"container-a"}"#;
     let b = br#"{"Name":"shared","ID":"container-b"}"#;
     assert!(driver.request("/VolumeDriver.Mount", a).is_err());
@@ -199,7 +222,7 @@ fn mount_retries_do_not_leak_references_or_release_other_containers() {
 fn reject_paths_unsupported_options_and_non_directories() {
     let tmp = tempdir().unwrap();
     let api = api(tmp.path());
-    let mut driver = Driver::open(&api, tmp.path()).unwrap();
+    let mut driver = driver_at(&api, tmp.path()).unwrap();
     for name in [
         "",
         ".",
@@ -245,7 +268,7 @@ fn reject_paths_unsupported_options_and_non_directories() {
 fn replaced_mount_never_receives_local_writes_but_unmount_still_works() {
     let tmp = tempdir().unwrap();
     let api = api(tmp.path());
-    let mut driver = Driver::open(&api, tmp.path()).unwrap();
+    let mut driver = driver_at(&api, tmp.path()).unwrap();
     let body = br#"{"Name":"shared","ID":"container"}"#;
     driver.request("/VolumeDriver.Create", body).unwrap();
     driver.request("/VolumeDriver.Mount", body).unwrap();
@@ -253,6 +276,67 @@ fn replaced_mount_never_receives_local_writes_but_unmount_still_works() {
     fs::create_dir(&driver.root).unwrap();
     assert!(driver.request("/VolumeDriver.Create", body).is_err());
     assert!(driver.root.read_dir().unwrap().next().is_none());
+    fs::create_dir(driver.root.join("shared")).unwrap();
+    for method in ["Get", "List", "Path", "Mount", "Remove"] {
+        assert!(
+            driver
+                .request(&format!("/VolumeDriver.{method}"), body)
+                .is_err()
+        );
+    }
+    assert!(driver.root.join("shared").is_dir());
     driver.request("/VolumeDriver.Unmount", body).unwrap();
     assert!(driver.users.is_empty());
+}
+
+#[test]
+fn redeploy_uses_the_named_volume_in_read_only_mode_or_refuses() {
+    use crate::mandate::{Access, Id};
+    use crate::rpc::tests::{endpoint, identity};
+
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path();
+    let path = dir.join(".pulsarfs-docker/app");
+    fs::create_dir_all(&path).unwrap();
+    fs::write(path.join("note"), b"keep").unwrap();
+    let ino = path.metadata().unwrap().ino();
+    let b = dir.join("b.sock");
+    let api = rpc::Client::elected("pair", &dir.join("absent"), &b).unwrap();
+    let mut driver = Driver::open(api, dir, &fs::File::open(dir).unwrap()).unwrap();
+    let serve = |reply| {
+        let mut hello = identity(Id::B, 8);
+        if let Reply::Identity { status, .. } = &mut hello {
+            status.access = Access::Read;
+            status.copies = 1;
+        }
+        endpoint(&b, hello, reply)
+    };
+    let body = br#"{"Name":"app","ID":"new-node"}"#;
+    let server = serve(Some(Reply::Volume {
+        root: ino,
+        limits: Limits::default(),
+        bytes: 4,
+        inodes: 2,
+    }));
+    driver.request("/VolumeDriver.Create", body).unwrap();
+    assert!(matches!(server.join().unwrap(), Some(Request::Volume(id)) if id == ino));
+    let server = serve(Some(directory(ino)));
+    let mounted = driver.request("/VolumeDriver.Mount", body).unwrap();
+    assert_eq!(mounted["Mountpoint"], json!(path));
+    assert!(matches!(server.join().unwrap(), Some(Request::Lookup(entry)) if entry.name == b"app"));
+    assert_eq!(fs::read(path.join("note")).unwrap(), b"keep");
+
+    let server = serve(None);
+    let error = driver
+        .request("/VolumeDriver.Create", br#"{"Name":"missing"}"#)
+        .unwrap_err();
+    assert_eq!(error.raw_os_error(), Some(libc::EROFS));
+    assert!(server.join().unwrap().is_none());
+
+    let server = serve(Some(directory(ino + 1)));
+    assert!(driver.request("/VolumeDriver.Path", body).is_err());
+    server.join().unwrap();
+    let server = endpoint(&b, identity(Id::A, 9), None);
+    assert!(driver.request("/VolumeDriver.Mount", body).is_err());
+    assert!(server.join().unwrap().is_none());
 }

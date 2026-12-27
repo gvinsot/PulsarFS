@@ -5,8 +5,8 @@ use crate::fs::{Reply, Request};
 use crate::journal::Volume;
 use crate::lease::Action as LeaseAction;
 use crate::mandate::{
-    Action, Allowance, Answer, Authority, Id, Message, Origin, RENEW, STORE, Voter, ask, ask_all,
-    failpoint,
+    Access, Action, Allowance, Answer, Authority, Id, Message, Origin, RENEW, STORE, Voter, ask,
+    ask_all, failpoint,
 };
 use crate::rpc::{PEER_TIMEOUT, configure, decode, encode, invalid, receive, send};
 use crate::service::{Link, Primary, bind, certify, follow};
@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 const TICK: Duration = Duration::from_millis(200);
 
 enum Event {
-    Client(UnixStream, Request),
+    Client(UnixStream, Request, Option<u64>),
     // The connection thread has already accepted this mandate.
     Session(UnixStream, Message),
 }
@@ -304,11 +304,26 @@ impl Node {
         Ok(alone || self.authority.peer_alive() && !self.authority.is_synced())
     }
 
+    fn routed(&mut self, term: Option<u64>, request: Request) -> io::Result<Reply> {
+        if let Some(term) = term {
+            let current = self.authority.status();
+            if current.term != term || current.access == Access::None {
+                return Ok(Reply::Reroute);
+            }
+            if current.access == Access::Read && crate::rpc::needs_write(&request) {
+                return Err(io::Error::from_raw_os_error(libc::EROFS));
+            }
+        }
+        self.respond(request)
+    }
+
     fn handle(&mut self, event: Event) {
         let result = match event {
-            Event::Client(stream, request) => {
+            Event::Client(stream, request, term) => {
+                // A request can sit in the queue across an election. Only a
+                // rejection *before* execution permits a client to reroute it.
                 let result = self
-                    .respond(request)
+                    .routed(term, request)
                     .map_err(|e| e.raw_os_error().unwrap_or(libc::EIO));
                 encode(&result).and_then(|bytes| send(&stream, &bytes))
             }
@@ -389,7 +404,31 @@ fn admit(stream: UnixStream, authority: &Authority, events: &SyncSender<Event>) 
         let reply: crate::fs::Result<Reply> = Ok(Reply::Status(authority.status()));
         return send(&stream, &encode(&reply)?);
     }
-    let event = Event::Client(stream, request);
+    let (request, term) = if let Request::Discover = request {
+        let (pair, member) = authority.identity();
+        let status = authority.status();
+        let term = status.term;
+        let available = status.access != Access::None;
+        let reply: crate::fs::Result<Reply> = Ok(Reply::Identity {
+            pair,
+            member,
+            status,
+        });
+        send(&stream, &encode(&reply)?)?;
+        if !available {
+            return Ok(());
+        }
+        // The socket path may be replaced at any time. Bind the operation
+        // to the very connection on which the client verified our identity.
+        let bytes = match receive(&stream) {
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
+            result => result?,
+        };
+        (decode(&bytes)?, Some(term))
+    } else {
+        (request, None)
+    };
+    let event = Event::Client(stream, request, term);
     events.send(event).map_err(io::Error::other)
 }
 

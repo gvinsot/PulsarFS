@@ -846,11 +846,28 @@ impl Authority {
         self.state.lock().unwrap().synced
     }
 
-    pub fn status(&self) -> Status {
-        let peer_alive = self.peer_alive();
-        let serving = self.is_serving();
-        let known = self.knows_primary();
+    /// These two fields never change during the lifetime of a node.
+    pub fn identity(&self) -> (String, Id) {
         let state = self.state.lock().unwrap();
+        (
+            state.ballot.pair.clone(),
+            state.ballot.member.expect("data node"),
+        )
+    }
+
+    pub fn status(&self) -> Status {
+        // The client uses this snapshot to select a term. Never combine a
+        // previous lead's access with a ballot accepted during this call.
+        let state = self.state.lock().unwrap();
+        let peer_alive = state.lead.as_ref().is_some_and(|lead| recent(lead.peer));
+        let serving = state
+            .lead
+            .as_ref()
+            .is_some_and(|lead| lead.serving && lead.renewed());
+        let known = state.lead.is_none()
+            && state.ballot.primary.is_some()
+            && state.ballot.primary != state.ballot.member
+            && state.expires > now();
         let confirmed = state.confirmed.as_ref().map(|head| head.seq);
         let end = state.head.as_ref().map_or(0, |head| head.seq);
         let synced = serving && state.synced && peer_alive;

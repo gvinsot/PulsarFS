@@ -3,12 +3,11 @@
 //! handle unlock, close, and interrupt requests (even on the same mount).
 use crate::fs::{Change, Reply, Request};
 use crate::locks::{EOF, Lock, Owner};
-use crate::rpc::{call, invalid};
+use crate::rpc::{self, invalid};
 use fuser::{Errno, LockType, ReplyEmpty, ReplyLock, RequestId};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io;
 use std::os::unix::process::CommandExt;
-use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
@@ -22,11 +21,11 @@ pub(super) enum Event {
     Shutdown(Sender<()>),
 }
 
-pub(super) fn worker(socket: PathBuf) -> io::Result<Sender<Event>> {
+pub(super) fn worker(api: rpc::Client) -> io::Result<Sender<Event>> {
     let (tx, rx) = mpsc::channel();
     thread::Builder::new().name("locks".into()).spawn(move || {
         let mut client = Client {
-            socket,
+            api,
             session: None,
             serial: 0,
             active: BTreeMap::new(),
@@ -41,14 +40,16 @@ pub(super) fn worker(socket: PathBuf) -> io::Result<Sender<Event>> {
 // Only the mount holds the write end of this LOCAL pipe. EOF confirms
 // unmount or process death, even SIGKILL. A broken SSH connection cannot
 // cause EOF. If the entire host is lost, keep grants until offline reclaim.
-pub(crate) fn watch(socket: &Path, id: u128) -> io::Result<()> {
+pub(crate) fn watch(api: &rpc::Client, id: u128) -> io::Result<()> {
     io::copy(&mut io::stdin().lock(), &mut io::sink())?;
     let mut delay = Duration::from_millis(100);
     loop {
-        match call(socket, Request::Change(Change::CloseLocks(id))) {
+        match api.call(Request::Change(Change::CloseLocks(id))) {
             Err(e)
-                if e.raw_os_error() == Some(libc::EIO)
-                    && socket.parent().is_some_and(Path::exists) =>
+                if matches!(
+                    e.raw_os_error(),
+                    Some(libc::EIO | libc::EROFS | libc::EHOSTUNREACH)
+                ) && api.can_reconnect() =>
             {
                 thread::sleep(delay);
                 delay = (delay * 2).min(Duration::from_secs(30));
@@ -67,7 +68,7 @@ struct Pending {
 }
 
 struct Client {
-    socket: PathBuf,
+    api: rpc::Client,
     session: Option<(u128, Child)>,
     serial: u64,
     // Owners that may hold locks, including grants whose reply was lost.
@@ -81,12 +82,12 @@ impl Client {
         if let Some((id, _)) = self.session {
             return Ok(id);
         }
-        let Reply::Session(id) = call(&self.socket, Request::OpenLocks)? else {
+        let Reply::Session(id) = self.api.call(Request::OpenLocks)? else {
             return Err(invalid("expected lock session"));
         };
         let watcher = Command::new(std::env::current_exe()?)
             .arg("watch-locks")
-            .arg(&self.socket)
+            .args(self.api.arguments())
             .arg(id.to_string())
             .process_group(0)
             .stdin(Stdio::piped())
@@ -106,7 +107,7 @@ impl Client {
             lock,
             unlock,
         };
-        let result = match call(&self.socket, Request::Change(change)) {
+        let result = match self.api.call(Request::Change(change)) {
             Err(e) if unlock && e.raw_os_error() == Some(libc::ENOENT) => Ok(Reply::Done),
             result => result,
         };
@@ -169,7 +170,7 @@ impl Client {
             Event::Get(lock, reply) => {
                 let result = self
                     .session()
-                    .and_then(|id| call(&self.socket, Request::GetLock { id, lock }));
+                    .and_then(|id| self.api.call(Request::GetLock { id, lock }));
                 match result {
                     Ok(Reply::Conflict(Some(l))) => {
                         let typ = if l.write {

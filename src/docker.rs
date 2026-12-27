@@ -1,18 +1,19 @@
 //! Docker's VolumeDriver v1 API. All nodes mount the same PulsarFS tree.
 //! Docker bind-mounts one directory per volume into each container.
-use crate::fs::{Change, Entry, Ids, Limits, New, Reply, Request as Op};
-use crate::rpc::{call, invalid};
+use crate::fs::{Change, Entry, Ids, Kind, Limits, New, Reply, Request as Op};
+use crate::rpc::{Client, invalid};
 use crate::{mount, service};
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, State};
 use axum::http::Uri;
 use axum::{Json, Router, routing::post};
+use rustix::fs::{AtFlags, Mode, OFlags, mkdirat, openat, statat, unlinkat};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::net::UnixListener;
@@ -42,19 +43,34 @@ fn valid_name(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
 }
 
-fn directory(path: &Path) -> io::Result<()> {
-    if !path.symlink_metadata()?.is_dir() {
-        return Err(invalid("expected a directory"));
-    }
-    Ok(())
-}
+const NAMESPACE: &str = ".pulsarfs-docker";
 
-// Several nodes may race to create the same directory.
-fn ensure_directory(path: &Path) -> io::Result<()> {
-    match fs::DirBuilder::new().mode(0o700).create(path) {
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => directory(path),
-        result => result,
+/// Resolve relative to the mounted descriptor even if a concurrent unmount
+/// exposes a local directory. Existing namespaces require no write access.
+fn namespace(mount: &File) -> io::Result<File> {
+    let open = || {
+        openat(
+            mount,
+            NAMESPACE,
+            OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+    };
+    let fd = match open() {
+        Err(rustix::io::Errno::NOENT) => {
+            match mkdirat(mount, NAMESPACE, Mode::RWXU) {
+                Ok(()) | Err(rustix::io::Errno::EXIST) => (),
+                Err(e) => return Err(e.into()),
+            }
+            open()?
+        }
+        result => result?,
+    };
+    let handle = File::from(fd);
+    if handle.metadata()?.dev() != mount.metadata()?.dev() {
+        return Err(invalid("foreign Docker namespace"));
     }
+    Ok(handle)
 }
 
 /// Options of `docker volume create`, for example `-o size=10G -o uid=1000`.
@@ -98,7 +114,7 @@ impl Options {
 
 struct Driver {
     // Ordinary system calls on the mount cannot set quotas.
-    api: PathBuf,
+    api: Client,
     root: PathBuf,
     // Pin the mount and detect a detached/replaced namespace before using a path.
     handle: File,
@@ -106,15 +122,38 @@ struct Driver {
 }
 
 impl Driver {
-    fn open(api: &Path, mountpoint: &Path) -> io::Result<Self> {
-        let root = mountpoint.join(".pulsarfs-docker");
-        ensure_directory(&root)?;
-        Ok(Self {
-            api: api.into(),
-            handle: File::open(&root)?,
-            root,
+    fn open(api: Client, mountpoint: &Path, mount: &File) -> io::Result<Self> {
+        let driver = Self {
+            api,
+            handle: namespace(mount)?,
+            root: mountpoint.join(NAMESPACE),
             users: HashMap::new(),
-        })
+        };
+        driver.check_mount()?;
+        Ok(driver)
+    }
+
+    fn check_mount(&self) -> io::Result<()> {
+        let expected = self.handle.metadata()?;
+        let current = self.root.symlink_metadata()?;
+        if (current.dev(), current.ino()) != (expected.dev(), expected.ino()) {
+            return Err(invalid("PulsarFS mount changed"));
+        }
+        Ok(())
+    }
+
+    /// Check the exact directory Docker will bind against the pinned tree.
+    fn directory(&self, name: &str, path: &Path) -> io::Result<fs::Metadata> {
+        let pinned = statat(&self.handle, name, AtFlags::SYMLINK_NOFOLLOW)?;
+        let current = path.symlink_metadata()?;
+        if !current.is_dir()
+            || current.dev() != self.handle.metadata()?.dev()
+            || current.ino() != pinned.st_ino
+            || current.dev() != pinned.st_dev
+        {
+            return Err(invalid("missing or replaced PulsarFS volume directory"));
+        }
+        Ok(current)
     }
 
     fn create(&self, name: &str, path: &Path, options: &Options) -> io::Result<()> {
@@ -132,17 +171,16 @@ impl Driver {
                     gid: options.gid.unwrap_or(0),
                 },
             };
-            match call(&self.api, Op::Change(volume)) {
+            match self.api.call(Op::Change(volume)) {
                 // Several nodes may race to create the same volume.
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (),
                 result => return result.map(|_| ()),
             }
         }
-        directory(path)?;
+        let metadata = self.directory(name, path)?;
         // Docker repeats this request. Accept it, but never let a different
         // size look as if it had been applied. The rights are only initial
         // values: a container may have changed them before it moved here.
-        let metadata = path.symlink_metadata()?;
         let ino = metadata.ino();
         if options.uid.is_some_and(|uid| uid != metadata.uid())
             || options.gid.is_some_and(|gid| gid != metadata.gid())
@@ -152,7 +190,7 @@ impl Driver {
         {
             eprintln!("docker: volume {name} keeps its current owner and mode");
         }
-        let Reply::Volume { root, limits, .. } = call(&self.api, Op::Volume(ino))? else {
+        let Reply::Volume { root, limits, .. } = self.api.call(Op::Volume(ino))? else {
             return Err(invalid("expected volume limits"));
         };
         if options.over(limits) != limits {
@@ -174,6 +212,7 @@ impl Driver {
             if let Some(name) = name.to_str().filter(|n| valid_name(n))
                 && entry.file_type()?.is_dir()
             {
+                self.directory(name, &entry.path())?;
                 volumes.push(json!({"Name": name, "Mountpoint": entry.path()}));
             }
         }
@@ -192,11 +231,7 @@ impl Driver {
         // Do not touch the backing store on Unmount. Docker must be able to
         // release a reference even while the replica is offline.
         if method != "/VolumeDriver.Unmount" {
-            let expected = self.handle.metadata()?;
-            let current = self.root.symlink_metadata()?;
-            if (current.dev(), current.ino()) != (expected.dev(), expected.ino()) {
-                return Err(invalid("PulsarFS mount changed"));
-            }
+            self.check_mount()?;
         }
         if method == "/VolumeDriver.List" {
             return self.list();
@@ -211,12 +246,24 @@ impl Driver {
             "/VolumeDriver.Create" => {
                 self.create(&name, &path, &Options::parse(opts.unwrap_or_default())?)?;
             }
-            "/VolumeDriver.Get" => {
-                directory(&path)?;
-                return Ok(json!({"Volume": {"Name": name, "Mountpoint": path}, "Err": ""}));
-            }
-            "/VolumeDriver.Mount" | "/VolumeDriver.Path" => {
-                directory(&path)?;
+            "/VolumeDriver.Get" | "/VolumeDriver.Mount" | "/VolumeDriver.Path" => {
+                // A local directory, even one with the right name, is never
+                // sufficient evidence for a new container binding.
+                let lookup = Op::Lookup(Entry {
+                    parent: self.handle.metadata()?.ino(),
+                    name: name.as_bytes().into(),
+                });
+                let Reply::Attr(volume) = self.api.call(lookup)? else {
+                    return Err(invalid("expected PulsarFS volume attributes"));
+                };
+                if volume.kind != Kind::Directory
+                    || self.directory(&name, &path)?.ino() != volume.ino
+                {
+                    return Err(invalid("PulsarFS volume changed"));
+                }
+                if method == "/VolumeDriver.Get" {
+                    return Ok(json!({"Volume": {"Name": name, "Mountpoint": path}, "Err": ""}));
+                }
                 if method == "/VolumeDriver.Mount" {
                     self.users.entry(name).or_default().insert(id);
                 }
@@ -235,8 +282,8 @@ impl Driver {
                     return Err(invalid("volume in use on this node"));
                 }
                 // Never recursively delete a shared tree.
-                match fs::remove_dir(path) {
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                match unlinkat(&self.handle, name.as_str(), AtFlags::REMOVEDIR) {
+                    Err(rustix::io::Errno::NOENT) => {}
                     result => result?,
                 }
             }
@@ -258,17 +305,21 @@ async fn dispatch(State(driver): State<Arc<Mutex<Driver>>>, uri: Uri, body: Byte
 }
 
 #[tokio::main(flavor = "current_thread")]
-pub async fn serve(api: &Path, dir: &Path, plugin: &Path) -> io::Result<()> {
+pub async fn serve(api: Client, dir: &Path, plugin: &Path) -> io::Result<()> {
     let dir = dir.canonicalize()?;
     if dir.to_str().is_none() {
         return Err(invalid("Docker requires a UTF-8 mount path"));
     }
     let before = dir.metadata()?.dev();
-    let session = mount::session(api, &dir, true)?.spawn()?;
-    if dir.metadata()?.dev() == before {
+    let session = mount::session(&api, &dir, true)?.spawn()?;
+    let mount = File::open(&dir)?;
+    if mount.metadata()?.dev() == before
+        || rustix::fs::fstatfs(&mount)?.f_type != libc::FUSE_SUPER_MAGIC
+    {
         return Err(invalid("PulsarFS mount unavailable"));
     }
-    let driver = Driver::open(api, &dir)?;
+    let driver = Driver::open(api, &dir, &mount)?;
+    drop(mount);
     let app = Router::new()
         .route("/{method}", post(dispatch))
         .layer(DefaultBodyLimit::max(64 * 1024))
