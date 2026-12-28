@@ -14,6 +14,9 @@ their number and their leader have no influence on the roles.
 The initial charter stays in place. An operator can [prepare a reserve](#prepare-a-reserve)
 and authorize its disk for either copy after a loss.
 
+Version 1.0.5 created identities without a key. This version refuses them, and there is no conversion:
+create new instance directories.
+
 ## List the machines
 
 Use the same list on all machines. Each line has a unique host name and options.
@@ -33,7 +36,7 @@ w2
 | `domain` | Machines with the same value can fail together, for example because of a shared switch. By default, each machine has its own domain. |
 | `dir` | The only directory that may hold a role on this machine. Use the path that the instance sees. |
 | `free` | Free space necessary before the machine can get a copy. |
-| `id` | The authorized identity of the machine. By default, the others keep the first one that they see. |
+| `id` | The authorized identity of the machine, as `pulsarfs enroll` prints it. By default, each machine keeps the first one that it finds on its route to the host. |
 
 The three roles go to different machines and different domains. The first hosts in the
 list have priority. For the witness, a host that may not store data has priority.
@@ -50,12 +53,15 @@ host that has a role does not stop it, but `pulsarfs cluster` shows a warning.
 pulsarfs instance DIR CLUSTER HOST HOST_LIST ROUTES_DIR
 ```
 
-`DIR` is private and permanent. It holds the identity of the machine and, if it has
+`DIR` is private and permanent. It holds the secret key of the machine and, if it has
 a role, its copy or its votes. **Never copy it to another machine and never delete it to
 solve a problem.** `ROUTES_DIR` contains one socket for each other machine:
 `m2.sock` leads to `cluster.sock` in the `DIR` of `m2`. Use authenticated
 SSH forwards, [as between two computers](two-hosts.md#test-on-two-computers).
-Each machine needs a route to all the others. These sockets give full control over the files.
+Each machine needs a route to all the others. Each route must really lead to the
+named machine, because the first identity comes from there. To exclude this
+risk, run `pulsarfs enroll DIR CLUSTER HOST` on each machine first and put the printed identities into the list.
+A machine that cannot reach all the others also needs these identities, and so do the others for this machine.
 
 Each instance creates these sockets in `DIR`. Their paths stay valid
 when another copy becomes primary.
@@ -129,7 +135,27 @@ host=w1 online=true role=client service=- copy=none seq=- domain=w1 data=no witn
 | `id`, `machine`, `domain` | Identity of the directory, running kernel and failure domain |
 
 Administrative commands such as `pulsarfs degraded` need the primary: use `a.sock` if
-`primary` is the host after `a=`, or `b.sock`.
+`primary` is the host after `a=`, or `b.sock`. Run them on a machine that holds copy A or B.
+[Other machines may not](#what-each-machine-may-do).
+
+## What each machine may do
+
+The identity is the fingerprint of an Ed25519 key in `DIR`. Instances sign
+all their calls and answers, except for the output of `pulsarfs cluster`. A signature is valid for one
+connection to one machine. A name in the list is not sufficient without its key.
+
+| Machine | Access through other instances |
+| --- | --- |
+| Not in the list, or with another identity | Status only |
+| Reserve for data | The same as a client, and the [preparation of its own copy](#prepare-a-reserve): registration, state and confirmed contents. It cannot vote, replicate or remove a registration. |
+| Client, reserve or witness | All files, sessions and status. `degraded`, `replace`, `compact`, `fence` and the preparation of a replacement fail. |
+| Holder of copy A or B | Also administration, votes of the witness, and replication with the other copy |
+
+This limits the damage of a compromised client, but it still controls all files. The
+holders of the roles must be trustworthy: the votes protect against failures, not against a
+holder that lies. SSH must protect the connections, because only the calls that open them are signed.
+Give other machines access to `cluster.sock` only. The sockets of the services in `data` and
+`witness` do not check identities.
 
 ## How the first roles are chosen
 
@@ -138,7 +164,11 @@ Administrative commands such as `pulsarfs degraded` need the primary: use `a.soc
    other hosts of the list. If three hosts are missing, nothing is created.
 3. One host proposes the roles. Each storage host stores its vote on disk before it answers.
    The choice needs the three future holders and a majority of all storage hosts.
-4. Each holder creates its directory with the identities of all three. A
+   Each vote is signed.
+4. The other instances accept the result only with valid signatures of the three holders and of
+   a majority. A report without them changes nothing, and `reason` names its sender.
+   If one holder was replaced since, its former signature counts only in the report of another holder.
+5. Each holder creates its directory with the identities of all three. A
    voter refuses messages from any other group.
 
 Two majorities always share a host. So the choice is unique if instances start
@@ -174,7 +204,8 @@ standby with `pulsarfs standby stop /srv/pulsarfs/standby` and stop
 its instance. Keep the reserve's original directory. Enroll the failed
 slot in a fresh directory on this machine on the same filesystem.
 In place of `pulsarfs prepare`, rename only the stopped `standby`
-subdirectory to `data` inside the new instance directory. Use the saved
+subdirectory to `data` inside the new instance directory. Put the new
+identity into the host list, as below. Use the saved
 disk ID for `new_disk`. Update the private routes and host list paths
 for this instance. Its supervisor starts the reserve and waits for
 authorization. Never transfer an instance identity or an active ballot.
@@ -187,23 +218,25 @@ This changes the storage disk and routes without changing the original charter.
 For the manual procedure below, the machine keeps its name and its role. This applies to a machine with a copy. The other copy and
 the witness must be online. The example replaces copy `a` on `m1`.
 
-1. Make sure that the old machine or disk can never start again. Read the lost identity from
-   `reason` in the line of `m1`, or from an earlier `id`.
-2. Create the directory with this identity, then an empty copy. The last command prints the new disk:
+1. Make sure that the old machine or disk can never start again.
+2. Create a directory with a new identity, then an empty copy. The first command prints the
+   identity, the second one the disk:
 
    ```sh
-   pulsarfs enroll /srv/pulsarfs prod m1 "$lost_id"
+   pulsarfs enroll /srv/pulsarfs prod m1
    pulsarfs prepare /srv/pulsarfs/data prod a
    ```
 
-3. Start the instance. Authorize the disk on the primary, here copy `b`:
+3. Add `id=` with the new identity to the line of `m1` in the host list, on all machines. The
+   former identity can then no longer use the name or the role. Start the instance.
+4. Authorize the disk on the machine with the primary, here copy `b`:
 
    ```sh
    pulsarfs replace /srv/pulsarfs/b.sock a "$new_disk"
    ```
 
-4. Wait for `state=ready`.
+5. Wait for `state=ready`.
 
-If only the directory `data` is lost, skip `enroll`. Never replace the directory `witness` with an
+If only the directory `data` is lost, skip `enroll` and step 3. Never replace the directory `witness` with an
 empty one: it could help to elect an outdated copy. Both copies continue without the
 witness in strict mode. This version cannot give the role of a lost witness to another machine.

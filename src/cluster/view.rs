@@ -70,7 +70,7 @@ impl View {
     }
 
     pub(super) fn new(state: &State) -> Self {
-        let charter = state.record.charter.as_ref();
+        let charter = state.record.charter();
         let primary = state.primary();
         let mut names: Vec<_> = state.hosts.iter().map(|host| host.name.clone()).collect();
         for member in charter.iter().flat_map(|c| &c.members) {
@@ -119,7 +119,7 @@ impl View {
                 Access::Write => "degraded",
             },
         };
-        reasons.push(state.conflict.clone());
+        reasons.push(state.conflict());
         reasons.push(state.list_problem.clone());
         reasons.retain(|reason| !reason.is_empty());
         Self {
@@ -144,7 +144,7 @@ impl Line {
         let host = state.host(name);
         let seen = state.seen.get(name);
         let report = seen.and_then(|seen| seen.as_ref().ok());
-        let charter = state.record.charter.as_ref();
+        let charter = state.record.charter();
         let slot = charter.and_then(|c| c.slot(name));
         let status = report.and_then(|report| report.status.as_ref());
         let known = &state.record.known;

@@ -20,7 +20,7 @@ the behavior you are changing.
 | Files, paths, blocks, quotas and rollback | `src/fs.rs`, `src/fs/` | `src/tests/volumes.rs`, `src/tests/links.rs`, `src/tests/owners.rs` |
 | Replay, durability and compaction | `src/journal.rs`, `src/journal/checkpoint.rs` | `src/tests/checkpoint.rs`, `src/tests/outage.rs` |
 | Elections, votes and proofs | `src/node.rs`, `src/mandate.rs` | `src/tests/mandate.rs`, `tests/failover.rs` |
-| Instances, first assignment of roles, routes, cluster state | `src/cluster.rs`, `src/cluster/` | `src/cluster/tests.rs`, `tests/instance.rs` |
+| Instances, their identity and rights, first assignment of roles, routes, cluster state | `src/cluster.rs`, `src/cluster/` | `src/cluster/tests.rs`, `tests/instance.rs` |
 | Transfers to a new or outdated copy, history diagnosis | `src/rebuild.rs`, `src/journal/diagnosis.rs` | `tests/rebuild.rs` |
 | Socket protocol and HA discovery | `src/rpc.rs` | `src/rpc/tests.rs`, `src/tests/mount/ha.rs` |
 | Mounts, open inodes and locks | `src/mount.rs`, `src/mount/locking.rs`, `src/lease.rs`, `src/locks.rs` | `src/tests/mount.rs`, `src/tests/lease.rs`, `src/tests/locks.rs` |

@@ -180,6 +180,38 @@ pub fn needs_write(request: &Request) -> bool {
     }
 }
 
+/// Whether only an operator needs this, and never a mount or a driver. Keep
+/// this match exhaustive as well: a new operation needs a decision here.
+pub fn administrative(request: &Request) -> bool {
+    match request {
+        Request::As(_, request) => administrative(request),
+        Request::Change(change) => matches!(change, Change::Fence(_)),
+        Request::Compact(_)
+        | Request::Degraded(_)
+        | Request::Replace(..)
+        | Request::ReplacementPlan
+        | Request::Install(_) => true,
+        Request::Lookup(_)
+        | Request::Stat(_)
+        | Request::List { .. }
+        | Request::Read { .. }
+        | Request::Sync
+        | Request::Seek { .. }
+        | Request::Readlink(_)
+        | Request::Resolve { .. }
+        | Request::Quota
+        | Request::History
+        | Request::Lease(..)
+        | Request::OpenLocks
+        | Request::GetLock { .. }
+        | Request::Volume(_)
+        | Request::Status
+        | Request::Discover
+        | Request::Report { .. }
+        | Request::Sessions(_) => false,
+    }
+}
+
 // Cover a five-second election, including the staggered candidacies.
 // Keep the entire exchange shorter than a lease renewal interval.
 const BUDGET: Duration = Duration::from_secs(9);

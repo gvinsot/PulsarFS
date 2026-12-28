@@ -1,7 +1,7 @@
 //! The machines that the operator authorizes, what each one reports about
 //! itself, and the choice of three of them for the roles.
 use super::Slot;
-use super::charter::{Charter, Member};
+use super::charter::{Certificate, Charter, Member, authorized};
 use crate::mandate::Status;
 use crate::rpc::invalid;
 use crate::service::size;
@@ -23,7 +23,8 @@ pub struct Host {
     pub dir: Option<PathBuf>,
     /// Free space that a machine needs before it gets a copy.
     pub free: u64,
-    /// By default, the first identity that a machine shows is trusted.
+    /// By default, the first identity that a machine shows is trusted. A new
+    /// value lets another directory take the place of a lost one.
     pub id: Option<u128>,
 }
 
@@ -126,7 +127,7 @@ pub struct Report {
     pub dir: PathBuf,
     pub free: u64,
     pub electorate: Vec<String>,
-    pub charter: Option<Charter>,
+    pub certificate: Option<Certificate>,
     /// The role whose service runs here now.
     pub running: Option<Slot>,
     /// Answer of the local copy.
@@ -141,17 +142,6 @@ pub struct Report {
 pub type Seen = Result<Report, String>;
 pub type Known = BTreeMap<String, u128>;
 
-/// Why this machine is not the authorized one, whatever its role.
-fn impostor(host: &Host, report: &Report, known: &Known) -> Option<String> {
-    let expected = host.id.or_else(|| known.get(&host.name).copied())?;
-    (expected != report.id).then(|| {
-        format!(
-            "identity {:032x} is not the recorded one ({expected:032x})",
-            report.id
-        )
-    })
-}
-
 /// Why this machine cannot get the given role now.
 pub fn refusal(host: &Host, seen: Option<&Seen>, known: &Known, slot: Slot) -> Option<String> {
     if !host.may(slot) {
@@ -165,8 +155,13 @@ pub fn refusal(host: &Host, seen: Option<&Seen>, known: &Known, slot: Slot) -> O
         Some(Err(e)) => return Some(format!("offline: {e}")),
         Some(Ok(report)) => report,
     };
-    if let Some(reason) = impostor(host, report, known) {
-        return Some(reason);
+    if let Some(expected) = authorized(std::slice::from_ref(host), known, &host.name)
+        && expected != report.id
+    {
+        return Some(format!(
+            "identity {:032x} is not the recorded one ({expected:032x})",
+            report.id
+        ));
     }
     if let Some(dir) = &host.dir
         && *dir != report.dir
@@ -184,7 +179,7 @@ pub fn refusal(host: &Host, seen: Option<&Seen>, known: &Known, slot: Slot) -> O
         ));
     }
     // A directory from an earlier use must never get a role by itself.
-    if report.copy && report.charter.is_none() {
+    if report.copy && report.certificate.is_none() {
         return Some("this directory already contains a copy".into());
     }
     None

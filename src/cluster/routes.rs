@@ -1,7 +1,8 @@
 //! Private sockets that lead to the current holder of a role. Services and
 //! clients keep the same local path, wherever the role is.
-use super::{Answer, Call, Instance, Slot, ask};
-use crate::rpc::{Client, configure, decode, encode, invalid, receive, send};
+use super::{Answer, Call, Instance, Slot};
+use crate::fs::{Reply, Request};
+use crate::rpc::{Client, administrative, configure, decode, encode, invalid, receive, send};
 use crate::service::bind;
 use serde::{Deserialize, Serialize};
 use std::io;
@@ -46,6 +47,33 @@ impl Port {
     }
 }
 
+impl Port {
+    /// Votes and records only pass between the holders of the roles. A
+    /// reserve is a host without a role that may store data.
+    pub fn admit(self, caller: Option<Slot>, reserve: bool, slot: Slot) -> Result<Access, String> {
+        let copy = matches!(caller, Some(Slot::A | Slot::B));
+        match self {
+            Port::Peer | Port::Witness if caller.is_none() && reserve => Ok(Access::Standby),
+            Port::Peer if !copy || caller == Some(slot) => {
+                Err("only the other copy may replicate".into())
+            }
+            Port::Witness if !copy => Err("only a copy may ask for a vote".into()),
+            _ if copy => Ok(Access::Full),
+            _ => Ok(Access::Files),
+        }
+    }
+}
+
+/// What another machine may send to a local service.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Access {
+    Full,
+    /// Everything that a mount or a driver needs.
+    Files,
+    /// Only one command to prepare a reserve on each connection.
+    Standby,
+}
+
 /// Where a local socket leads.
 #[derive(Debug, Clone, Copy)]
 pub enum Target {
@@ -71,13 +99,62 @@ pub const ROUTES: [(&str, Target); 9] = [
 /// Copy bytes in both directions until one end closes. The services bound
 /// their own waiting time.
 pub fn splice(client: &UnixStream, server: &UnixStream) -> io::Result<()> {
+    join(client, server, || {
+        io::copy(&mut &*client, &mut &*server).map(|_| ())
+    })
+}
+
+/// The same for a host without a copy, which may use files but not change
+/// the limits of the degraded mode, the disks, the history or other sessions.
+fn restrict(client: &UnixStream, server: &UnixStream) -> io::Result<()> {
+    join(client, server, || {
+        loop {
+            let bytes = receive(client)?;
+            let request: Request = decode(&bytes)?;
+            if administrative(&request) {
+                let refusal: crate::fs::Result<Reply> = Err(libc::EPERM);
+                return send(client, &encode(&refusal)?);
+            }
+            send(server, &bytes)?;
+        }
+    })
+}
+
+/// A reserve never sends a ballot or a record.
+fn prepare(client: &UnixStream, server: &UnixStream) -> io::Result<()> {
+    join(client, server, || {
+        let magic = receive(client)?;
+        let command = receive(client)?;
+        if magic != crate::standby::MAGIC || !crate::standby::harmless(&command) {
+            return Err(invalid("a reserve can only prepare its own copy"));
+        }
+        send(server, &magic)?;
+        send(server, &command)?;
+        // Wait for the end. Nothing else may follow.
+        receive(client).map(|_| ())
+    })
+}
+
+pub fn relay(client: &UnixStream, server: &UnixStream, access: Access) -> io::Result<()> {
+    match access {
+        Access::Full => splice(client, server),
+        Access::Files => restrict(client, server),
+        Access::Standby => prepare(client, server),
+    }
+}
+
+fn join(
+    client: &UnixStream,
+    server: &UnixStream,
+    requests: impl FnOnce() -> io::Result<()> + Send,
+) -> io::Result<()> {
     for stream in [client, server] {
         stream.set_read_timeout(None)?;
         stream.set_write_timeout(None)?;
     }
     thread::scope(|scope| {
         scope.spawn(|| {
-            let _ = io::copy(&mut &*client, &mut &*server);
+            let _ = requests();
             // The service can still answer a request that has arrived.
             let _ = server.shutdown(Shutdown::Write);
         });
@@ -107,8 +184,7 @@ impl Instance {
         let state = self.state.lock().unwrap();
         let current = state
             .record
-            .charter
-            .as_ref()
+            .charter()
             .is_some_and(|c| c.generation == generation);
         if !current || state.running != Some(slot) || !port.serves(slot) {
             return Err(invalid(format!("role {slot} does not run on this host")));
@@ -119,7 +195,7 @@ impl Instance {
 
     fn reach(&self, slot: Slot, port: Port) -> io::Result<UnixStream> {
         let state = self.state.lock().unwrap();
-        let charter = state.record.charter.as_ref();
+        let charter = state.record.charter();
         let charter = charter.ok_or_else(|| invalid("the cluster has no roles yet"))?;
         let (generation, name) = (charter.generation, charter.member(slot).name.clone());
         drop(state);
@@ -127,13 +203,11 @@ impl Instance {
             return self.local(slot, port, generation);
         }
         let call = Call::Connect {
-            from: self.name.clone(),
-            cluster: self.cluster.clone(),
             generation,
             slot,
             port,
         };
-        match ask(&self.socket(&name), &call)? {
+        match self.ask(&name, call)? {
             (Answer::Connected, stream) => Ok(stream),
             (Answer::Refused(reason), _) => Err(invalid(reason)),
             _ => Err(invalid("unexpected answer")),
@@ -189,7 +263,7 @@ impl Instance {
                     } else if let Some(api) = fallback {
                         // Do not queue a request from an unadmitted instance
                         // while discovery waits for the cluster to appear.
-                        if instance.state.lock().unwrap().record.charter.is_none() {
+                        if instance.state.lock().unwrap().record.charter().is_none() {
                             return;
                         }
                         // Only connection setup failed. Never fall back after

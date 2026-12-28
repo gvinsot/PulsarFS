@@ -389,27 +389,25 @@ fn a_lost_machine_needs_an_explicit_replacement() {
     thread::sleep(Duration::from_millis(300));
     fs::remove_dir_all(s.path("h1")).unwrap();
     s.start("h1");
-    s.wait(
-        "h1",
-        "this directory is new: role a belongs to host h1 with identity",
-    );
+    s.wait("h1", "this directory is new: role a belongs to another");
     s.wait("h3", " primary=h2 ");
     assert!(!s.path("h1/data").exists());
     // The witness may still report the offline host until its next poll,
     // especially if h2 was already primary before the restart.
     s.until("replacement identity at the witness", || {
-        s.line("h3", "h1").contains("with identity ")
+        s.line("h3", "h1").contains("is not the recorded one")
     });
     let line = s.line("h3", "h1");
     assert!(line.contains(" data=blocked "), "{line}");
 
-    // Take over the identity from the message, then authorize the new disk.
-    let id = line.split("with identity ").nth(1).unwrap()[..32].to_string();
-    s.stop("h1");
-    thread::sleep(Duration::from_millis(300));
-    fs::remove_dir_all(s.path("h1")).unwrap();
-    s.ok(&["enroll", "h1", "lab", "h1", &id]);
-    s.start("h1");
+    // Its routes lead to nothing that concerns the votes.
+    let refused = s.run(&["check-voter", "h1/witness.sock"]);
+    assert!(!refused.status.success());
+
+    // Authorize the new identity everywhere, then the new disk.
+    let view = s.view("h1");
+    let id = &view.split("authorize id=").nth(1).unwrap()[..32];
+    s.list(&THREE.replace("h1 ", &format!("h1 id={id} ")));
     s.wait("h1", "h1/data is lost. Run `pulsarfs prepare");
     let disk = s.ok(&["prepare", "h1/data", "lab", "a"]);
     s.wait("h3", "copy=new");
@@ -477,8 +475,6 @@ fn an_independent_reserve_follows_the_current_roles_and_replaces_a_disk() {
     let disk = s.ok(&["standby", "prepare", "h4", "8M"]);
     s.wait("h3", "preparation=ready");
     assert!(s.line("h3", "h4").contains("standby=online"));
-    let line = s.line("h3", "h1");
-    let id = lab::field(&line, "id");
     s.ok(&["standby", "stop", "h4/standby"]);
     s.wait("h3", "standby=offline");
     s.ok(&["append", "h3/submit.sock", "file", "!"]);
@@ -486,7 +482,8 @@ fn an_independent_reserve_follows_the_current_roles_and_replaces_a_disk() {
     s.stop("h1");
     s.wait("h3", " primary=h2 ");
     fs::rename(s.path("h1"), s.path("fenced")).unwrap();
-    s.ok(&["enroll", "h1", "lab", "h1", id]);
+    let id = s.ok(&["enroll", "h1", "lab", "h1"]);
+    s.list(&list.replace("h1 ", &format!("h1 id={} ", id.trim())));
     fs::rename(s.path("h4/standby"), s.path("h1/data")).unwrap();
     s.start("h1");
     s.until("standby inspection", || {
@@ -523,6 +520,21 @@ fn submit_through_the_witness_skips_a_replica_on_the_first_route() {
     fs::create_dir(s.path("via-c")).unwrap();
     symlink(s.path("h3/cluster.sock"), s.path("via-c/h3.sock")).unwrap();
     s.launch("h4", "h4", "via-c");
+    // One host alone cannot introduce the others: this could be a forgery.
+    s.wait("h4", "is not known");
+    assert!(s.view("h4").contains(" state=waiting "));
+    // Without routes in both directions, the operator names the identities.
+    let mut list = String::new();
+    for host in ["h1", "h2", "h3", "h4"] {
+        let line = s.line(if host == "h4" { "h4" } else { "h3" }, host);
+        let roles = if host == "h4" {
+            ""
+        } else {
+            "roles=data,witness"
+        };
+        list += &format!("{host} id={} {roles}\n", lab::field(&line, "id"));
+    }
+    s.list(&list);
     s.wait("h4", " a=h1 b=h2 witness=h3 ");
     assert!(
         s.ok(&["status", "h4/a.sock.via-c"])

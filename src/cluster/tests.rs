@@ -1,5 +1,6 @@
 use super::charter::*;
 use super::hosts::*;
+use super::identity::*;
 use super::*;
 use std::cell::RefCell;
 use tempfile::{TempDir, tempdir, tempdir_in};
@@ -20,7 +21,7 @@ fn report(name: &str, hosts: &[Host]) -> Report {
         dir: "/srv/pulsarfs".into(),
         free: 1 << 20,
         electorate: electorate(hosts),
-        charter: None,
+        certificate: None,
         running: None,
         status: None,
         copy: false,
@@ -130,12 +131,46 @@ impl Lab {
         let dirs: Vec<_> = (0..count).map(|_| directory()).collect();
         let create = |i: usize| {
             let name = format!("h{i}");
-            Record::create(dirs[i].path(), "lab", &name, None).unwrap()
+            Record::create(dirs[i].path(), "lab", &name).unwrap()
         };
-        Self {
+        let lab = Self {
             hosts: parse(&list).unwrap(),
             records: (0..count).map(|i| RefCell::new(create(i))).collect(),
             dirs,
+        };
+        for i in 0..count {
+            for other in 0..count {
+                lab.introduce(i, &lab.member(other));
+            }
+        }
+        lab
+    }
+
+    /// What a survey on the route to this host does.
+    fn introduce(&self, i: usize, who: &Member) {
+        let mut record = self.records[i].borrow_mut();
+        record.meet(self.dirs[i].path(), &self.hosts, who).unwrap();
+    }
+
+    fn proposal(&self, from: usize, number: u64, value: Option<Charter>) -> Proposal {
+        let from = self.member(from);
+        Proposal {
+            electorate: electorate(&self.hosts),
+            ballot: (number, from.id),
+            from,
+            value,
+        }
+    }
+
+    fn vote(&self, i: usize, proposal: &Proposal) -> Vote {
+        let mut record = self.records[i].borrow_mut();
+        record.vote(self.dirs[i].path(), &self.hosts, proposal)
+    }
+
+    fn refused(&self, i: usize, proposal: &Proposal, text: &str) {
+        match self.vote(i, proposal) {
+            Vote::Refused(reason, _) => assert!(reason.contains(text), "{reason}"),
+            vote => panic!("{vote:?} instead of {text}"),
         }
     }
 
@@ -143,7 +178,7 @@ impl Lab {
         let record = self.records[i].borrow();
         Member {
             name: record.name.clone(),
-            id: record.id,
+            id: record.id(),
         }
     }
 
@@ -161,15 +196,10 @@ impl Lab {
         wanted: Charter,
         seen: Ballot,
         deliver: impl Fn() -> (bool, bool),
-    ) -> Result<Charter, (String, Ballot)> {
-        let ballot = self.records[from].borrow().next_ballot(seen);
-        let proposal = Proposal {
-            from: self.member(from),
-            electorate: electorate(&self.hosts),
-            ballot,
-            value: None,
-        };
-        propose(&proposal, wanted, |host, proposal| {
+    ) -> Result<Certificate, (String, Ballot)> {
+        let voter = self.records[from].borrow().clone();
+        let ballot = voter.next_ballot(seen).unwrap();
+        propose(&voter, &self.hosts, ballot, wanted, |host, proposal| {
             let i = self.hosts.iter().position(|h| h.name == host).unwrap();
             let (request, reply) = deliver();
             if !request {
@@ -210,12 +240,14 @@ fn concurrent_proposals_have_one_result() {
             let deliver = || (next(100) % quality != 1, next(100) % quality != 1);
             let deliver = || if round < 30 { deliver() } else { (true, true) };
             match lab.attempt(from, wanted, highest, deliver) {
-                Ok(charter) => {
-                    let old = chosen.get_or_insert_with(|| charter.clone());
-                    assert_eq!(*old, charter, "seed {seed}");
+                Ok(proof) => {
+                    let old = chosen.get_or_insert_with(|| proof.charter().clone());
+                    assert_eq!(old, proof.charter(), "seed {seed}");
                     if next(4) == 0 {
                         let mut record = lab.records[from].borrow_mut();
-                        record.learn(lab.dirs[from].path(), &charter).unwrap();
+                        record
+                            .learn(lab.dirs[from].path(), &lab.hosts, &proof, None)
+                            .unwrap();
                     }
                 }
                 Err((_, seen)) => highest = highest.max(seen),
@@ -251,52 +283,427 @@ fn a_minority_and_an_absent_member_choose_nothing() {
     assert!(reason.contains("h0, h1, h2"), "{reason}");
     // Another host must complete the same proposal, not its own.
     let other = lab.attempt(4, lab.charter([4, 3, 2]), seen, || (true, true));
-    assert_eq!(other.unwrap(), wanted);
+    assert_eq!(*other.unwrap().charter(), wanted);
 }
 
 #[test]
 fn a_host_without_its_directory_has_no_vote() {
     let lab = Lab::new(3);
-    let mut voter = lab.records[0].borrow_mut();
-    let dir = lab.dirs[0].path();
-    voter.meet(dir, &lab.hosts, &lab.member(1)).unwrap();
-    let mut proposal = Proposal {
-        from: Member {
-            name: "h1".into(),
-            id: 99,
-        },
-        electorate: electorate(&lab.hosts),
-        ballot: (1, 99),
-        value: None,
-    };
-    let Vote::Refused(reason, _) = voter.vote(dir, &lab.hosts, &proposal) else {
-        panic!("the new identity has a vote");
-    };
-    assert!(reason.contains("new identity"), "{reason}");
+    let mut proposal = lab.proposal(1, 1, None);
+    proposal.from.id = 99;
+    proposal.ballot.1 = 99;
+    lab.refused(0, &proposal, "new identity");
+    // The first answer on the route counts, and a caller cannot replace it.
+    lab.introduce(0, &proposal.from);
+    lab.refused(0, &proposal, "new identity");
 
     // The set of voters cannot change after the first promise.
-    proposal.from = lab.member(1);
-    let vote = voter.vote(dir, &lab.hosts, &proposal);
-    assert_eq!(vote, Vote::Promise(None));
+    let proposal = lab.proposal(1, 1, None);
+    assert_eq!(lab.vote(0, &proposal), Vote::Promise(None));
     let more = parse("h0 roles=data\nh1 roles=data\nh2 roles=data\nh3 roles=data").unwrap();
+    let mut proposal = lab.proposal(1, 2, None);
     proposal.electorate = electorate(&more);
-    proposal.ballot = (2, 99);
-    let vote = voter.vote(dir, &more, &proposal);
+    let mut voter = lab.records[0].borrow_mut();
+    let vote = voter.vote(lab.dirs[0].path(), &more, &proposal);
     assert!(matches!(vote, Vote::Refused(reason, _) if reason.contains("another list")));
+}
 
-    // A choice is final, and another one is a conflict.
-    let charter = Charter {
-        generation: 1,
-        members: [0, 1, 2].map(|i| Member {
-            name: format!("h{i}"),
-            id: i,
-        }),
+#[test]
+fn an_attempt_belongs_to_one_host_and_one_value() {
+    let lab = Lab::new(3);
+    let charter = lab.charter([0, 1, 2]);
+    let mut foreign = lab.proposal(1, 1, None);
+    foreign.ballot.1 = lab.member(2).id;
+    lab.refused(0, &foreign, "belongs to another host");
+    foreign.value = Some(charter.clone());
+    lab.refused(0, &foreign, "belongs to another host");
+
+    // No peer can use up the numbers, neither in a request nor in a refusal.
+    for number in [u64::MAX, (1 << 32) + 1] {
+        for value in [None, Some(charter.clone())] {
+            lab.refused(0, &lab.proposal(1, number, value), "too high");
+        }
+    }
+    let next = lab.records[0].borrow().next_ballot((u64::MAX, 0)).unwrap();
+    assert_eq!(next, (1001, lab.member(0).id));
+    let vote = lab.vote(0, &lab.proposal(1, 1, None));
+    assert_eq!(vote, Vote::Promise(None));
+    assert_eq!(lab.records[0].borrow().next_ballot((0, 0)).unwrap().0, 2);
+
+    // Repeating an acceptance is harmless, but its value cannot change.
+    let accept = lab.proposal(1, 1, Some(charter));
+    assert!(matches!(lab.vote(0, &accept), Vote::Accepted(_)));
+    assert!(matches!(lab.vote(0, &accept), Vote::Accepted(_)));
+    let other = lab.proposal(1, 1, Some(lab.charter([1, 0, 2])));
+    lab.refused(0, &other, "already has other roles");
+}
+
+#[test]
+fn only_a_proven_charter_is_believed() {
+    let lab = Lab::new(5);
+    let proof = lab.attempt(0, lab.charter([0, 1, 2]), (0, 0), || (true, true));
+    let proof = proof.unwrap();
+    let dir = directory();
+    let mut hosts = lab.hosts.clone();
+    hosts.extend(parse("w9").unwrap());
+    let mut guest = Record::create(dir.path(), "lab", "w9").unwrap();
+    let mut learn = |hosts: &[Host], proof: &Certificate| {
+        let result = guest.learn(dir.path(), hosts, proof, None);
+        assert_eq!(result.is_ok(), guest.charter().is_some());
+        result.map_err(|e| e.to_string())
     };
-    voter.learn(dir, &charter).unwrap();
-    voter.learn(dir, &charter).unwrap();
-    let mut other = charter.clone();
-    other.members.swap(0, 1);
-    assert!(voter.learn(dir, &other).is_err());
-    let vote = voter.vote(dir, &lab.hosts, &proposal);
-    assert_eq!(vote, Vote::Chosen(charter));
+    // Nobody has introduced these hosts yet.
+    let reason = learn(&hosts, &proof).unwrap_err();
+    assert!(
+        reason.contains("identity of host h0 is not known"),
+        "{reason}"
+    );
+    for (i, host) in hosts.iter_mut().take(5).enumerate() {
+        host.id = Some(lab.member(i).id);
+    }
+
+    // Postcard has no field names, so change the parts by their position.
+    type Raw = ((String, Vec<String>, Ballot, Charter), Vec<(String, Seal)>);
+    let raw: Raw = decode(&encode(&proof).unwrap()).unwrap();
+    let mut refuse = |change: &dyn Fn(&mut Raw), text: &str| {
+        let mut raw = raw.clone();
+        change(&mut raw);
+        let forged: Certificate = decode(&encode(&raw).unwrap()).unwrap();
+        let reason = learn(&hosts, &forged).unwrap_err();
+        assert!(reason.contains(text), "{text}: {reason}");
+    };
+    refuse(&|raw| raw.1.clear(), "h0 did not accept");
+    refuse(&|raw| raw.0.3.members.swap(0, 1), "invalid signature");
+    refuse(&|raw| raw.0.2.0 += 1, "invalid signature");
+    refuse(&|raw| raw.0.0 = "other".into(), "another cluster");
+    refuse(&|raw| drop(raw.1.remove(2)), "h2 did not accept");
+    refuse(&|raw| raw.1.push(raw.1[0].clone()), "has no vote");
+
+    // A machine that signs everything itself has only one identity, and an
+    // authorized client is no voter.
+    let own = tempdir().unwrap();
+    let thief = Record::create(own.path(), "lab", "h4").unwrap();
+    let sign_all = |raw: &mut Raw| {
+        for member in &mut raw.0.3.members {
+            member.id = thief.id();
+        }
+        let seal = thief.sign("PulsarFS charter 1", &raw.0).unwrap();
+        raw.1 = raw.0.1.iter().map(|n| (n.clone(), seal.clone())).collect();
+    };
+    refuse(&sign_all, "only 0 of 3 necessary signatures");
+    let clients = parse("h0 roles=data\nh1 roles=data\nh2 roles=witness\nh3\nh4").unwrap();
+    let mut few = hosts.clone();
+    for (host, role) in few.iter_mut().zip(&clients) {
+        (host.data, host.witness) = (role.data, role.witness);
+    }
+    // Three of five signatures remain, exactly the members.
+    learn(&few, &proof).unwrap();
+    learn(&hosts, &proof).unwrap();
+}
+
+#[test]
+fn a_replaced_machine_does_not_hide_the_roles() {
+    let lab = Lab::new(3);
+    let proof = lab.attempt(0, lab.charter([0, 1, 2]), (0, 0), || (true, true));
+    let proof = proof.unwrap();
+    let dir = directory();
+    let mut fresh = Record::create(dir.path(), "lab", "h0").unwrap();
+    let mut hosts = lab.hosts.clone();
+    for i in [1, 2] {
+        let who = lab.member(i);
+        fresh.meet(dir.path(), &hosts, &who).unwrap();
+    }
+    // The operator authorizes the new directory of this host. The two other
+    // signatures are still a majority.
+    hosts[0].id = Some(fresh.id());
+    fresh.learn(dir.path(), &hosts, &proof, None).unwrap();
+
+    // Another result can only mean that the same names formed two clusters.
+    let other = Lab::new(3);
+    let mut hosts = other.hosts.clone();
+    for (i, host) in hosts.iter_mut().enumerate() {
+        host.id = Some(other.member(i).id);
+    }
+    let proof = other.attempt(0, other.charter([1, 0, 2]), (0, 0), || (true, true));
+    let result = fresh.learn(dir.path(), &hosts, &proof.unwrap(), None);
+    assert!(result.unwrap_err().to_string().contains("other roles"));
+}
+
+#[test]
+fn a_holder_vouches_for_one_former_identity() {
+    // Three of four hosts are a majority, and the fourth one is offline.
+    let lab = Lab::new(4);
+    let proof = lab.attempt(0, lab.charter([0, 1, 2]), (0, 0), || (true, true));
+    let proof = proof.unwrap();
+    let dir = directory();
+    let mut fresh = Record::create(dir.path(), "lab", "h0").unwrap();
+    for i in [1, 2] {
+        let who = lab.member(i);
+        fresh.meet(dir.path(), &lab.hosts, &who).unwrap();
+    }
+    let stranger = Member {
+        name: "h1".into(),
+        id: 5,
+    };
+    for source in [None, Some(&lab.member(3)), Some(&stranger)] {
+        let result = fresh.learn(dir.path(), &lab.hosts, &proof, source);
+        let reason = result.unwrap_err().to_string();
+        assert!(reason.contains("only 2 of 3"), "{reason}");
+    }
+    let mut two = lab.hosts.clone();
+    two[2].id = Some(9);
+    let holder = lab.member(1);
+    let result = fresh.learn(dir.path(), &two, &proof, Some(&holder));
+    assert!(result.unwrap_err().to_string().contains("only 1 of 3"));
+    let result = fresh.learn(dir.path(), &lab.hosts, &proof, Some(&holder));
+    result.unwrap();
+}
+
+/// Three holders and a client, without the services of their roles.
+struct Machines {
+    _root: TempDir,
+    all: Vec<Arc<Instance>>,
+}
+
+impl Machines {
+    fn new() -> Self {
+        let root = directory();
+        let list = "h0 roles=data\nh1 roles=data\nh2 roles=witness\nh3 roles=data\nw\n";
+        let hosts = parse(list).unwrap();
+        fs::create_dir(root.path().join("routes")).unwrap();
+        let all: Vec<_> = hosts
+            .iter()
+            .map(|host| {
+                let dir = root.path().join(&host.name);
+                enroll(&dir, "lab", &host.name).unwrap();
+                let record = Record::load(&dir).unwrap().unwrap();
+                let routes = root.path().join("routes");
+                let socket = routes.join(format!("{}.sock", host.name));
+                std::os::unix::fs::symlink(dir.join(SOCKET), socket).unwrap();
+                let instance = Instance::new(record, dir, "m".into(), routes);
+                instance.state.lock().unwrap().hosts = hosts.clone();
+                instance.observe();
+                Arc::new(instance)
+            })
+            .collect();
+        for instance in &all {
+            instance.listen().unwrap();
+            for other in &all {
+                let who = other.own();
+                let mut state = instance.state.lock().unwrap();
+                let State { record, hosts, .. } = &mut *state;
+                record.meet(&instance.dir, hosts, &who).unwrap();
+            }
+        }
+        let machines = Self { _root: root, all };
+        let voter = machines.all[0].state.lock().unwrap().record.clone();
+        let members = [0, 1, 2].map(|i| machines.all[i].own());
+        let wanted = Charter {
+            generation: 1,
+            members,
+        };
+        let ballot = voter.next_ballot((0, 0)).unwrap();
+        let proof = propose(&voter, &hosts, ballot, wanted, |host, proposal| {
+            let call = Call::Vote(Box::new(proposal.clone()));
+            match machines.all[0].ask(host, call) {
+                Ok((Answer::Vote(vote), _)) => Ok(*vote),
+                other => Err(format!("{other:?}")),
+            }
+        });
+        let proof = proof.unwrap();
+        for instance in &machines.all {
+            let mut state = instance.state.lock().unwrap();
+            let learned = state.record.learn(&instance.dir, &hosts, &proof, None);
+            learned.unwrap();
+        }
+        for (i, slot) in SLOTS.into_iter().enumerate() {
+            let dir = machines.all[i].dir.join(slot.directory());
+            fs::create_dir(&dir).unwrap();
+            machines.all[i].state.lock().unwrap().running = Some(slot);
+        }
+        machines
+    }
+
+    fn connect(&self, from: usize, slot: Slot, port: Port) -> Result<UnixStream, String> {
+        let call = Call::Connect {
+            generation: 1,
+            slot,
+            port,
+        };
+        match self.all[from].ask(&format!("h{}", slot as usize), call) {
+            Ok((Answer::Connected, stream)) => Ok(stream),
+            Ok((Answer::Refused(reason), _)) => Err(reason),
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+/// A service that repeats every frame.
+fn echo(path: &Path) {
+    let listener = bind(path).unwrap();
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let stream = stream.unwrap();
+            thread::spawn(move || {
+                while let Ok(bytes) = receive(&stream) {
+                    send(&stream, &bytes).unwrap();
+                }
+            });
+        }
+    });
+}
+
+#[test]
+fn only_the_copies_reach_votes_and_replication() {
+    let m = Machines::new();
+    echo(&m.all[0].dir.join("data/peer.sock"));
+    echo(&m.all[0].dir.join("data/api.sock"));
+    echo(&m.all[2].dir.join("witness/witness.sock"));
+    for from in [2, 4] {
+        let reason = m.connect(from, Slot::A, Port::Peer).unwrap_err();
+        assert!(reason.contains("only the other copy"), "{reason}");
+    }
+    let reason = m.connect(4, Slot::C, Port::Witness).unwrap_err();
+    assert!(reason.contains("only a copy"), "{reason}");
+    m.connect(1, Slot::A, Port::Peer).unwrap();
+    for from in [0, 1] {
+        m.connect(from, Slot::C, Port::Witness).unwrap();
+    }
+
+    // A reserve only prepares its copy. The tags are Info, Poll and Remove.
+    let magic = crate::standby::MAGIC;
+    let command = |body: &[u8]| {
+        let mut frame = encode(&("version", "lab")).unwrap();
+        frame.extend(body);
+        frame
+    };
+    let ports = [(Slot::A, Port::Peer), (Slot::C, Port::Witness)];
+    for (slot, port) in ports {
+        let stream = m.connect(3, slot, port).unwrap();
+        let info = command(&[0]);
+        let poll = command(&[1, 7, 8, 0]);
+        let allowed = if port == Port::Peer { info } else { poll };
+        for frame in [magic, &allowed] {
+            send(&stream, frame).unwrap();
+        }
+        for frame in [magic, &allowed] {
+            assert_eq!(receive(&stream).unwrap(), frame);
+        }
+        // One command, then nothing that a voter could understand.
+        let _ = send(&stream, magic);
+        assert!(receive(&stream).is_err());
+        for frames in [
+            [magic, &command(&[3, 7])],
+            [b"vote".as_slice(), &allowed],
+            [magic, b"vote"],
+        ] {
+            let stream = m.connect(3, slot, port).unwrap();
+            for frame in frames {
+                let _ = send(&stream, frame);
+            }
+            assert!(receive(&stream).is_err(), "{frames:?}");
+        }
+    }
+
+    // Everybody uses files, but only the copies administrate them.
+    let administration = [
+        Request::Degraded(None),
+        Request::Replace(Id::B, 7),
+        Request::ReplacementPlan,
+        Request::Compact(None),
+        Request::As(1, Box::new(Request::Change(crate::fs::Change::Fence(2)))),
+    ];
+    let refusal = encode(&crate::fs::Result::<Reply>::Err(libc::EPERM)).unwrap();
+    for request in administration {
+        let bytes = encode(&request).unwrap();
+        for (from, expected) in [(1, &bytes), (3, &refusal), (4, &refusal)] {
+            let stream = m.connect(from, Slot::A, Port::Api).unwrap();
+            // Also as the second request of a connection.
+            let discover = encode(&Request::Discover).unwrap();
+            send(&stream, &discover).unwrap();
+            assert_eq!(receive(&stream).unwrap(), discover);
+            send(&stream, &bytes).unwrap();
+            assert_eq!(receive(&stream).unwrap(), *expected, "{request:?}");
+        }
+    }
+}
+
+#[test]
+fn a_name_without_its_key_opens_nothing() {
+    let m = Machines::new();
+    echo(&m.all[2].dir.join("witness/witness.sock"));
+    let socket = m.all[2].dir.join(SOCKET);
+    let secret = |i: usize| m.all[i].state.lock().unwrap().record.clone();
+    let letter = |from: &str, to: &str, challenge| Letter {
+        cluster: "lab".into(),
+        from: from.into(),
+        to: to.into(),
+        challenge,
+        nonce: [1; 32],
+        call: Call::Connect {
+            generation: 1,
+            slot: Slot::C,
+            port: Port::Witness,
+        },
+    };
+    let attempt = |signer: usize, make: &dyn Fn(Nonce) -> Letter| {
+        let opened = exchange(&socket, |challenge| {
+            let letter = make(challenge);
+            let seal = secret(signer).sign(CALL, &letter)?;
+            Ok(Opening::Signed(Box::new(letter), seal))
+        });
+        match opened.unwrap().0 {
+            Answer::Refused(reason) => reason,
+            answer => format!("{answer:?}"),
+        }
+    };
+    assert_eq!(attempt(0, &|c| letter("h0", "h2", c)), "Connected");
+    // The client uses the name of a copy.
+    let reason = attempt(4, &|c| letter("h0", "h2", c));
+    assert!(reason.contains("not the authorized one"), "{reason}");
+    // Another host repeats an old call, or passes on one that it received.
+    let reason = attempt(0, &|_| letter("h0", "h2", [0; 32]));
+    assert!(reason.contains("this route leads to"), "{reason}");
+    let reason = attempt(0, &|c| letter("h0", "h1", c));
+    assert!(reason.contains("this route leads to"), "{reason}");
+
+    // The signature covers the contents.
+    let answer = exchange(&socket, |challenge| {
+        let mut letter = letter("w", "h2", challenge);
+        let seal = secret(4).sign(CALL, &letter)?;
+        letter.from = "h0".into();
+        Ok(Opening::Signed(Box::new(letter), seal))
+    });
+    assert!(matches!(answer.unwrap().0, Answer::Refused(r) if r.contains("signature")));
+
+    // Nobody can propose for another host.
+    let state = m.all[0].state.lock().unwrap();
+    let proposal = Proposal {
+        from: m.all[0].own(),
+        electorate: electorate(&state.hosts),
+        ballot: (9, m.all[0].id),
+        value: None,
+    };
+    drop(state);
+    let call = Call::Vote(Box::new(proposal));
+    let (answer, _) = m.all[3].ask("h1", call).unwrap();
+    assert!(matches!(answer, Answer::Refused(r) if r.contains("another host")));
+
+    // A forged report changes neither identities nor roles.
+    let client = &m.all[4];
+    let mut state = client.state.lock().unwrap();
+    let before = state.record.charter().cloned();
+    let known = state.record.known.clone();
+    let mut report = state.online("w").unwrap().clone();
+    drop(state);
+    report.certificate = None;
+    let who = Member {
+        name: "h0".into(),
+        id: client.id,
+    };
+    let holder = &m.all[1];
+    state = holder.state.lock().unwrap();
+    holder.note(&mut state, &report, &who);
+    assert_eq!(state.record.known["h0"], known["h0"]);
+    assert_eq!(state.record.charter().cloned(), before);
 }

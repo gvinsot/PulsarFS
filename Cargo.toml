@@ -8,6 +8,7 @@ publish = false
 [dependencies]
 axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "tokio"] }
 blake3 = "1.8"
+ed25519-dalek = { version = "3", default-features = false }
 fuser = "0.23"
 libc = "0.2"
 postcard = { version = "1.2", default-features = false, features = ["use-std"] }
@@ -21,3 +22,11 @@ tempfile = "3.27"
 
 [lints.rust]
 unsafe_code = "forbid"
+
+# Signatures are much slower without optimization, which would delay
+# elections and clients in debug tests.
+[profile.dev.package.curve25519-dalek]
+opt-level = 3
+
+[profile.dev.package.sha2]
+opt-level = 3

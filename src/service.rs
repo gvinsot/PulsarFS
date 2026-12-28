@@ -34,7 +34,7 @@ pulsarfs node (check|remove) HOST [--config FILE]
 pulsarfs node replace (a|b) HOST [--dry-run] [--config FILE]
 pulsarfs witness DIR PAIR  (third vote, stores no files)
 pulsarfs instance DIR CLUSTER HOST HOST_LIST ROUTES_DIR  (one per machine: takes a role if assigned)
-pulsarfs enroll DIR CLUSTER HOST [LOST_ID]  (optional: create the directory of an instance, prints ID)
+pulsarfs enroll DIR CLUSTER HOST  (optional: create the directory of an instance, prints ID)
 pulsarfs cluster CLUSTER_SOCKET  (roles, eligibility and state of all machines)
 pulsarfs reconfigure DIR PAIR GENERATION HOST_A HOST_B HOST_C  (offline, all three voters stopped)
 pulsarfs standby prepare INSTANCE_DIR [BYTES_PER_SECOND]
@@ -1094,12 +1094,8 @@ pub fn run(args: Vec<OsString>) -> io::Result<()> {
                 Path::new(routes),
             );
         }
-        ("enroll", [cluster, host] | [cluster, host, _]) => {
-            let lost = rest
-                .get(2)
-                .map(|id| u128::from_str_radix(text(id)?, 16).map_err(invalid));
-            let id =
-                crate::cluster::enroll(socket, text(cluster)?, text(host)?, lost.transpose()?)?;
+        ("enroll", [cluster, host]) => {
+            let id = crate::cluster::enroll(socket, text(cluster)?, text(host)?)?;
             return writeln!(io::stdout(), "{id:032x}");
         }
         ("cluster", []) => {

@@ -29,6 +29,15 @@ use transfer::{Fetch, Info, Seal};
 // A zero-length pair is invalid in voter messages. Keep the existing voter
 // framing and reject peers without this extension during preparation.
 pub(crate) const MAGIC: &[u8] = b"\0PulsarFS-standby/1";
+/// Whether a reserve may send this command itself. Only an operator removes
+/// registrations, on the witness or a copy.
+pub(crate) fn harmless(frame: &[u8]) -> bool {
+    // The witness and the copies use different commands with the same frame.
+    let command = decode::<(String, String, Command)>(frame);
+    decode::<(String, String, Fetch)>(frame).is_ok()
+        || command.is_ok_and(|(.., command)| !matches!(command, Command::Remove(_)))
+}
+
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 fn connect(path: &Path, pair: &str, request: impl Serialize) -> io::Result<UnixStream> {
