@@ -32,6 +32,8 @@ a different host or directory.
 | --- | --- |
 | A write failed or its reply was lost | [Fixed roles](replication.md#if-the-computers-cannot-communicate) or [HA clients](high-availability.md#follow-the-primary-from-a-mount-or-docker) |
 | A voter stopped or the primary is read-only | [Interpret status](high-availability.md#what-each-copy-can-do) and [recover an elected pair](ha-recovery.md#after-a-failure) |
+| The disk of a copy is lost or damaged | [Rebuild it from the other copy](ha-recovery.md#replace-a-lost-disk) |
+| The primary shows `divergent` | [Compare both histories](ha-recovery.md#examine-a-different-history) |
 | A mount or Docker node disappeared | [Inspect sessions](locks.md#exclude-a-lost-client) and [volumes in use](docker-swarm.md#volumes-in-use) |
 | A deletion did not free space | [Logical quota](storage.md#reclaim-deleted-files) and [disk usage](storage.md#compact-the-journals) |
 | A replica needs to catch up | [Journal replay](replication.md#when-the-services-start-again) and [retained history](storage.md#limit-the-digest-history) |

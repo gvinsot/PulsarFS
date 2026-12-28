@@ -20,7 +20,8 @@ Swarm manager if A and B run on the other two hosts and C has independent
 power, storage and network paths. Check the underlying hypervisors and
 switches too. Give C a private persistent directory outside PulsarFS.
 Keep its state across container replacements. Never schedule a second
-instance of a slot against an empty directory.
+instance of a slot against an empty directory. To replace a lost disk of A or B,
+[authorize the new one](ha-recovery.md#replace-a-lost-disk).
 
 The [Docker manager quorum](https://docs.docker.com/engine/swarm/admin_guide/#maintain-the-quorum)
 controls Swarm management. With three managers, it takes two to change

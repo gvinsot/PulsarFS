@@ -19,7 +19,14 @@
 //!   serializes proofs with votes and policy changes. So any later primary
 //!   that needs the vote of the witness has the change. A primary elected
 //!   without the witness needs the vote of the copy that made the change.
-use crate::journal::{Head, MANDATE, Volume};
+//!
+//! Every directory of a copy has a random *disk* identifier, and each voter
+//! stores which disk holds each copy. A new disk has forgotten the promises and
+//! changes of its predecessor, so it has no vote and confirms nothing until
+//! the operator authorizes it, and the primary has rebuilt and verified it.
+//! The witness records a replacement first, which excludes the old disk even if
+//! it still runs. Only a pair whose three voters are all new starts by itself.
+use crate::journal::{Head, MANDATE, Volume, is_blank};
 use crate::rpc::{configure, decode, encode, invalid, receive, send};
 use crate::service::bind;
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
@@ -27,7 +34,7 @@ use rustix::time::{ClockId, clock_gettime};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -42,6 +49,8 @@ pub const LEASE: Duration = Duration::from_secs(5);
 /// case the clocks of the hosts run at different speeds.
 const MARGIN: Duration = Duration::from_millis(500);
 pub const RENEW: Duration = Duration::from_secs(1);
+/// Time between two attempts to send a checkpoint or many records.
+const TRANSFER_RETRY: Duration = Duration::from_secs(3);
 const PROOF: &str = "proof";
 const ALLOWANCE: &str = "degraded";
 // Voters that have just answered are only delayed by a slow disk. A lost vote
@@ -74,6 +83,40 @@ impl FromStr for Id {
             _ => Err(invalid("the name of a copy is `a` or `b`")),
         }
     }
+}
+
+impl Id {
+    fn slot(self) -> usize {
+        self as usize
+    }
+
+    fn other(self) -> Self {
+        match self {
+            Id::A => Id::B,
+            Id::B => Id::A,
+        }
+    }
+}
+
+/// The disk that holds each copy, as far as a voter knows.
+type Disks = [Option<u128>; 2];
+
+/// How far a copy has got since its directory was created.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Stage {
+    New,
+    /// Rebuilt and verified, but not yet a voter.
+    Verified,
+    Ready,
+}
+
+/// What a copy tells about its own directory.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Copy {
+    pub disk: u128,
+    pub stage: Stage,
+    /// Why the last replication session failed here, for example a full disk.
+    pub problem: String,
 }
 
 /// The other voters, from the point of view of one copy.
@@ -173,6 +216,9 @@ pub struct Status {
     /// Changes that would be lost with the disk of the primary.
     pub unreplicated: u64,
     pub degraded: Degraded,
+    /// Bytes sent or received of the current transfer, and their total.
+    pub transfer: Option<(u64, u64)>,
+    pub disk: Option<u128>,
     pub reason: String,
 }
 
@@ -200,9 +246,13 @@ impl fmt::Display for Status {
             Degraded::Active => "active",
             Degraded::Expired => "expired",
         };
+        let transfer = self
+            .transfer
+            .map_or("-".into(), |(done, total)| format!("{done}/{total}"));
+        let disk = self.disk.map_or("-".into(), |id| format!("{id:032x}"));
         write!(
             f,
-            "role={} term={} primary={primary} seq={} confirmed={confirmed} access={access} copies={} unreplicated={} degraded={degraded} reason={:?}",
+            "role={} term={} primary={primary} seq={} confirmed={confirmed} access={access} copies={} unreplicated={} degraded={degraded} transfer={transfer} disk={disk} reason={:?}",
             self.role, self.term, self.seq, self.copies, self.unreplicated, self.reason
         )
     }
@@ -218,6 +268,8 @@ pub enum Action {
     Prove(Head, Origin),
     /// Allow or forbid the degraded mode. Only for the witness.
     Allow(Option<Allowance>),
+    /// The other copy moves to this new disk. Only for the witness.
+    Replace(u128),
     /// Release the promise early.
     Resign,
     /// Start a replication session.
@@ -244,6 +296,10 @@ pub struct Message {
     pub term: u64,
     pub action: Action,
     pub membership: Option<Membership>,
+    /// The disks that the sender knows, including its own.
+    pub disks: Disks,
+    /// The sender has no vote yet.
+    pub new: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -256,6 +312,8 @@ pub struct Answer {
     pub report: Option<Report>,
     /// End of the voter's own journal. Absent on a witness or a damaged copy.
     pub head: Option<Head>,
+    /// Only from a copy, also if it does not trust the sender.
+    pub copy: Option<Copy>,
 }
 
 impl Answer {
@@ -282,13 +340,32 @@ pub struct Membership {
     hosts: [String; 3],
 }
 
-fn ballot(dir: &Path) -> io::Result<Option<(Ballot, Option<Membership>)>> {
-    // Older directories contain only a Ballot. Strict decoding rejects
-    // trailing bytes, so a damaged extension cannot look like an old vote.
-    match load(dir, MANDATE) {
-        Ok(value) => Ok(value),
-        Err(_) => Ok(load::<Ballot>(dir, MANDATE)?.map(|vote| (vote, None))),
+type Stored = (Ballot, Option<Membership>, Roster);
+
+fn ballot(dir: &Path) -> io::Result<Option<Stored>> {
+    // Older directories contain only the first one or two values. Strict
+    // decoding rejects trailing bytes, so a damaged extension cannot look
+    // like an old vote.
+    if let Ok(value) = load(dir, MANDATE) {
+        return Ok(value);
     }
+    let (vote, members) = match load::<(Ballot, Option<Membership>)>(dir, MANDATE) {
+        Ok(Some(value)) => value,
+        _ => match load::<Ballot>(dir, MANDATE)? {
+            Some(vote) => (vote, None),
+            None => return Ok(None),
+        },
+    };
+    // These directories already hold a vote, so they are not new.
+    let roster = Roster::create(vote.member, false)?;
+    Ok(Some((vote, members, roster)))
+}
+
+/// Create a random identifier.
+pub fn random() -> io::Result<u128> {
+    let mut id = [0; 16];
+    File::open("/dev/urandom")?.read_exact(&mut id)?;
+    Ok(u128::from_ne_bytes(id))
 }
 
 /// Offline change of placement. The operator fences all previous hosts and
@@ -296,7 +373,7 @@ fn ballot(dir: &Path) -> io::Result<Option<(Ballot, Option<Membership>)>> {
 /// Each generation owns a disjoint range of terms, including for HA clients.
 pub fn reconfigure(dir: &Path, pair: &str, generation: u32, hosts: [String; 3]) -> io::Result<()> {
     let lock = lock_directory(dir)?;
-    let (mut vote, old) = ballot(dir)?.ok_or_else(|| invalid("no existing mandate"))?;
+    let (mut vote, old, roster) = ballot(dir)?.ok_or_else(|| invalid("no existing mandate"))?;
     if vote.pair != pair || vote.member.is_some() != dir.join("format").try_exists()? {
         return Err(invalid("wrong storage pair or voter directory"));
     }
@@ -321,7 +398,7 @@ pub fn reconfigure(dir: &Path, pair: &str, generation: u32, hosts: [String; 3]) 
     }
     vote.term = floor;
     vote.primary = None;
-    store(dir, MANDATE, &(vote, Some(members)))
+    store(dir, MANDATE, &(vote, Some(members), roster))
 }
 
 /// The durable vote.
@@ -337,16 +414,57 @@ struct Ballot {
     authored: bool,
 }
 
+/// Which disks may vote. Stored together with the vote.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Roster {
+    disks: Disks,
+    // This copy is not a voter yet.
+    new: bool,
+}
+
+impl Roster {
+    fn create(member: Option<Id>, new: bool) -> io::Result<Self> {
+        let mut disks = [None; 2];
+        if let Some(id) = member {
+            disks[id.slot()] = Some(random()?);
+        }
+        Ok(Self { disks, new })
+    }
+}
+
+/// Bring the other copy up to date in the background.
+#[derive(Default)]
+struct Transfer {
+    progress: Option<(u64, u64)>,
+    // Transfers since the copies were last equal.
+    rounds: u32,
+    // The last failure, and when to try again.
+    failure: Option<(String, Duration)>,
+}
+
 struct Lead {
     // Start of the last request that each voter granted.
     peer: Option<Duration>,
     witness: Option<Duration>,
+    // A copy that is being rebuilt answers, but its vote does not count.
+    peer_votes: bool,
     // Set after the last step of the promotion.
     serving: bool,
 }
 
 struct State {
     ballot: Ballot,
+    membership: Option<Membership>,
+    roster: Roster,
+    // This new copy has the same contents as the primary, and verified them.
+    verified: bool,
+    // The primary has authorized the disk of this new copy.
+    authorized: bool,
+    // Why the last replication session failed on this copy.
+    problem: String,
+    // Why the primary does not use the other copy, although it answers.
+    peer_problem: String,
+    transfer: Transfer,
     // End of the promise to `ballot.primary`.
     expires: Duration,
     lead: Option<Lead>,
@@ -375,10 +493,94 @@ impl State {
         }
         Ok(())
     }
+
+    fn disk(&self) -> Option<u128> {
+        self.roster.disks[self.ballot.member?.slot()]
+    }
+
+    fn stage(&self) -> Stage {
+        match (self.roster.new, self.verified) {
+            (false, _) => Stage::Ready,
+            (true, true) => Stage::Verified,
+            (true, false) => Stage::New,
+        }
+    }
+
+    /// Refuse a sender whose disk was replaced or never authorized.
+    fn trusts(&self, message: &Message) -> Result<(), String> {
+        let node = message.node;
+        let Some(disk) = message.disks[node.slot()] else {
+            return Err("the sender has no disk identifier".into());
+        };
+        if self.roster.new {
+            // The primary decides about this disk, not the other way round.
+            return match message.action {
+                Action::Replicate(_) if message.disks[node.other().slot()] != self.disk() => {
+                    Err("the primary has not authorized this disk".into())
+                }
+                _ => Ok(()),
+            };
+        }
+        match self.roster.disks[node.slot()] {
+            Some(known) if known != disk => Err(format!(
+                "disk {disk:032x} is not the authorized disk of copy {node}"
+            )),
+            None if message.new && !matches!(message.action, Action::Campaign(..)) => {
+                Err(format!("copy {node} is new and not authorized"))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// A new disk only takes part in the first election of an empty pair.
+    fn may_start(&self, message: &Message, head: &Head, proven: bool) -> Result<(), String> {
+        let node = message.node;
+        let empty = head.seq == 0 && self.head.as_ref().is_some_and(|own| own.seq == 0);
+        if self.roster.new {
+            let named = message.disks[node.other().slot()] == self.disk();
+            if !empty || !(message.new || named) {
+                return Err("this copy is new and has no vote yet".into());
+            }
+        } else if message.new {
+            let first = match self.ballot.member {
+                None => !proven,
+                // This copy voted in the first election, which did not finish.
+                Some(_) => empty && self.roster.disks[node.slot()] == message.disks[node.slot()],
+            };
+            if !first {
+                return Err(format!(
+                    "copy {node} is new, but this pair already has contents"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether an answer comes from the authorized disk of the other copy.
+    fn check_peer(&self, answer: &Answer) -> Result<(), String> {
+        let (Some(member), Some(copy)) = (self.ballot.member, &answer.copy) else {
+            return Err("the other copy did not identify itself".into());
+        };
+        let peer = member.other();
+        match self.roster.disks[peer.slot()] {
+            Some(known) if known == copy.disk => Ok(()),
+            // Both are new, or an earlier version did not store this.
+            None if copy.stage == Stage::Ready || answer.granted && self.roster.new => Ok(()),
+            _ if copy.stage != Stage::Ready => Err(format!(
+                "copy {peer} has a new disk. To rebuild it from this copy, \
+                 run `pulsarfs replace API_SOCKET {peer} {:032x}`",
+                copy.disk
+            )),
+            _ => Err(format!(
+                "disk {:032x} is not the authorized disk of copy {peer}. \
+                 Keep it, and prepare an empty directory",
+                copy.disk
+            )),
+        }
+    }
 }
 
 pub struct Authority {
-    membership: Option<Membership>,
     dir: PathBuf,
     state: Mutex<State>,
     // Lock `state` first if both are necessary.
@@ -439,13 +641,21 @@ fn store(dir: &Path, name: &str, value: &impl Serialize) -> io::Result<()> {
     File::open(dir)?.sync_all()
 }
 
+/// The other copy cannot confirm changes until a transfer has ended.
+pub fn busy() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::WouldBlock,
+        "the other copy is being brought up to date",
+    )
+}
+
 fn recent(sent: Option<Duration>) -> bool {
     sent.is_some_and(|sent| sent + LEASE - MARGIN > now())
 }
 
 impl Lead {
     fn renewed(&self) -> bool {
-        recent(self.peer.max(self.witness))
+        recent(self.witness) || self.peer_votes && recent(self.peer)
     }
 }
 
@@ -453,13 +663,17 @@ impl Authority {
     /// The caller holds the lock of the directory. `authored` applies only if
     /// the directory does not contain a mandate yet.
     pub fn open(dir: &Path, pair: &str, member: Option<Id>, authored: bool) -> io::Result<Self> {
-        let (ballot, membership) = match ballot(dir)? {
-            Some((ballot, _)) if ballot.pair != pair || ballot.member != member => {
+        let (ballot, membership, roster) = match ballot(dir)? {
+            Some((ballot, ..)) if ballot.pair != pair || ballot.member != member => {
                 return Err(invalid(
                     "this directory belongs to another pair or another copy",
                 ));
             }
-            Some(stored) => stored,
+            Some(stored) => {
+                // An earlier version did not store the identifier.
+                store(dir, MANDATE, &stored)?;
+                stored
+            }
             None => {
                 let ballot = Ballot {
                     pair: pair.into(),
@@ -468,7 +682,8 @@ impl Authority {
                     primary: None,
                     authored,
                 };
-                let stored = (ballot, None);
+                let new = member.is_some() && is_blank(dir)?;
+                let stored = (ballot, None, Roster::create(member, new)?);
                 store(dir, MANDATE, &stored)?;
                 stored
             }
@@ -477,8 +692,14 @@ impl Authority {
         let foreign = ballot.primary.is_some() && ballot.primary != member;
         Ok(Self {
             dir: dir.into(),
-            membership,
             state: Mutex::new(State {
+                membership,
+                roster,
+                verified: false,
+                authorized: false,
+                problem: String::new(),
+                peer_problem: String::new(),
+                transfer: Transfer::default(),
                 expires: now() + if foreign { LEASE } else { Duration::ZERO },
                 seen: ballot.term,
                 ballot,
@@ -496,12 +717,65 @@ impl Authority {
         })
     }
 
+    fn save_ballot(&self, state: &mut State, ballot: Ballot) -> io::Result<()> {
+        store(
+            &self.dir,
+            MANDATE,
+            &(&ballot, &state.membership, &state.roster),
+        )?;
+        state.ballot = ballot;
+        Ok(())
+    }
+
+    fn save_roster(&self, state: &mut State, roster: Roster) -> io::Result<()> {
+        if roster != state.roster {
+            store(
+                &self.dir,
+                MANDATE,
+                &(&state.ballot, &state.membership, &roster),
+            )?;
+            state.roster = roster;
+        }
+        Ok(())
+    }
+
+    /// Remember the disks of a sender that this voter accepts. Only an
+    /// explicit replacement changes a disk that is already known.
+    fn learn(&self, state: &mut State, message: &Message) -> io::Result<()> {
+        let mut roster = state.roster.clone();
+        for (known, disk) in roster.disks.iter_mut().zip(message.disks) {
+            *known = known.or(disk);
+        }
+        self.save_roster(state, roster)
+    }
+
+    /// A new copy takes over the placement of the pair that authorized it.
+    fn join(&self, state: &mut State, message: &Message) -> io::Result<()> {
+        if !state.roster.new || !matches!(message.action, Action::Renew(_) | Action::Replicate(_)) {
+            return Ok(());
+        }
+        state.authorized = message.disks[message.node.other().slot()] == state.disk();
+        let Some(members) = &message.membership else {
+            return Ok(());
+        };
+        let floor = u64::from(members.generation) << 32;
+        if state.authorized && floor > state.ballot.term {
+            let mut ballot = state.ballot.clone();
+            ballot.term = floor;
+            ballot.primary = None;
+            let stored = (&ballot, &message.membership, &state.roster);
+            store(&self.dir, MANDATE, &stored)?;
+            state.ballot = ballot;
+            state.membership.clone_from(&message.membership);
+        }
+        Ok(())
+    }
+
     fn adopt(&self, state: &mut State, term: u64, primary: Id) -> io::Result<()> {
         let mut ballot = state.ballot.clone();
         ballot.term = term;
         ballot.primary = Some(primary);
-        store(&self.dir, MANDATE, &(&ballot, &self.membership))?;
-        state.ballot = ballot;
+        self.save_ballot(state, ballot)?;
         state.lead = None;
         state.synced = false;
         state.report = None;
@@ -512,17 +786,22 @@ impl Authority {
 
     fn judge(&self, state: &mut State, message: &Message) -> Result<(), String> {
         let (term, node) = (message.term, message.node);
-        if message.pair != state.ballot.pair || message.membership != self.membership {
+        let failed = |e: io::Error| format!("cannot store the mandate: {e}");
+        if message.pair != state.ballot.pair {
             return Err("this voter belongs to another pair".into());
         }
         if state.ballot.member == Some(node) {
             return Err(format!("both copies use the name {node}"));
         }
+        self.join(state, message).map_err(failed)?;
+        if message.membership != state.membership {
+            return Err("this voter belongs to another pair or placement".into());
+        }
+        state.trusts(message)?;
         let current = state.ballot.term;
         if term == 0 || term >> 32 != current >> 32 {
             return Err("invalid mandate".into());
         }
-        let failed = |e: io::Error| format!("cannot store the mandate: {e}");
         match &message.action {
             Action::Campaign(head, binding) => {
                 if term <= current {
@@ -538,17 +817,28 @@ impl Authority {
                     return Err(format!("the mandate of {primary} can still be valid"));
                 }
                 self.covers(node, head)?;
+                state.may_start(message, head, self.proof().is_some())?;
                 if let Some(own) = &state.head
                     && own.seq > head.seq
                 {
                     return Err(format!("the copy of this voter is newer ({})", own.seq));
                 }
                 if *binding {
+                    if state.roster.new {
+                        let mut roster = state.roster.clone();
+                        roster.new = false;
+                        self.save_roster(state, roster).map_err(failed)?;
+                    }
+                    self.learn(state, message).map_err(failed)?;
                     self.adopt(state, term, node).map_err(failed)?;
                     state.expires = now() + LEASE;
                 }
             }
-            Action::Renew(_) | Action::Prove(..) | Action::Allow(_) | Action::Replicate(_) => {
+            Action::Renew(_)
+            | Action::Prove(..)
+            | Action::Allow(_)
+            | Action::Replace(_)
+            | Action::Replicate(_) => {
                 if term < current || (term == current && state.ballot.primary != Some(node)) {
                     return Err(format!("the mandate of term {term} has ended"));
                 }
@@ -576,6 +866,9 @@ impl Authority {
                     }
                     self.adopt(state, term, node).map_err(failed)?;
                 }
+                if matches!(message.action, Action::Renew(_)) && !state.roster.new {
+                    self.learn(state, message).map_err(failed)?;
+                }
                 state.expires = now() + LEASE;
                 if let (Action::Replicate(_), Some(fault)) = (&message.action, &state.fault) {
                     return Err(fault.clone());
@@ -600,8 +893,7 @@ impl Authority {
                 // even if the voter restarts before the next election.
                 let mut ballot = state.ballot.clone();
                 ballot.primary = None;
-                store(&self.dir, MANDATE, &(&ballot, &self.membership)).map_err(failed)?;
-                state.ballot = ballot;
+                self.save_ballot(state, ballot).map_err(failed)?;
                 state.expires = now();
             }
         }
@@ -681,6 +973,8 @@ impl Authority {
         let result = self
             .judge(&mut state, message)
             .and_then(|()| match &message.action {
+                // A new copy has no use for a proof of changes that it lacks.
+                Action::Prove(..) if state.roster.new => Ok(()),
                 Action::Prove(head, origin) => {
                     if state.ballot.member.is_some() && matches!(origin, Origin::Alone(_)) {
                         return Err("only the witness can confirm a single copy".into());
@@ -693,22 +987,210 @@ impl Authority {
                     }
                     self.set_allowance(*allowance)
                 }
+                Action::Replace(disk) => {
+                    if state.ballot.member.is_some() {
+                        return Err("only the witness records a replacement".into());
+                    }
+                    self.set_disk(&mut state, message.node.other(), *disk)
+                        .map_err(|e| format!("cannot store the replacement: {e}"))
+                }
                 _ => Ok(()),
             });
         let evidence = self.evidence.lock().unwrap();
         // Only the other copy of this pair may learn about its state.
-        let known = message.pair == state.ballot.pair
-            && message.membership == self.membership
-            && state.ballot.member != Some(message.node);
+        let paired = message.pair == state.ballot.pair && state.ballot.member != Some(message.node);
+        let known =
+            paired && message.membership == state.membership && state.trusts(message).is_ok();
         let witness = state.ballot.member.is_none();
         Answer {
+            // The head of a new copy proves nothing about the pair, except in
+            // the first election.
+            head: state
+                .head
+                .clone()
+                .filter(|_| known && (result.is_ok() || !state.roster.new)),
             granted: result.is_ok(),
             term: if known { state.ballot.term } else { 0 },
             reason: result.err().unwrap_or_default(),
             proof: evidence.proof.clone().filter(|_| known),
-            report: (known && witness).then(|| Report::new(evidence.allowance, evidence.alone)),
-            head: state.head.clone().filter(|_| known),
+            report: (paired && witness).then(|| Report::new(evidence.allowance, evidence.alone)),
+            copy: state.disk().filter(|_| paired).map(|disk| Copy {
+                disk,
+                stage: state.stage(),
+                problem: state.problem.clone(),
+            }),
         }
+    }
+
+    fn set_disk(&self, state: &mut State, copy: Id, disk: u128) -> io::Result<()> {
+        let mut roster = state.roster.clone();
+        roster.disks[copy.slot()] = Some(disk);
+        self.save_roster(state, roster)
+    }
+
+    /// This copy is empty or not complete yet, and has no vote.
+    pub fn is_new(&self) -> bool {
+        self.state.lock().unwrap().roster.new
+    }
+
+    pub fn disk(&self) -> Option<u128> {
+        self.state.lock().unwrap().disk()
+    }
+
+    /// Ignore the vote and the contents of a disk that is not authorized.
+    pub fn screen(&self, voter: Voter, mut answer: Answer) -> Answer {
+        if voter == Voter::Peer
+            && let Err(reason) = self.state.lock().unwrap().check_peer(&answer)
+        {
+            answer.granted = false;
+            answer.term = 0;
+            answer.reason = reason;
+            answer.proof = None;
+            answer.head = None;
+        }
+        answer
+    }
+
+    /// Both other voters elected this new copy, so the whole pair is new.
+    pub fn start_pair(&self, answers: &[(Voter, Answer)]) -> Result<(), String> {
+        let mut state = self.state.lock().unwrap();
+        if !state.roster.new {
+            return Ok(());
+        }
+        if let Some((_, refusal)) = answers.iter().find(|(_, answer)| !answer.granted) {
+            return Err(refusal.reason.clone());
+        }
+        let peer = answers.iter().find_map(|(_, answer)| answer.copy.as_ref());
+        let (Some(peer), 2) = (peer, answers.len()) else {
+            return Err("the first election needs all three voters".into());
+        };
+        let own = state.ballot.member.expect("only copies stand");
+        let mut roster = state.roster.clone();
+        roster.disks[own.other().slot()] = Some(peer.disk);
+        roster.new = false;
+        self.save_roster(&mut state, roster)
+            .map_err(|e| format!("cannot store the mandate: {e}"))
+    }
+
+    /// Check that the other copy presents the new disk that the operator named.
+    pub fn may_replace(&self, answer: &Answer, disk: u128) -> Result<(), String> {
+        let state = self.state.lock().unwrap();
+        let copy = answer
+            .copy
+            .as_ref()
+            .ok_or("no answer from a copy of this pair")?;
+        if copy.disk != disk {
+            return Err(format!("the other copy has disk {:032x}", copy.disk));
+        }
+        let own = state.ballot.member.expect("data node");
+        if copy.stage == Stage::Ready && state.roster.disks[own.other().slot()] != Some(disk) {
+            return Err("this directory has contents, only a new one can join".into());
+        }
+        Ok(())
+    }
+
+    /// From now on, only this disk holds the other copy. The witness must
+    /// already have recorded it.
+    pub fn replace(&self, disk: u128) -> io::Result<()> {
+        let mut state = self.state.lock().unwrap();
+        let peer = state.ballot.member.expect("data node").other();
+        if state.roster.disks[peer.slot()] != Some(disk) {
+            self.set_disk(&mut state, peer, disk)?;
+            state.synced = false;
+            if let Some(lead) = &mut state.lead {
+                lead.peer = None;
+                lead.peer_votes = false;
+            }
+        }
+        state.transfer.failure = None;
+        eprintln!("node: disk {disk:032x} is authorized as copy {peer}");
+        Ok(())
+    }
+
+    /// This new copy has all changes of the primary and has read them back.
+    pub fn set_verified(&self) {
+        self.state.lock().unwrap().verified = true;
+    }
+
+    /// Become a full copy, with a vote. The caller has compared the journals.
+    pub fn admit(&self, message: &Message) -> io::Result<()> {
+        let mut state = self.state.lock().unwrap();
+        if !state.roster.new {
+            return Ok(());
+        }
+        if !state.verified {
+            return Err(invalid("this copy is not verified"));
+        }
+        let mut roster = state.roster.clone();
+        roster.disks[message.node.slot()] = message.disks[message.node.slot()];
+        roster.new = false;
+        self.save_roster(&mut state, roster)?;
+        eprintln!("node: this copy is complete");
+        Ok(())
+    }
+
+    pub fn set_problem(&self, problem: String) {
+        self.state.lock().unwrap().problem = problem;
+    }
+
+    /// Whether the primary may start to send data now.
+    pub fn may_transfer(&self) -> io::Result<()> {
+        let state = self.state.lock().unwrap();
+        if state.transfer.progress.is_some() {
+            return Err(busy());
+        }
+        match &state.transfer.failure {
+            Some((reason, until)) if *until > now() => {
+                let mut reason = format!("the last transfer failed: {reason}");
+                if !state.peer_problem.is_empty() {
+                    reason += &format!(", the other copy reports: {}", state.peer_problem);
+                }
+                Err(io::Error::other(reason))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    pub fn transfers(&self) -> u32 {
+        self.state.lock().unwrap().transfer.rounds
+    }
+
+    /// Show the progress on either side.
+    pub fn set_progress(&self, progress: Option<(u64, u64)>) {
+        self.state.lock().unwrap().transfer.progress = progress;
+    }
+
+    pub fn end_transfer(&self, result: io::Result<()>) {
+        let mut state = self.state.lock().unwrap();
+        state.transfer.progress = None;
+        state.transfer.failure = None;
+        match result {
+            Ok(()) => state.transfer.rounds += 1,
+            Err(e) => {
+                eprintln!("replication: transfer interrupted: {e}");
+                state.transfer.failure = Some((e.to_string(), now() + TRANSFER_RETRY));
+            }
+        }
+    }
+
+    /// Why the other copy cannot be used at the moment.
+    pub fn peer_problem(&self) -> String {
+        let state = self.state.lock().unwrap();
+        if state.peer_problem.is_empty() {
+            "the other copy is offline".into()
+        } else {
+            state.peer_problem.clone()
+        }
+    }
+
+    /// The other end of a replication session must be the authorized disk.
+    pub fn check_session(&self, answer: &Answer) -> io::Result<Stage> {
+        self.state
+            .lock()
+            .unwrap()
+            .check_peer(answer)
+            .map_err(invalid)?;
+        Ok(answer.copy.as_ref().expect("checked").stage)
     }
 
     pub fn proof(&self) -> Option<Head> {
@@ -718,7 +1200,9 @@ impl Authority {
     fn message(&self, term: u64, action: Action) -> Message {
         let state = self.state.lock().unwrap();
         Message {
-            membership: self.membership.clone(),
+            membership: state.membership.clone(),
+            disks: state.roster.disks,
+            new: state.roster.new,
             pair: state.ballot.pair.clone(),
             node: state.ballot.member.expect("only copies send messages"),
             term,
@@ -736,6 +1220,14 @@ impl Authority {
 
     pub fn allow(&self, term: u64, allowance: Option<Allowance>) -> Message {
         self.message(term, Action::Allow(allowance))
+    }
+
+    pub fn renew(&self, term: u64) -> Message {
+        self.message(term, Action::Renew(self.head()))
+    }
+
+    pub fn replacement(&self, term: u64, disk: u128) -> Message {
+        self.message(term, Action::Replace(disk))
     }
 
     pub fn forward(&self, term: u64) -> Message {
@@ -793,6 +1285,7 @@ impl Authority {
         let lead = Lead {
             peer: sent(Voter::Peer),
             witness: sent(Voter::Witness),
+            peer_votes: true,
             serving: false,
         };
         if !lead.renewed() {
@@ -918,8 +1411,7 @@ impl Authority {
         if state.ballot.authored != authored {
             let mut ballot = state.ballot.clone();
             ballot.authored = authored;
-            store(&self.dir, MANDATE, &(&ballot, &self.membership))?;
-            state.ballot = ballot;
+            self.save_ballot(&mut state, ballot)?;
         }
         Ok(())
     }
@@ -957,6 +1449,7 @@ impl Authority {
         let result = result.map(|head| {
             state.both = Some(head);
             state.alone = false;
+            state.transfer.rounds = 0;
         });
         let reason = result.map_or_else(|e| e.to_string(), |()| String::new());
         if state.reason != reason {
@@ -1006,7 +1499,10 @@ impl Authority {
             Some(alone) if !synced && !known => end.saturating_sub(alone.base),
             _ => 0,
         };
-        let peer = if state.reason.is_empty() {
+        let peer = if !peer_alive && !state.peer_problem.is_empty() {
+            // No attempt to synchronize is made with this disk.
+            &state.peer_problem
+        } else if state.reason.is_empty() {
             "the other copy is offline"
         } else {
             &state.reason
@@ -1033,10 +1529,13 @@ impl Authority {
             }
             (Access::Read, reason)
         } else {
-            let reason = format!(
+            let mut reason = format!(
                 "uncertain history: change {end} may be missing on the other copy. \
                  Start the other copy to resolve it, and keep both journals"
             );
+            if !state.peer_problem.is_empty() {
+                reason += &format!("; {}", state.peer_problem);
+            }
             (Access::None, reason)
         };
         let allowed = state
@@ -1052,10 +1551,36 @@ impl Authority {
         } else {
             Degraded::Active
         };
+        let mut reason = reason;
+        if state.roster.new && state.fault.is_none() {
+            let id = state.ballot.member.expect("data node");
+            reason = if !state.authorized {
+                let cause = if reason.is_empty() {
+                    reason
+                } else {
+                    format!("{reason}; ")
+                };
+                format!(
+                    "{cause}this disk is new and not authorized. Start the other voters, or check this disk \
+                     and run `pulsarfs replace PRIMARY_API_SOCKET {id} {:032x}`",
+                    state.disk().unwrap_or_default()
+                )
+            } else if state.problem.is_empty() {
+                "the primary is rebuilding this copy".into()
+            } else {
+                format!("the primary is rebuilding this copy: {}", state.problem)
+            };
+        }
         let role = if state.fault.is_some() {
             "damaged"
         } else if serving {
             "primary"
+        } else if state.roster.new {
+            if state.authorized {
+                "rebuilding"
+            } else {
+                "new"
+            }
         } else if known {
             "replica"
         } else {
@@ -1079,6 +1604,8 @@ impl Authority {
             },
             unreplicated,
             degraded,
+            transfer: state.transfer.progress,
+            disk: state.disk(),
             reason,
         }
     }
@@ -1111,12 +1638,17 @@ impl Authority {
             loop {
                 if let Some(term) = authority.term() {
                     let sent = now();
-                    let message = authority.message(term, Action::Renew(authority.head()));
-                    if let Ok(answer) = ask(&path, &message, RENEW)
-                        && answer.matches_voter(voter)
-                    {
-                        authority.note(&answer);
-                        authority.renewed(voter, term, sent, &answer);
+                    let message = authority.renew(term);
+                    match ask(&path, &message, RENEW) {
+                        Ok(answer) if answer.matches_voter(voter) => {
+                            authority.note(&answer);
+                            authority.renewed(voter, term, sent, &answer);
+                        }
+                        // What it reported before may not be true any more.
+                        _ if voter == Voter::Peer => {
+                            authority.state.lock().unwrap().peer_problem.clear();
+                        }
+                        _ => (),
                     }
                 }
                 thread::sleep(RENEW);
@@ -1146,11 +1678,30 @@ impl Authority {
     }
 
     fn renewed(&self, voter: Voter, term: u64, sent: Duration, answer: &Answer) {
-        self.saw(answer.term);
         let mut state = self.state.lock().unwrap();
         if state.ballot.term != term {
             return;
         }
+        let mut votes = true;
+        if voter == Voter::Peer {
+            if let Err(reason) = state.check_peer(answer) {
+                // Neither this answer nor its term concerns this pair.
+                state.peer_problem = reason;
+                return;
+            }
+            let copy = answer.copy.as_ref().expect("checked");
+            state.peer_problem.clone_from(&copy.problem);
+            votes = copy.stage == Stage::Ready;
+            let peer = state.ballot.member.expect("data node").other();
+            if votes
+                && state.roster.disks[peer.slot()].is_none()
+                && let Err(e) = self.set_disk(&mut state, peer, copy.disk)
+            {
+                eprintln!("node: cannot store the mandate: {e}");
+                return;
+            }
+        }
+        state.seen = state.seen.max(answer.term);
         // Count only a reply for this exact ballot, received before
         // losing the last promise. A paused process cannot bridge a gap.
         if !state.lead.as_ref().is_some_and(Lead::renewed)
@@ -1166,7 +1717,10 @@ impl Authority {
             && let Some(lead) = &mut state.lead
         {
             match voter {
-                Voter::Peer => lead.peer = Some(sent),
+                Voter::Peer => {
+                    lead.peer = Some(sent);
+                    lead.peer_votes = votes;
+                }
                 Voter::Witness => lead.witness = Some(sent),
             }
         }

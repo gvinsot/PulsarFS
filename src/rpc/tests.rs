@@ -20,6 +20,8 @@ pub(crate) fn identity(member: Id, term: u64) -> Reply {
             copies: 2,
             unreplicated: 0,
             degraded: Degraded::Off,
+            transfer: None,
+            disk: None,
             reason: String::new(),
         },
     }

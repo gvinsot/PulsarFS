@@ -76,12 +76,13 @@ any file. The current primary keeps its role and brings the other copy up to dat
   `uncertain history` until the other copy starts. The primary sends proofs every second.
 - If the copies have different histories, neither is changed or elected.
   Keep both journals for diagnosis.
-- If a copy is `damaged`, keep its directory and start the intact copy.
+- If a copy is `damaged`, keep its directory and start the intact copy. Then
+  [replace the damaged one](#replace-a-lost-disk).
 
 Limits of this version:
 
-- An election needs a proof on the witness or the other copy. Start all three
-  services the first time, and both copies after you replace the witness.
+- An election needs a proof on the witness or the other copy. The first election
+  of a new pair needs all three services. Start both copies after you replace the witness.
 - With both copies online, the witness can lack changes from the last second, or
   from the time that it was offline. It cannot detect the loss of these changes if you restore an old
   backup of a copy. **Never roll back a live voter or its ballot.**
@@ -128,6 +129,7 @@ Use these fields of `pulsarfs status` to monitor the primary:
   primary. It can include up to one second of changes that both copies already have.
 - `degraded` is `off`, `allowed`, `active` (one copy has changes that the other
   one lacks) or `expired` (a limit has been reached).
+- `transfer` and `disk` describe the [replacement of a copy](#replace-a-lost-disk).
 
 Changes stop with `EIO` in these cases. Reads continue in the first two.
 
@@ -145,17 +147,126 @@ degraded mode stays allowed for the next failure until you run `deny`.
 **A copy can return with a change that nobody confirmed**, if it was the primary
 and failed during that change. If the other copy has accepted changes since
 then, the histories differ. The primary then shows `divergent` and continues with
-one copy within the limits. To restore two copies, stop the returned copy,
-rename its directory to keep it, and start the same command with an empty
-location. It receives all data from the primary. This empty-directory
-procedure applies only to the initial generation. For a reconfigured pair
-see [Move a voter](#move-a-voter-to-another-host).
+one copy within the limits. See [Examine a different history](#examine-a-different-history).
+
+## Replace a lost disk
+
+The primary can rebuild the other copy on an empty disk, whichever of the two is
+lost. You need the remaining copy and the witness, but not the old disk. Clients
+stay connected. In strict mode, reads continue and changes wait for the new copy.
+In degraded mode, changes also continue within the limits.
+
+Set `dir` to a private path on the new disk that does not exist yet, and `peer` and
+`witness` to the forwarded sockets on that host. Set `primary_api` to the `api.sock` of
+the primary. This example uses the pair `test` and replaces copy `a`.
+
+1. If the primary is lost, wait until the other copy is the primary. If the old
+   directory still exists, stop its service and rename the directory.
+2. On the new disk, create the directory and start the service. `prepare` prints
+   the identifier of the disk. Repeating it prints the same identifier.
+
+   ```sh
+   pulsarfs prepare "$dir" test a
+   # 211a73c2d9c86d73234e9e8d0e90d01f
+   pulsarfs node "$dir" test a "$peer" "$witness"
+   ```
+
+3. Check that `status` of the new copy shows `role=new` and this identifier as `disk`.
+   Then authorize this disk **on the primary**:
+
+   ```sh
+   pulsarfs replace "$primary_api" a 211a73c2d9c86d73234e9e8d0e90d01f
+   ```
+
+4. Wait until `status` of the primary shows `copies=2`.
+
+**An empty directory never joins an existing pair without this command.** It has forgotten
+its votes, so it could otherwise help an outdated copy to become primary. `replace` needs the
+primary, the new copy and the witness online. The new copy must present the given
+identifier and the same pair, and must not have been in use as a copy. The witness stores the replacement
+first. From then on, the old disk gets no votes and no data, even if it still
+works. After an interruption or an unknown result, run the same command again until it succeeds.
+
+A new copy goes through these steps. It has no vote, serves no client and confirms no
+change until the last one.
+
+| `role` of the new copy | Meaning |
+| --- | --- |
+| `new` | Waits for `replace`. |
+| `rebuilding` | Receives the last checkpoint and the later changes, then reads all files back and verifies them. |
+| `replica` | Both journals end at the same change. The copy has its vote, and the primary shows `copies=2`. |
+
+A separate thread sends the data, so other requests do not wait for it. Only the
+last changes (normally up to 64) are sent between requests. A known copy that returns
+with more missing changes is also updated in this way. `pulsarfs compact` fails until
+both copies are equal.
+
+To follow or automate a replacement, use these fields of `status` on either side:
+
+- `transfer` shows the bytes done and their total, for example `4194304/7340168`, or `-`.
+- `disk` is the identifier of the local disk.
+- `reason` shows the last problem of the transfer, for example a full disk.
+
+The transfer continues automatically after a failure:
+
+- **The new copy, the primary or the connection stops.** The next attempt continues with the
+  part of the checkpoint that has already arrived, in the file `.transfer`. The checksum covers the
+  whole checkpoint. If it is wrong, the transfer starts again from the beginning.
+- **The new disk is full.** The copy removes the partial checkpoint, because its votes need some
+  space. The primary shows the problem and tries again every few seconds. Add
+  space, or prepare another disk.
+
+To send less data, start from a checkpoint of the same pair, for example from a backup on
+this host. It is the file `format` in the directory of a compacted copy:
+
+```sh
+pulsarfs prepare "$dir" test a /backup/format
+```
+
+The primary then only sends the later changes, or a newer checkpoint. The primary
+refuses a checkpoint that is older than the [digests that it keeps](storage.md#limit-the-digest-history),
+because it cannot prove that the contents belong to its history. Then prepare an empty directory.
+
+Limits:
+
+- The remaining copy must be current. If only the lost disk had the last changes in degraded mode,
+  they are lost, and the older copy does not become primary by itself.
+- If the witness and one copy are lost together, no majority remains. Keep the
+  remaining directory for manual recovery.
+- This procedure needs elected roles. With [fixed roles](#convert-fixed-roles), an empty
+  primary still refuses a replica that has data (`replica is ahead`).
+
+## Examine a different history
+
+PulsarFS never merges or overwrites a different history. Stop the affected copy and rename
+its directory, then [replace it](#replace-a-lost-disk) with an empty one. To see what only one of them
+contains, compare the directory that you kept with a stopped copy, or with a backup of its directory:
+
+```sh
+pulsarfs diagnose /srv/pulsarfs-kept test /srv/pulsarfs-copy
+# dir="/srv/pulsarfs-kept" seq=3 checkpoint=2 first_digest=1 head=92ab… damage="none"
+# dir="/srv/pulsarfs-copy" seq=5 checkpoint=0 first_digest=1 head=07fe… damage="none"
+# common=2 relation=divergent
+# only="/srv/pulsarfs-kept" seq=3 time=1798416000 change=Write
+```
+
+The command verifies the checksums and does not change any file. `common` is the last change in both
+histories. The lines with `only` show the later records of each copy, without
+names or contents. `relation` is `identical`, `first-is-older`, `second-is-older`,
+`divergent`, or `unknown` if the retained digests do not overlap. An older copy
+contains nothing that the other one lacks. The result covers only intact records:
+if `damage` is not `none`, the history ends before the damaged one.
+
+A `divergent` branch only contains changes that returned an error to the client or changes
+that were accepted on one disk in degraded mode. Repeat those that you need
+through a mount, then delete the kept directory yourself.
 
 ## Move a voter to another host
 
 A placement change is an **offline operation**. Use the same binary version
-on all voters. This version reads the previous ballot format and extends
-the voter protocol. Stop all three before upgrading. Keep a backup of
+on all voters. This version reads the previous ballot formats, adds an identifier
+for each disk and extends the voter protocol. Upgraded copies keep their votes.
+Stop all three before upgrading. Keep a backup of
 all three directories together. Do not mix voter versions or downgrade.
 
 1. With both copies synchronized, stop clients, then stop all three voters.
@@ -183,9 +294,8 @@ all three directories together. Do not mix voter versions or downgrade.
 The generation occupies the high 32 bits of the term. The low 32 bits count
 elections and cannot wrap. A change clears the previous vote and preserves
 the journals and proofs. Different generations or host lists cannot vote,
-relay or replicate together. Empty replacement directories start at generation
-zero and cannot join a reconfigured pair. For an irrecoverable disk failure
-in such a pair, keep the surviving state for manual recovery.
+relay or replicate together. An empty directory that you authorize with
+[`pulsarfs replace`](#replace-a-lost-disk) takes over the current generation and host list.
 
 ## Convert fixed roles
 

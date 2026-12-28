@@ -95,9 +95,12 @@ pub(crate) fn examine(
         certain |= proof == head;
     }
     if !established {
-        return Err(
-            "nothing proves that this copy is current, start the other copy as well".into(),
-        );
+        let mut reason =
+            "nothing proves that this copy is current, start the other copy as well".to_string();
+        for (_, answer) in answers.iter().filter(|(_, a)| !a.reason.is_empty()) {
+            reason += &format!("; {}", answer.reason);
+        }
+        return Err(reason);
     }
     Ok(certain)
 }
@@ -140,21 +143,26 @@ impl Node {
             &self.authority.campaign(term, head.clone(), false),
             RENEW,
         );
-        for (_, _, answer) in &survey {
+        let mut answers = Vec::new();
+        for (voter, _, answer) in survey {
+            let answer = self.authority.screen(voter, answer);
             self.authority.saw(answer.term);
-            self.authority.note(answer);
+            self.authority.note(&answer);
+            answers.push((voter, answer));
         }
-        let mut answers: Vec<_> = survey.into_iter().map(|(v, _, a)| (v, a)).collect();
         if answers.is_empty() {
             return Err(no_votes(&answers));
         }
-        examine(&self.primary.volume, &self.authority, &answers)?;
+        let first = self.authority.is_new();
+        if !first {
+            examine(&self.primary.volume, &self.authority, &answers)?;
+        }
         let voters: Vec<_> = self
             .voters()
             .into_iter()
             .filter(|(voter, _)| answers.iter().any(|(v, a)| v == voter && a.granted))
             .collect();
-        if voters.is_empty() {
+        if voters.is_empty() || first && voters.len() < 2 {
             return Err(no_votes(&answers));
         }
 
@@ -163,6 +171,7 @@ impl Node {
         let ballots = ask_all(&voters, &self.authority.campaign(term, head, true), STORE);
         let mut votes = Vec::new();
         for (voter, sent, answer) in ballots {
+            let answer = self.authority.screen(voter, answer);
             self.authority.saw(answer.term);
             if answer.granted && answer.term == term {
                 votes.push((voter, sent));
@@ -170,9 +179,10 @@ impl Node {
             answers.retain(|(v, _)| *v != voter);
             answers.push((voter, answer));
         }
-        if votes.is_empty() {
+        if votes.is_empty() || first && votes.len() < 2 {
             return Err(no_votes(&answers));
         }
+        self.authority.start_pair(&answers)?;
         self.authority
             .win(term, &votes)
             .map_err(|e| e.to_string())?;
@@ -252,7 +262,7 @@ impl Node {
         let mut answer = self.authority.answer(message);
         answer.head = Some(volume.head()?);
         send(stream, &encode(&answer)?)?;
-        follow(volume, stream, Some((&self.authority, message.term)))
+        follow(volume, stream, Some((&self.authority, message)))
     }
 
     fn respond(&mut self, term: u64, request: Request, discovered: bool) -> io::Result<Reply> {
@@ -278,6 +288,7 @@ impl Node {
         }
         let reply = match request {
             Request::Degraded(allowance) => self.set_degraded(allowance)?,
+            Request::Replace(name, disk) => self.replace(name, disk)?,
             request => self.primary.request(request)?,
         };
         // A durable ACK may have been queued while the process was
@@ -301,6 +312,32 @@ impl Node {
             eprintln!("node: degraded mode not changed: {}", answer.reason);
             return Err(failed(libc::EPERM));
         }
+        Ok(Reply::Done)
+    }
+
+    /// Authorize a new disk for the other copy. The witness goes first: the
+    /// old disk needs its vote or this one, and gets neither afterwards. After
+    /// an interruption, the same command completes the remaining steps.
+    fn replace(&mut self, name: Id, disk: u128) -> io::Result<Reply> {
+        let failed = |code| io::Error::from_raw_os_error(code);
+        if name == self.name {
+            return Err(failed(libc::EINVAL));
+        }
+        let term = self.authority.term().ok_or_else(|| failed(libc::EIO))?;
+        let answer = ask(&self.peer, &self.authority.renew(term), RENEW)
+            .map_err(|_| failed(libc::EHOSTUNREACH))?;
+        if let Err(reason) = self.authority.may_replace(&answer, disk) {
+            eprintln!("node: disk {disk:032x} not accepted: {reason}");
+            return Err(failed(libc::ENODEV));
+        }
+        let message = self.authority.replacement(term, disk);
+        let answer = ask(&self.witness, &message, STORE).map_err(|_| failed(libc::EHOSTUNREACH))?;
+        if !answer.granted {
+            eprintln!("node: replacement not recorded: {}", answer.reason);
+            return Err(failed(libc::EPERM));
+        }
+        failpoint("replacing");
+        self.authority.replace(disk)?;
         Ok(Reply::Done)
     }
 
@@ -328,10 +365,15 @@ impl Node {
             Event::Session(stream, message) => {
                 let result =
                     configure(&stream, PEER_TIMEOUT).and_then(|()| self.session(&stream, &message));
+                self.authority.set_progress(None);
                 match result {
                     // The primary explains why it ended the session.
                     Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => Ok(()),
-                    result => result,
+                    result => {
+                        let problem = result.as_ref().err().map(|e| e.to_string());
+                        self.authority.set_problem(problem.unwrap_or_default());
+                        result
+                    }
                 }
             }
         };

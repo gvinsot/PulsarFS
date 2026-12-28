@@ -17,15 +17,17 @@
 //! Images are as large as the allocated data, so every path streams them:
 //! compaction, transfers and loading. Each path indexes the same bytes
 //! in place, keeping a handle to the file that contains them.
-use super::{Digest, History, LIVE, Volume};
+use super::{Digest, History, LIVE, PARTIAL, Volume};
 use crate::fs::{Positioned, Store, Tree};
 use crate::locks::Table;
 use crate::rpc::{decode, encode, invalid, read_value};
+use rustix::fs::{FallocateFlags, fallocate};
+use rustix::io::Errno;
 use std::fs::{self, File};
-use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::io::{self, BufReader, BufWriter, Read, Seek, Write};
 use std::num::NonZeroU64;
 use std::os::unix::fs::FileExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 // The digest history stays in memory. At this length (128 MiB), compaction
 // requires a limit on it. The size of the file contents does not matter.
@@ -124,6 +126,60 @@ pub struct Image {
     prefix: io::Cursor<Digest>,
     file: File,
     hash: blake3::Hasher,
+    /// Length of the whole stream.
+    pub len: u64,
+}
+
+impl Image {
+    pub fn digest(&self) -> Digest {
+        *self.prefix.get_ref()
+    }
+}
+
+/// An image that arrives in pieces. The file has the layout of a checkpoint
+/// without its header, so its length says how much has arrived.
+pub struct Partial {
+    file: File,
+    path: PathBuf,
+    pub done: u64,
+    pub total: u64,
+    unsynced: usize,
+}
+
+impl Partial {
+    /// Do not keep a full disk full: the votes of this copy need some space.
+    pub fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
+        if bytes.len() as u64 > self.total - self.done {
+            return Err(invalid("checkpoint longer than announced"));
+        }
+        self.unsynced += bytes.len();
+        let mut result = self.file.write_all(bytes);
+        if result.is_ok() && self.unsynced >= SYNC_INTERVAL {
+            self.unsynced = 0;
+            result = self.file.sync_data();
+        }
+        if let Err(e) = result {
+            fs::remove_file(&self.path)?;
+            return Err(no_space(self.total, &e));
+        }
+        self.done += bytes.len() as u64;
+        Ok(())
+    }
+}
+
+fn no_space(total: u64, e: &io::Error) -> io::Error {
+    io::Error::new(
+        e.kind(),
+        format!("cannot store the checkpoint of {total} bytes: {e}"),
+    )
+}
+
+/// The fields before the tree.
+pub(super) struct Prefix {
+    layout: u8,
+    retired: u64,
+    locks: Table,
+    pub(super) history: History,
 }
 
 impl Read for Image {
@@ -162,6 +218,72 @@ fn version(first: u64, tree: &Tree) -> u8 {
     } else {
         2
     }
+}
+
+/// Read the history of an image. The caller checks the digest of the image.
+pub(super) fn read_prefix(input: &mut impl Read, seed: &Digest) -> io::Result<Prefix> {
+    let (mut first, mut retired, mut locks) = (0u64, 0u64, Table::default());
+    // Versions 2 and 3 have the same layout.
+    let mut layout = 3;
+    let tag: u8 = read_value(input)?;
+    // Without a prefix, this byte already belongs to the digest count.
+    let mut count = &[tag][..];
+    if tag == 0 {
+        count = &[];
+        layout = 4;
+        retired = read_value(input)?;
+    }
+    if tag == 0 && retired == 0 {
+        layout = 5;
+        first = read_value(input)?;
+        if first == 0 {
+            layout = 6;
+            first = read_value(input)?;
+            if first == 1 {
+                layout = 7;
+                first = read_value(input)?;
+                if first == 1 {
+                    layout = 8;
+                    first = read_value(input)?;
+                    if first == 1 {
+                        layout = 9;
+                        first = read_value(input)?;
+                    }
+                }
+            }
+        }
+        if first == 1 {
+            return Err(invalid("invalid first retained sequence"));
+        }
+        retired = read_value(input)?;
+        if layout >= 6 {
+            locks = read_value(input)?;
+        }
+        if layout >= 9 {
+            // The stream decoder cannot borrow strings, so nest the bytes.
+            let nodes: Vec<u8> = read_value(input)?;
+            locks.nodes = decode(&nodes)?;
+        }
+    }
+    let count: usize = read_value(&mut count.chain(&mut *input))?;
+    if count == 0 || count > MAX_DIGESTS || first.checked_add(count as u64 - 1).is_none() {
+        return Err(invalid("invalid checkpoint digest history"));
+    }
+    let mut digests = Vec::new();
+    for _ in 0..count {
+        let mut digest = [0; 32];
+        input.read_exact(&mut digest)?;
+        digests.push(digest);
+    }
+    if first == 0 && digests[0] != *seed {
+        return Err(invalid("invalid checkpoint digest history"));
+    }
+    Ok(Prefix {
+        layout,
+        retired,
+        locks,
+        history: History { first, digests },
+    })
 }
 
 impl Volume {
@@ -227,63 +349,13 @@ impl Volume {
             inner: &mut body,
             position: (header_len(&self.identity) + digest.len()) as u64,
         };
-        let (mut first, mut retired, mut locks) = (0u64, 0u64, Table::default());
-        // Versions 2 and 3 have the same layout.
-        let mut layout = 3;
-        let tag: u8 = read_value(input)?;
-        // Without a prefix, this byte already belongs to the digest count.
-        let mut count = &[tag][..];
-        if tag == 0 {
-            count = &[];
-            layout = 4;
-            retired = read_value(input)?;
-        }
-        if tag == 0 && retired == 0 {
-            layout = 5;
-            first = read_value(input)?;
-            if first == 0 {
-                layout = 6;
-                first = read_value(input)?;
-                if first == 1 {
-                    layout = 7;
-                    first = read_value(input)?;
-                    if first == 1 {
-                        layout = 8;
-                        first = read_value(input)?;
-                        if first == 1 {
-                            layout = 9;
-                            first = read_value(input)?;
-                        }
-                    }
-                }
-            }
-            if first == 1 {
-                return Err(invalid("invalid first retained sequence"));
-            }
-            retired = read_value(input)?;
-            if layout >= 6 {
-                locks = read_value(input)?;
-            }
-            if layout >= 9 {
-                // The stream decoder cannot borrow strings, so nest the bytes.
-                let nodes: Vec<u8> = read_value(input)?;
-                locks.nodes = decode(&nodes)?;
-            }
-        }
-        let count: usize = read_value(&mut count.chain(&mut *input))?;
-        if count == 0 || count > MAX_DIGESTS || first.checked_add(count as u64 - 1).is_none() {
-            return Err(invalid("invalid checkpoint digest history"));
-        }
-        let mut digests = Vec::new();
-        for _ in 0..count {
-            let mut digest = [0; 32];
-            input.read_exact(&mut digest)?;
-            digests.push(digest);
-        }
-        if first == 0 && digests[0] != self.seed {
-            return Err(invalid("invalid checkpoint digest history"));
-        }
-        let history = History { first, digests };
+        let Prefix {
+            layout,
+            retired,
+            locks,
+            history,
+        } = read_prefix(input, &self.seed)?;
+        let first = history.first;
         if !history.extends(&self.history) {
             return Err(invalid("checkpoint does not extend local history"));
         }
@@ -324,6 +396,7 @@ impl Volume {
             return Err(invalid("checkpoint changed during replay"));
         }
         Ok(Image {
+            len: file.metadata()?.len() - header.len() as u64,
             prefix: io::Cursor::new(digest),
             file,
             hash: Sink::new(&self.seed, None).hash,
@@ -349,13 +422,18 @@ impl Volume {
     /// Publish the staged recovery point before unlinking the covered records.
     /// After an I/O failure, reopen the volume to resolve the rename and
     /// finish any interrupted cleanup before allowing further operations.
-    fn publish(&mut self) -> io::Result<()> {
+    fn publish(&mut self, name: &str) -> io::Result<()> {
         let last = self.head()?.seq;
         self.poisoned = true;
-        fs::rename(self.dir.join(".pending"), self.dir.join("format"))?;
+        fs::rename(self.dir.join(name), self.dir.join("format"))?;
         self.lock.sync_all()?;
         for previous in self.base()..last {
             fs::remove_file(self.path(previous + 1))?;
+        }
+        // What remains of another transfer is now out of date.
+        match fs::remove_file(self.dir.join(PARTIAL)) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+            result => result?,
         }
         self.lock.sync_all()?;
         self.poisoned = false;
@@ -431,7 +509,7 @@ impl Volume {
         }
         let (checkpoint, store) =
             self.write_pending(|volume, file| volume.write_image(seq, first, file))?;
-        self.publish()?;
+        self.publish(".pending")?;
         self.checkpoint = Some(checkpoint);
         self.tree.replace_store(store);
         self.live = 1 - self.live;
@@ -447,10 +525,113 @@ impl Volume {
             seal(&file.unwrap(), &checkpoint)?;
             Ok((checkpoint, history, tree))
         })?;
-        self.publish()?;
+        self.publish(".pending")?;
         self.accept(checkpoint, history, tree);
         Ok(())
     }
+
+    /// Continue to receive this image, or start again if the last attempt
+    /// was for another one. Reserve the space first: a full disk must show
+    /// before the transfer, not at its end.
+    pub fn partial(&self, digest: &Digest, total: u64) -> io::Result<Partial> {
+        self.head()?;
+        let path = self.dir.join(PARTIAL);
+        let mut file = File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)?;
+        let header = header_len(&self.identity) as u64;
+        let mut known = Digest::default();
+        let same = file.read_exact_at(&mut known, header).is_ok() && known == *digest;
+        let mut done = file.metadata()?.len().saturating_sub(header);
+        let reserve = || -> io::Result<()> {
+            let len = header
+                .checked_add(total)
+                .ok_or_else(|| invalid("invalid checkpoint length"))?;
+            match fallocate(&file, FallocateFlags::KEEP_SIZE, 0, len) {
+                Ok(()) | Err(Errno::OPNOTSUPP | Errno::NOSYS) => Ok(()),
+                Err(e) => Err(e.into()),
+            }
+        };
+        if !same || done > total {
+            file.set_len(0)?;
+            file.set_len(header)?;
+            done = 0;
+        }
+        if let Err(e) = reserve() {
+            fs::remove_file(&path)?;
+            return Err(no_space(total, &e));
+        }
+        file.seek(io::SeekFrom::End(0))?;
+        Ok(Partial {
+            file,
+            path,
+            done,
+            total,
+            unsynced: 0,
+        })
+    }
+
+    /// Verify the whole image, from the first byte, before it replaces the
+    /// current recovery point. A damaged one starts again from nothing.
+    pub fn finish(&mut self, mut partial: Partial) -> io::Result<()> {
+        if partial.done != partial.total {
+            return Err(invalid("incomplete checkpoint"));
+        }
+        let file = &mut partial.file;
+        file.seek(io::SeekFrom::Start(header_len(&self.identity) as u64))?;
+        let decoded = self.decode_image(&*file, file.try_clone()?, None);
+        let (checkpoint, history, tree, _) = match decoded {
+            Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+                fs::remove_file(&partial.path)?;
+                return Err(e);
+            }
+            result => result?,
+        };
+        seal(file, &checkpoint)?;
+        self.publish(PARTIAL)?;
+        self.accept(checkpoint, history, tree);
+        Ok(())
+    }
+
+    /// Start a new copy from a checkpoint file of the same pair.
+    pub fn import(&mut self, checkpoint: &Path) -> io::Result<()> {
+        let mut file = File::open(checkpoint)?;
+        let header = read_header(&mut file)?;
+        let pair = self.identity.split(' ').next().unwrap();
+        if header.split(' ').nth(1) != Some(pair) {
+            return Err(invalid("not a checkpoint of this pair"));
+        }
+        if header.starts_with("PulsarFS/1 ") {
+            return Err(invalid(
+                "this volume was never compacted, it has no checkpoint",
+            ));
+        }
+        self.install(file)
+    }
+}
+
+/// Read `PulsarFS/VERSION PAIR ROLE`, for any pair and role.
+pub(super) fn read_header(file: &mut File) -> io::Result<String> {
+    let mut header = Vec::new();
+    let mut byte = [0];
+    loop {
+        file.read_exact(&mut byte)?;
+        if byte == *b"\n" {
+            break;
+        }
+        header.push(byte[0]);
+        if header.len() > 128 {
+            return Err(invalid("not a PulsarFS volume"));
+        }
+    }
+    let header = String::from_utf8(header).map_err(invalid)?;
+    if !header.starts_with("PulsarFS/") || header.split(' ').count() != 3 {
+        return Err(invalid("not a PulsarFS volume"));
+    }
+    Ok(header)
 }
 
 /// The version in the header is only known after the whole tree.

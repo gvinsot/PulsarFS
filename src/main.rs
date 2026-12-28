@@ -6,6 +6,7 @@ mod locks;
 mod mandate;
 mod mount;
 mod node;
+mod rebuild;
 mod rpc;
 mod service;
 

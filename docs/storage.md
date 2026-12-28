@@ -11,7 +11,7 @@ See [replication](replication.md) for journal replay and outage behavior.
 
 Stop the clients, unmount the file systems and stop both services before
 you replace the executable files. Use the same version on both computers,
-including the Docker drivers. The socket protocol (`PF12`) rejects
+including the Docker drivers. The socket protocol (`PF13`) rejects
 earlier versions before the primary records a change that an older
 replica cannot process.
 

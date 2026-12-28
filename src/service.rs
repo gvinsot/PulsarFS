@@ -2,10 +2,12 @@ use crate::fs::{Attr, Change, Entry, Ids, Limits, MAX_IO, MODE, New, ROOT, Reply
 use crate::journal::{Head, Volume};
 use crate::lease::{Action, Leases, Session, Token};
 use crate::locks::Mounts;
-use crate::mandate::{Access, Allowance, Authority, Degraded, Id, Status, failpoint};
+use crate::mandate::{
+    Access, Allowance, Authority, Degraded, Id, Message, Stage, Status, failpoint,
+};
+use crate::rebuild;
 use crate::rpc::{
-    MAINTENANCE_TIMEOUT, MAX_FRAME, PEER_TIMEOUT, call, configure, decode, encode, invalid,
-    receive, send,
+    MAINTENANCE_TIMEOUT, PEER_TIMEOUT, call, configure, decode, encode, invalid, receive, send,
 };
 use std::collections::{BTreeSet, HashMap};
 use std::ffi::{OsStr, OsString};
@@ -29,6 +31,9 @@ pulsarfs primary DIR PAIR REPLICA_SOCKET
 pulsarfs node DIR PAIR (a|b) PEER_SOCKET WITNESS_SOCKET  (votes decide which copy is primary)
 pulsarfs witness DIR PAIR  (third vote, stores no files)
 pulsarfs reconfigure DIR PAIR GENERATION HOST_A HOST_B HOST_C  (offline, all three voters stopped)
+pulsarfs prepare DIR PAIR (a|b) [CHECKPOINT_FILE]  (new directory for a lost copy, prints DISK)
+pulsarfs replace API_SOCKET (a|b) DISK  (on the primary: rebuild this copy on the new disk)
+pulsarfs diagnose DIR PAIR [OTHER_DIR]  (offline and read-only: compare journals)
 pulsarfs status API_SOCKET
 pulsarfs degraded API_SOCKET (allow DURATION [CHANGES]|deny)  (changes on one copy, can lose data)
 pulsarfs sessions API_SOCKET [VOLUME]  (mounts with locks, and Docker nodes)
@@ -67,31 +72,19 @@ pub fn timestamp(time: SystemTime) -> io::Result<u64> {
 // Only short frames are control messages. A journal digest can start with
 // any byte, including the compact tag followed by a plausible count.
 const COMPACT: u8 = b'C';
-const INSTALL: &[u8] = b"I";
+// The digest and length of an image follow. The replica answers how many
+// bytes it already has, and gets the others in frames, ended by an empty one.
+pub(crate) const INSTALL: &[u8] = b"I";
 // Only between elected nodes. Send back a record that the primary lacks, and
 // confirm that the primary has everything in the replica's journal.
 const FETCH: u8 = b'F';
 const CERTIFY: &[u8] = b"K";
-
-/// An image arrives in bounded frames, ended by an empty one.
-struct Frames<'a> {
-    peer: &'a UnixStream,
-    chunk: io::Cursor<Vec<u8>>,
-    done: bool,
-}
-
-impl Read for Frames<'_> {
-    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        if !self.done && self.chunk.position() == self.chunk.get_ref().len() as u64 {
-            self.chunk = io::Cursor::new(receive(self.peer)?);
-            self.done = self.chunk.get_ref().is_empty();
-        }
-        self.chunk.read(buffer)
-    }
-}
+// Read all files back. Then, once nothing is missing, give a new copy its vote.
+pub(crate) const VERIFY: &[u8] = b"V";
+const ADMIT: &[u8] = b"M";
 
 /// Time to rewrite a checkpoint, assuming at least 8 MiB/s of disk throughput.
-fn maintenance_timeout(volume: &Volume) -> u64 {
+pub(crate) fn maintenance_timeout(volume: &Volume) -> u64 {
     MAINTENANCE_TIMEOUT + volume.bytes() / (8 * 1024 * 1024)
 }
 
@@ -105,8 +98,10 @@ pub(crate) fn replica(volume: &mut Volume, peer: &UnixStream) -> io::Result<()> 
 pub(crate) fn follow(
     volume: &mut Volume,
     peer: &UnixStream,
-    mandate: Option<(&Authority, u64)>,
+    mandate: Option<(&Authority, &Message)>,
 ) -> io::Result<()> {
+    let message = mandate.map(|(_, message)| message);
+    let mandate = mandate.map(|(authority, message)| (authority, message.term));
     loop {
         if let Some((authority, term)) = mandate {
             authority.wait(peer, || authority.is_replica(term))?;
@@ -127,12 +122,21 @@ pub(crate) fn follow(
         match bytes.as_slice() {
             [] => return Ok(()),
             [COMPACT, limit @ ..] if bytes.len() < 32 => volume.compact(decode(limit)?)?,
-            INSTALL => volume.install(Frames {
-                peer,
-                chunk: io::Cursor::default(),
-                done: false,
-            })?,
+            INSTALL => rebuild::receive_image(volume, peer, mandate)?,
             CERTIFY if mandate.is_some() => (),
+            VERIFY | ADMIT if mandate.is_some() => {
+                let (Some((authority, _)), Some(message)) = (mandate, message) else {
+                    unreachable!();
+                };
+                if bytes == VERIFY {
+                    volume.verify()?;
+                    authority.set_verified();
+                    failpoint("verified");
+                } else {
+                    authority.admit(message)?;
+                    failpoint("admitted");
+                }
+            }
             _ => {
                 volume.append(&bytes)?;
             }
@@ -175,18 +179,22 @@ pub(crate) enum Link {
 }
 
 impl Link {
-    fn connect(&self, volume: &mut Volume) -> io::Result<(UnixStream, Head)> {
+    /// Also return whether the other copy still has to be admitted.
+    fn connect(&self, volume: &mut Volume) -> io::Result<(UnixStream, Head, bool)> {
         let (socket, elected) = match self {
             Link::Fixed(socket) => (socket, None),
             Link::Elected {
                 socket, authority, ..
             } => (socket, Some(authority)),
         };
-        if elected.is_some_and(|a| !a.peer_alive()) {
-            return Err(io::Error::new(
-                io::ErrorKind::NotConnected,
-                "the other copy is offline",
-            ));
+        if let Some(authority) = elected {
+            if !authority.peer_alive() {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotConnected,
+                    authority.peer_problem(),
+                ));
+            }
+            authority.may_transfer()?;
         }
         let peer = UnixStream::connect(socket)?;
         // An idle replica answers at once. Do not wait longer for a lost host.
@@ -194,20 +202,32 @@ impl Link {
         let Some(authority) = elected else {
             let head = decode(&receive(&peer)?)?;
             volume.check_prefix(&head)?;
-            return Ok((peer, head));
+            return Ok((peer, head, false));
         };
         send(&peer, &authority.replicate(volume.head()?)?)?;
         self.wait(&peer)?;
         let answer: crate::mandate::Answer = decode(&receive(&peer)?)?;
+        let stage = authority.check_session(&answer)?;
         let Some(head) = answer.head.filter(|_| answer.granted) else {
             return Err(io::Error::other(format!(
                 "the other copy refused: {}",
                 answer.reason
             )));
         };
-        self.pull(volume, &peer, &head)?;
+        if stage == Stage::Ready {
+            self.pull(volume, &peer, &head)?;
+        }
         volume.check_prefix(&head)?;
-        Ok((peer, head))
+        let missing = volume.head()?.seq - head.seq;
+        if stage == Stage::New
+            || head.seq < volume.base()
+            || missing > rebuild::TAIL && authority.transfers() < rebuild::ROUNDS
+        {
+            // Clients wait for this thread, so another one sends the data.
+            rebuild::start(volume, authority, peer, head.seq, stage == Stage::New)?;
+            return Err(crate::mandate::busy());
+        }
+        Ok((peer, head, stage == Stage::Verified))
     }
 
     /// Take over changes that a previous primary stored but never confirmed.
@@ -302,25 +322,15 @@ fn replicate(
 }
 
 fn reconnect(volume: &mut Volume, link: &Link) -> io::Result<UnixStream> {
-    let (peer, head) = link.connect(volume)?;
+    let (peer, head, admit) = link.connect(volume)?;
     configure(&peer, PEER_TIMEOUT)?;
     let mut synced = head.seq;
     if synced < volume.base() {
         // The missing prefix no longer exists as individual records. Send
         // the checkpoint in bounded frames and require its durable ACK first.
-        let mut image = volume.image()?;
+        let image = volume.image()?;
         configure(&peer, maintenance_timeout(volume))?;
-        send(&peer, INSTALL)?;
-        let mut chunk = vec![0; MAX_FRAME];
-        loop {
-            // The read that reports the end of the file also verifies the
-            // image. On an error the replica never gets the final frame.
-            let len = image.read(&mut chunk)?;
-            if len == 0 {
-                break;
-            }
-            send(&peer, &chunk[..len])?;
-        }
+        rebuild::send_image(image, &peer, || link.wait(&peer), |_| ())?;
         synced = volume.base();
         replicate(volume, link, &peer, synced, &[])?;
         configure(&peer, PEER_TIMEOUT)?;
@@ -328,6 +338,9 @@ fn reconnect(volume: &mut Volume, link: &Link) -> io::Result<UnixStream> {
     for previous in synced..volume.head()?.seq {
         let seq = previous + 1;
         replicate(volume, link, &peer, seq, &volume.record(seq)?)?;
+    }
+    if admit {
+        replicate(volume, link, &peer, volume.head()?.seq, ADMIT)?;
     }
     Ok(peer)
 }
@@ -366,9 +379,7 @@ pub(crate) fn execute(volume: &mut Volume, link: &Link, request: Request) -> io:
         Request::OpenLocks => {
             // A delayed cleanup must never match another mount, even if an
             // operator reuses the same socket path for a different volume.
-            let mut id = [0; 16];
-            std::fs::File::open("/dev/urandom")?.read_exact(&mut id)?;
-            Request::Change(Change::OpenLocks(u128::from_ne_bytes(id)))
+            Request::Change(Change::OpenLocks(crate::mandate::random()?))
         }
         other => other,
     };
@@ -525,6 +536,8 @@ impl Primary {
             copies: if access == Access::Write { 2 } else { 1 },
             unreplicated: 0,
             degraded: Degraded::Off,
+            transfer: None,
+            disk: None,
             reason: reason.into(),
         })
     }
@@ -682,7 +695,9 @@ impl Primary {
             }
             Request::Status => self.status().map(Reply::Status),
             // Fixed roles have no witness that could keep the proof.
-            Request::Degraded(_) => Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP)),
+            Request::Degraded(_) | Request::Replace(..) => {
+                Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP))
+            }
             request => self.execute(scoped(session, request)),
         }
     }
@@ -1042,6 +1057,32 @@ pub fn run(args: Vec<OsString>) -> io::Result<()> {
                 text(generation)?.parse().map_err(invalid)?,
                 [text(a)?.into(), text(b)?.into(), text(c)?.into()],
             );
+        }
+        ("prepare", [pair, name] | [pair, name, _]) => {
+            let source = rest.get(2).map(Path::new);
+            let disk = rebuild::prepare(socket, text(pair)?, text(name)?.parse()?, source)?;
+            return writeln!(io::stdout(), "{disk:032x}");
+        }
+        ("replace", [name, disk]) => {
+            let disk = u128::from_str_radix(text(disk)?, 16).map_err(invalid)?;
+            let request = Request::Replace(text(name)?.parse()?, disk);
+            return match call(socket, request) {
+                Err(e) if e.raw_os_error() == Some(libc::ENODEV) => Err(invalid(
+                    "the other copy does not answer with this new disk, check its status",
+                )),
+                Err(e) if e.raw_os_error() == Some(libc::EHOSTUNREACH) => Err(io::Error::other(
+                    "the primary cannot reach both the new copy and the witness",
+                )),
+                Err(e) if e.raw_os_error() == Some(libc::EIO) => Err(io::Error::other(
+                    "no current primary, or the result is unknown: repeat the same command",
+                )),
+                result => result.map(|_| ()),
+            };
+        }
+        ("diagnose", [pair] | [pair, _]) => {
+            let other = rest.get(1).map(Path::new);
+            let report = crate::journal::diagnosis::report(socket, other, text(pair)?)?;
+            return write!(io::stdout(), "{report}");
         }
         ("status", []) => {
             let Reply::Status(status) = call(socket, Request::Status)? else {

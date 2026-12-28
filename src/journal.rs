@@ -1,6 +1,7 @@
 //! Each published record is immutable. Its digest commits to the previous
 //! prefix and to the exact bytes replayed on either node.
 mod checkpoint;
+pub mod diagnosis;
 
 use crate::fs::{Change, Reply, Request, Store, Tree};
 use crate::locks::{Mounts, Table};
@@ -11,7 +12,9 @@ use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
-type Digest = [u8; 32];
+pub use checkpoint::Image;
+
+pub type Digest = [u8; 32];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Head {
@@ -84,6 +87,10 @@ pub struct Volume {
 // so that a failed transfer leaves the current contents untouched.
 const LIVE: [&str; 2] = [".live-0", ".live-1"];
 
+/// The part of a checkpoint that has arrived. It survives a restart, so that
+/// the same transfer can continue.
+const PARTIAL: &str = ".transfer";
+
 /// Present once votes decide the role of a volume.
 pub const MANDATE: &str = "mandate";
 const MEMBER_FILES: [&str; 6] = [
@@ -110,6 +117,85 @@ fn checksum(previous: &Digest, bytes: &[u8]) -> Digest {
     hash.update(previous);
     hash.update(bytes);
     *hash.finalize().as_bytes()
+}
+
+/// Whether an existing volume has never stored a change.
+pub fn is_blank(dir: &Path) -> io::Result<bool> {
+    // A volume without a checkpoint only has the header.
+    let mut start = Vec::new();
+    File::open(dir.join("format"))?
+        .take(256)
+        .read_to_end(&mut start)?;
+    if !start.starts_with(b"PulsarFS/1 ") || !start.ends_with(b"\n") {
+        return Ok(false);
+    }
+    for entry in fs::read_dir(dir)? {
+        if entry?.file_name().as_encoded_bytes().ends_with(b".log") {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn read_log(dir: &Path, seq: u64) -> io::Result<Vec<u8>> {
+    let mut data = Vec::new();
+    File::open(dir.join(format!("{seq:016x}.log")))?
+        .take(MAX_FRAME as u64 + 1)
+        .read_to_end(&mut data)?;
+    if data.len() > MAX_FRAME {
+        return Err(invalid("oversized journal record"));
+    }
+    Ok(data)
+}
+
+/// Read a record that must connect these two consecutive digests.
+fn read_record(dir: &Path, seq: u64, digests: &[Digest]) -> io::Result<Vec<u8>> {
+    let bytes = read_log(dir, seq)?;
+    let (digest, body) = bytes
+        .split_at_checked(32)
+        .ok_or_else(|| invalid("truncated record"))?;
+    if digest != digests[1] || checksum(&digests[0], body) != digests[1] {
+        return Err(invalid("journal changed during replay"));
+    }
+    Ok(bytes)
+}
+
+/// Everything that another copy lacks, readable without the volume. The
+/// files do not change, and only a compaction removes them. That needs both
+/// copies, so it cannot run while one of them is behind.
+pub struct Source {
+    dir: PathBuf,
+    pub image: Option<Image>,
+    /// The other copy has this change, or gets it with the checkpoint.
+    pub first: u64,
+    digests: Vec<Digest>,
+}
+
+impl Source {
+    pub fn last(&self) -> u64 {
+        self.first + (self.digests.len() as u64 - 1)
+    }
+
+    pub fn head(&self, seq: u64) -> Head {
+        Head {
+            seq,
+            digest: self.digests[(seq - self.first) as usize],
+        }
+    }
+
+    pub fn record(&self, seq: u64) -> io::Result<Vec<u8>> {
+        let index = (seq - self.first) as usize;
+        read_record(&self.dir, seq, &self.digests[index - 1..])
+    }
+
+    /// Bytes to send.
+    pub fn len(&self) -> io::Result<u64> {
+        let mut len = self.image.as_ref().map_or(0, |image| image.len);
+        for previous in self.first..self.last() {
+            len += fs::metadata(self.dir.join(format!("{:016x}.log", previous + 1)))?.len();
+        }
+        Ok(len)
+    }
 }
 
 impl Volume {
@@ -215,7 +301,7 @@ impl Volume {
         for entry in fs::read_dir(dir)? {
             let entry = entry?;
             match entry.file_name().to_str() {
-                Some("format" | "api.sock" | "replica.sock") => (),
+                Some("format" | "api.sock" | "replica.sock" | PARTIAL) => (),
                 Some(name) if name == LIVE[volume.live] => (),
                 Some(name) if member && MEMBER_FILES.contains(&name) => (),
                 Some(".pending") => fs::remove_file(entry.path())?,
@@ -254,14 +340,24 @@ impl Volume {
     }
 
     fn read(&self, seq: u64) -> io::Result<Vec<u8>> {
-        let mut data = Vec::new();
-        File::open(self.path(seq))?
-            .take(MAX_FRAME as u64 + 1)
-            .read_to_end(&mut data)?;
-        if data.len() > MAX_FRAME {
-            return Err(invalid("oversized journal record"));
-        }
-        Ok(data)
+        read_log(&self.dir, seq)
+    }
+
+    /// What a copy that ends at this change needs to reach the local head.
+    pub fn source(&self, seq: u64) -> io::Result<Source> {
+        let last = self.head()?.seq;
+        let base = self.base();
+        let (image, first) = if seq < base {
+            (Some(self.image()?), base)
+        } else {
+            (None, seq.min(last))
+        };
+        Ok(Source {
+            dir: self.dir.clone(),
+            image,
+            first,
+            digests: self.history.since(first).to_vec(),
+        })
     }
 
     pub fn head(&self) -> io::Result<Head> {
@@ -300,15 +396,7 @@ impl Volume {
         if seq <= self.base() || seq > self.head()?.seq {
             return Err(invalid("record outside journal suffix"));
         }
-        let bytes = self.read(seq)?;
-        let history = self.history.since(seq - 1);
-        let (digest, body) = bytes
-            .split_at_checked(32)
-            .ok_or_else(|| invalid("truncated record"))?;
-        if digest != history[1] || checksum(&history[0], body) != history[1] {
-            return Err(invalid("journal changed during replay"));
-        }
-        Ok(bytes)
+        read_record(&self.dir, seq, self.history.since(seq - 1))
     }
 
     /// Whether the volume was created or last used with the fixed primary role.

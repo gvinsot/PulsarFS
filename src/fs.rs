@@ -8,7 +8,7 @@ mod volume;
 
 use crate::lease::{Action, Token};
 use crate::locks::{Info, Lock, Mounts, Table};
-use crate::mandate::{Allowance, Status};
+use crate::mandate::{Allowance, Id, Status};
 use crate::rpc::{encode, invalid, read_value};
 pub use blocks::BLOCK_SIZE;
 use blocks::{Blocks, Saved};
@@ -246,6 +246,8 @@ pub enum Request {
     Status,
     /// Allow changes on a single copy within limits, or require both copies.
     Degraded(Option<Allowance>),
+    /// Accept a new disk in place of the one that held this copy.
+    Replace(Id, u128),
     /// Start a two-frame exchange with an elected copy.
     Discover,
     /// A request of a mount that has a session. Refused with ESTALE after
@@ -917,7 +919,8 @@ impl Tree {
             | Request::History
             | Request::Discover
             | Request::Status
-            | Request::Degraded(_) => Err(libc::EINVAL),
+            | Request::Degraded(_)
+            | Request::Replace(..) => Err(libc::EINVAL),
         }
     }
 

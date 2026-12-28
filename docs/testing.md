@@ -50,6 +50,7 @@ checkout of the default branch before retrying. Keep existing tags immutable.
 | File operations and protocol | `cargo test --locked --bin pulsarfs` |
 | Fixed-role processes and CLI | `cargo test --locked --test cluster` |
 | Elections, partitions and degraded writes | `cargo test --locked --test failover` |
+| Replacement of a disk, transfers and diagnosis | `cargo test --locked --test rebuild` |
 | Journal checkpoints | `cargo test --locked --bin pulsarfs tests::checkpoint::` |
 | FUSE clients during promotion | `cargo test --locked --bin pulsarfs tests::mount::ha::` |
 | Docker driver without a daemon | `cargo test --locked --bin pulsarfs docker::tests::` |
@@ -83,6 +84,13 @@ One test fills a volume with 128 MiB and 5,000 files, writes to a second one,
 and checks both after compaction, a restart and a transfer to a new replica.
 It also verifies that both working directories remain empty after these reads.
 It needs about 1 GiB in `TMPDIR` and takes one to two minutes on a slow disk.
+
+The tests in `tests/rebuild.rs` replace the disk of each copy, as primary and as
+replica, after a compaction with a limited history. They compare contents, links,
+permissions, limits, locks and journals, and then use only the new copy. They stop
+the transfer at each step and on both sides, damage the partial file, fill the target,
+offer old, foreign and unauthorized disks, and compare a divergent branch. They use up to
+30 MiB in `TMPDIR` for each test.
 
 The tests in `tests/failover.rs` run two copies and a witness. Run
 `cargo test --locked --test failover` to exercise isolation of each voter,

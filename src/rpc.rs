@@ -25,7 +25,7 @@ pub const MAINTENANCE_TIMEOUT: u64 = 120;
 // The primary bounds its own wait by the volume size, which clients do not know.
 const COMPACT_TIMEOUT: u64 = 24 * 60 * 60;
 // Reject older replicas before publishing records they cannot replay.
-const MAGIC: &[u8; 4] = b"PF12";
+const MAGIC: &[u8; 4] = b"PF13";
 
 pub fn invalid(reason: impl ToString) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, reason.to_string())
@@ -155,7 +155,8 @@ pub fn needs_write(request: &Request) -> bool {
         | Request::OpenLocks
         | Request::Compact(_)
         | Request::Sync
-        | Request::Degraded(_) => true,
+        | Request::Degraded(_)
+        | Request::Replace(..) => true,
         Request::Lease(_, Action::Open(_) | Action::Close(_) | Action::Renew(_) | Action::End)
         | Request::Lookup(_)
         | Request::Stat(_)

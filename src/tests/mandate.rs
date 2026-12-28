@@ -24,6 +24,8 @@ fn message(node: Id, term: u64, action: Action) -> Message {
         node,
         term,
         action,
+        disks: [Some(1), Some(2)],
+        new: false,
     }
 }
 
@@ -42,6 +44,11 @@ fn agree(socket: &Path, proof: Option<Head>, head: Option<Head>) {
                 proof: proof.clone(),
                 report: socket.ends_with("c").then(crate::mandate::Report::strict),
                 head: head.clone(),
+                copy: socket.ends_with("b").then(|| crate::mandate::Copy {
+                    disk: 2,
+                    stage: crate::mandate::Stage::Ready,
+                    problem: String::new(),
+                }),
             };
             rpc::send(&stream, &rpc::encode(&answer).unwrap()).unwrap();
         }
@@ -190,7 +197,7 @@ fn votes_and_proofs_survive_a_restart() {
 fn a_vote_for_the_other_copy_ends_an_election() {
     let tmp = tempdir().unwrap();
     let dir = tmp.path().join("a");
-    let copy = volume(&dir, "pair", &[]);
+    let copy = volume(&dir, "pair", &[b"x"]);
     let authority = Authority::open(&dir, "pair", Some(Id::A), false).unwrap();
     let campaign = Action::Campaign(head(&copy), true);
     authority.stand(1).unwrap();
@@ -266,7 +273,7 @@ fn the_witness_orders_proofs_and_elections() {
     assert!(ask(&voter, Id::B, 2, alone(3)).granted);
 
     // A copy cannot replace the witness.
-    let dir = tmp.path().join("0");
+    let dir = tmp.path().join("1");
     let copy = Authority::open(&dir, "pair", Some(Id::B), false).unwrap();
     assert!(ask(&copy, Id::A, 1, vote(1)).granted);
     assert!(!ask(&copy, Id::A, 1, allow(None)).granted);
@@ -323,7 +330,11 @@ fn expired_votes_and_released_terms_cannot_be_reused() {
             Action::Replicate(head(&copy)),
             Action::Forward,
         ] {
-            assert!(!c.answer(&message(Id::A, 1, action)).granted);
+            let late = Message {
+                action,
+                ..a.resign(1)
+            };
+            assert!(!c.answer(&late).granted);
         }
         assert!(c.proof().is_none());
     }
