@@ -286,6 +286,17 @@ impl Guard {
             let mut held = BTreeSet::new();
             for (index, path) in api.iter().enumerate() {
                 let roles = status(path, "roles");
+                let voters: Vec<_> = roles
+                    .lines()
+                    .filter(|line| line.starts_with("seat") && line.ends_with("vote=yes"))
+                    .filter_map(|line| line.split("host=").nth(1)?.split(' ').next())
+                    .collect();
+                let machines: BTreeSet<_> = voters.iter().collect();
+                assert_eq!(
+                    machines.len(),
+                    voters.len(),
+                    "a host has two votes: {roles}"
+                );
                 let local = roles.lines().last().unwrap_or_default();
                 for role in ["copy=primary", "copy=replica", "arbiter=arbiter"] {
                     if local.contains(role) {
@@ -308,6 +319,8 @@ impl Guard {
                 assert!(number("arbiter=arbiter") <= 1, "two arbiters: {held:?}");
                 let copies = number("copy=primary") + number("copy=replica");
                 assert!(copies <= 2, "too many copies: {held:?}");
+                let hosts: BTreeSet<_> = held.iter().map(|(index, _)| index).collect();
+                assert_eq!(hosts.len(), held.len(), "two roles on a host: {held:?}");
                 count += 1;
                 before = after;
             }
@@ -588,6 +601,79 @@ h3 r3 data,arbiter
     let last = lab.nominal(&["h3"]);
     assert_eq!(last.replica, before.replica);
     assert_eq!(last.arbiter, "h4");
+    guard.end();
+}
+
+/// Stop the primary while the only arbiter becomes a copy. This host then
+/// stays alone, and must never be a majority with its two services.
+#[cfg(debug_assertions)]
+fn exchange_interrupted(step: &str) {
+    let mut lab = Lab::formed("h1 r1 data\nh2 r2 data\nh3 r3 data,arbiter\n");
+    let before = lab.nominal(&[]);
+    assert_eq!(before.arbiter, "h3");
+    let primary = before.primary.as_str();
+    lab.ok(primary, &["create", "log"]);
+    lab.add("h4 r4 arbiter\n");
+    lab.wait(primary, "roles", "reserve: host=h4 state=online");
+    let guard = Guard::new(&lab);
+    let writer = Writer::new(&lab);
+    lab.arm(primary, step);
+    lab.stop(&before.replica);
+    lab.crashed(primary);
+    lab.stop("h4");
+    // Longer than a promise and several attempts to be elected.
+    let alone = Instant::now();
+    while alone.elapsed() < Duration::from_secs(9) {
+        let status = lab.text("h3", "status");
+        assert!(!status.contains("role=primary"), "{status}{}", lab.logs());
+        thread::sleep(Duration::from_millis(100));
+    }
+    lab.start("h4");
+    lab.start(primary);
+    let after = lab.nominal(&[&before.replica]);
+    assert_eq!(after.arbiter, "h4");
+    writer.end(&lab, &after.primary);
+    lab.equal(&after);
+    guard.end();
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn an_exchange_of_roles_is_interrupted_before_the_agreement() {
+    exchange_interrupted("composed");
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn an_exchange_of_roles_is_interrupted_before_the_vote() {
+    exchange_interrupted("seating");
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn an_exchange_of_roles_is_interrupted_after_the_vote() {
+    exchange_interrupted("seated");
+}
+
+/// The host of the arbiter stops between the two changes on its disk.
+#[cfg(debug_assertions)]
+#[test]
+fn an_exchange_of_roles_survives_a_restart_of_the_new_copy() {
+    let mut lab = Lab::formed("h1 r1 data\nh2 r2 data\nh3 r3 data,arbiter\n");
+    let before = lab.nominal(&[]);
+    lab.ok(&before.primary, &["create", "log"]);
+    lab.add("h4 r4 arbiter\n");
+    lab.wait(&before.primary, "roles", "reserve: host=h4 state=online");
+    let guard = Guard::new(&lab);
+    let writer = Writer::new(&lab);
+    lab.arm("h3", "exchanged");
+    lab.stop(&before.replica);
+    lab.crashed("h3");
+    lab.start("h3");
+    let after = lab.nominal(&[&before.replica]);
+    assert_eq!(after.arbiter, "h4");
+    writer.end(&lab, &after.primary);
+    lab.equal(&after);
     guard.end();
 }
 

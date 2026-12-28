@@ -154,7 +154,7 @@ impl State {
         if matches!(message.action, Action::Forward) {
             return Ok(());
         }
-        let seat = theirs.seats[slot].as_ref().filter(|seat| seat.votes);
+        let seat = theirs.seats[slot].as_ref().filter(|_| theirs.votes(slot));
         if message.term < theirs.term
             || seat.is_none_or(|seat| Some(seat.id) != message.disks[slot])
         {
@@ -461,6 +461,14 @@ impl Authority {
         };
         let seat = current.find(pooled.id);
         let retired = had_seat && seat.is_none();
+        if newer
+            && seat.is_some_and(|(_, votes)| votes)
+            && let Some(arbiter) = self.arbiter.get()
+        {
+            // The two services of a host never have a role at the same time,
+            // even if this host stops between these two changes.
+            arbiter.give_way(&current)?;
+        }
         let mut ballot = state.ballot.clone();
         if retired {
             pooled.id = random()?;
@@ -529,6 +537,24 @@ impl Authority {
                 result => result?,
             }
             eprintln!("node: another host has the seat of this one, which is now a reserve");
+        }
+        Ok(())
+    }
+
+    /// The arbiter on the same host as this copy.
+    pub fn set_arbiter(&self, arbiter: &Arc<Self>) {
+        let _ = self.arbiter.set(Arc::clone(arbiter));
+    }
+
+    /// Leave the seat of the arbiter before the copy on this host gets a vote.
+    fn give_way(&self, config: &Config) -> io::Result<()> {
+        let mut state = self.state.lock().unwrap();
+        let newer = state
+            .config()
+            .is_some_and(|own| own.pool == config.pool && config.order() > own.order());
+        if newer && state.seated() && state.yields_to(config) {
+            self.install(&mut state, config, None)?;
+            failpoint("exchanged");
         }
         Ok(())
     }
@@ -918,7 +944,7 @@ impl Authority {
                     "seat {name}: host={} state={} vote={}",
                     seat.host,
                     state(&seat.host, Kind::of(slot)),
-                    if seat.votes { "yes" } else { "no" }
+                    if config.votes(slot) { "yes" } else { "no" }
                 ),
                 None => format!("seat {name}: vacant"),
             });

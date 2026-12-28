@@ -344,6 +344,40 @@ fn a_holder_without_its_storage_is_replaced_at_once() {
 }
 
 #[test]
+fn a_host_never_has_two_votes() {
+    let seats = [
+        seat("h1", 1, true),
+        seat("h3", 3, false),
+        seat("h3", 13, true),
+    ];
+    let mut config = config(1, 6, seats);
+    assert_eq!(config.voters(), 2);
+    config.admit(1);
+    assert_eq!(
+        [0, 1, 2].map(|slot| config.votes(slot)),
+        [true, true, false]
+    );
+    let arbiter = seat("h3", 13, true).unwrap();
+    assert_eq!(config.seats[ARBITER], None);
+    assert_eq!(config.leaving, Some((ARBITER, arbiter.clone())));
+    // A usual change does not touch the arbiter.
+    config.seats[ARBITER] = seat("h4", 14, false);
+    config.admit(ARBITER);
+    assert_eq!((config.voters(), &config.leaving), (3, &None));
+
+    // An earlier version stored both votes. Only the copy counts now, and
+    // the primary looks for another arbiter.
+    config.seats[ARBITER] = Some(arbiter);
+    assert_eq!(config.find(13), Some((ARBITER, false)));
+    assert_eq!(config.voters(), 2);
+    let tmp = tempdir().unwrap();
+    let mut plan = Plan::new(&heads(&tmp.path().join("v")));
+    plan.config = config;
+    plan.lose("h2", 40);
+    plan.expect(ARBITER, "h6");
+}
+
+#[test]
 fn both_remaining_voters_must_work_for_a_change() {
     let tmp = tempdir().unwrap();
     let heads = heads(&tmp.path().join("v"));

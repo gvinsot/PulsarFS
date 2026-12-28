@@ -64,8 +64,31 @@ impl Config {
         Some((slot, self.votes(slot)))
     }
 
+    /// Whether the holder of a seat votes. The votes stand for hosts that fail
+    /// independently, so an arbiter never counts next to a copy on its host.
     pub fn votes(&self, slot: usize) -> bool {
-        self.seats[slot].as_ref().is_some_and(|seat| seat.votes)
+        let voter = |slot: usize| self.seats[slot].as_ref().filter(|seat| seat.votes);
+        voter(slot).is_some_and(|seat| {
+            slot != ARBITER
+                || (0..ARBITER).all(|copy| voter(copy).is_none_or(|other| other.host != seat.host))
+        })
+    }
+
+    /// Give the vote to the new holder of a seat. If the arbiter becomes a
+    /// copy, its host gives up the other seat in the same change. The primary
+    /// is in every majority before and after, because there are two voters.
+    pub fn admit(&mut self, slot: usize) {
+        self.leaving = None;
+        let Some(seat) = &mut self.seats[slot] else {
+            return;
+        };
+        seat.votes = true;
+        let host = seat.host.clone();
+        if slot != ARBITER {
+            self.leaving = self.seats[ARBITER]
+                .take_if(|arbiter| arbiter.host == host)
+                .map(|arbiter| (ARBITER, arbiter));
+        }
     }
 
     pub fn voters(&self) -> usize {

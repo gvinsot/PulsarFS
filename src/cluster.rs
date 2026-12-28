@@ -251,7 +251,7 @@ impl State {
         };
         let holds = roles.config.as_ref().is_some_and(|config| {
             let seat = config.seats[slot as usize].as_ref();
-            seat.is_some_and(|seat| seat.host == report.name && seat.votes)
+            seat.is_some_and(|seat| seat.host == report.name) && config.votes(slot as usize)
         });
         holds
             && match slot {

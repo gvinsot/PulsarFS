@@ -50,7 +50,7 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, SystemTime};
 
@@ -775,6 +775,8 @@ pub struct Authority {
     // Lock this last.
     watch: Option<Mutex<seats::Watch>>,
     stopped: AtomicBool,
+    // Belongs to the copy of a host in a pool. Lock its state after this one.
+    arbiter: OnceLock<Arc<Authority>>,
     registry: Mutex<crate::standby::Registry>,
 }
 
@@ -938,6 +940,7 @@ impl Authority {
             routes: Mutex::new(None),
             watch: watch.map(Mutex::new),
             stopped: AtomicBool::new(false),
+            arbiter: OnceLock::new(),
             registry: Mutex::default(),
         })
     }

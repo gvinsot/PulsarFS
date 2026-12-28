@@ -63,8 +63,8 @@ two copies, so [`mount --ha`](cluster.md#start-an-instance) works as well.
 
 The primary prefers a reserve in another failure domain, then a host with few
 interruptions and the most recent copy. If only the arbiter can hold a copy, it
-receives one, and another host then becomes arbiter. This needs a fourth host.
-Until then, this host holds two roles for a short time.
+receives the files first. In one change, it then gets the vote of the copy and loses the one of the arbiter.
+Another host becomes arbiter immediately afterwards, so this needs a fourth host. No host ever has two votes.
 
 If the lost host returns before its replacement is complete, it keeps its role.
 Later, it is a reserve and does not take the role back. Its copy is updated
@@ -133,6 +133,7 @@ three voters store it with their vote. It has a term and a version, and follows 
 3. The old holder confirms that it knows, or its last promise expires after five seconds.
 4. A new copy receives and verifies all confirmed changes. A new arbiter receives
    the last proof. Only then a majority gives the new holder its vote.
+   If the arbiter becomes a copy, the same change takes away its seat as arbiter.
 
 A voter refuses candidates that know an older composition. Reserves have no vote, so any
 number of them cannot elect a primary. After an interruption, the next primary

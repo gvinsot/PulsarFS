@@ -178,7 +178,8 @@ impl Node {
     }
 
     /// Give the new holder its vote, once it has all confirmed changes and
-    /// the former one has given up the role.
+    /// the former one has given up the role. An arbiter that becomes a copy
+    /// loses its first vote at the same time, see [`Config::admit`].
     fn finish(&mut self, config: &Config, slot: usize) -> io::Result<()> {
         let Some(seat) = config.seats[slot].clone() else {
             return Ok(());
@@ -197,12 +198,7 @@ impl Node {
             self.authority.send_seed(head)?;
         }
         failpoint("seating");
-        self.authority.propose(|config| {
-            if let Some(seat) = &mut config.seats[slot] {
-                seat.votes = true;
-            }
-            config.leaving = None;
-        })?;
+        self.authority.propose(|config| config.admit(slot))?;
         failpoint("seated");
         eprintln!("node: {} has a vote in seat {slot}", seat.host);
         self.reorganization.learner = None;

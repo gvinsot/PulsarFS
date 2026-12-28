@@ -43,6 +43,7 @@ fn run_copy(
     let authored = volume.was_primary();
     let authority = Authority::open_pooled(dir, pair, Kind::Copy, host, file, authored)?;
     let authority = Arc::new(authority);
+    authority.set_arbiter(arbiter);
     let node = Node::pooled(volume, Arc::clone(&authority))?;
     let (events, receiver) = sync_channel(0);
     for voter in [Voter::Peer, Voter::Witness] {
