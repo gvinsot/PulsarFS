@@ -150,7 +150,10 @@ roles are on one machine, only the first role in the order A, B, witness runs.
 
 ## Replace a lost machine
 
-The machine keeps its name and its role. This applies to a machine with a copy. The other copy and
+For a fresh, authorized SSH host, use [one-command replacement](replace-host.md).
+This changes the storage disk and routes without changing the original charter.
+
+For the manual procedure below, the machine keeps its name and its role. This applies to a machine with a copy. The other copy and
 the witness must be online. The example replaces copy `a` on `m1`.
 
 1. Make sure that the old machine or disk can never start again. Read the lost identity from

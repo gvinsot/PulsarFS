@@ -91,7 +91,7 @@ fn status(api: &Path) -> io::Result<Status> {
     Ok(status)
 }
 
-fn plan(api: &Path, lost: Id) -> io::Result<Plan> {
+fn elected(api: &Path, lost: Id) -> io::Result<Plan> {
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
         let s = status(api)?;
@@ -158,12 +158,28 @@ impl Progress {
     }
 }
 
-fn monitor(api: &Path, remote: &Path, plan: &Plan, disk: u128) -> io::Result<()> {
+// An authorization reply may be lost after the durable roster change.
+// Inspect the new mandate on the same survivor before resuming the wait.
+fn refresh(api: &Path, plan: &mut Plan, disk: u128) -> io::Result<()> {
+    let lost = match plan.member {
+        Id::A => Id::B,
+        Id::B => Id::A,
+    };
+    let next = elected(api, lost)?;
+    if next.pair != plan.pair || next.disk != plan.disk || next.old != Some(disk) {
+        return Err(invalid("replacement is not confirmed on this survivor"));
+    }
+    *plan = next;
+    Ok(())
+}
+
+fn monitor(api: &Path, remote: &Path, plan: &mut Plan, disk: u128) -> io::Result<()> {
     let mut progress = Progress::default();
     loop {
         let source = status(api)?;
         if source.role != "primary" || source.term != plan.term || source.disk != Some(plan.disk) {
-            return Err(invalid("source mandate changed, check status and repeat"));
+            refresh(api, plan, disk)?;
+            continue;
         }
         let target = status(remote)
             .map_err(|_| invalid("target unavailable, repeat the same command to resume"))?;
@@ -230,7 +246,7 @@ pub fn run(args: &[OsString]) -> io::Result<()> {
             }
         }
     }
-    let plan = plan(&api, slot)?;
+    let mut plan = elected(&api, slot)?;
     let witness = probe(&plan.witness)?;
     let (free, credit, prepared) = target.inspect(&cfg, &plan, slot, witness)?;
     let required = required(dir, &plan)?.saturating_sub(credit);
@@ -259,7 +275,7 @@ pub fn run(args: &[OsString]) -> io::Result<()> {
             && fs::read_to_string(current.as_path()).is_ok_and(|s| Some(s) == requested)
         {
             if !dry {
-                monitor(&api, &route(dir, id).with_file_name("api"), &plan, id)?;
+                monitor(&api, &route(dir, id).with_file_name("api"), &mut plan, id)?;
                 println!("copies=2 synchronous lag=0 eta=0s disk={id:032x}");
             }
             return Ok(());
@@ -310,8 +326,8 @@ pub fn run(args: &[OsString]) -> io::Result<()> {
         fs::rename(tmp, &job)?;
         lock.sync_all()?;
     }
-    if plan.old != Some(disk) {
-        call(
+    if plan.old != Some(disk)
+        && let Err(e) = call(
             &api,
             Request::Install(Install {
                 term: plan.term,
@@ -320,17 +336,18 @@ pub fn run(args: &[OsString]) -> io::Result<()> {
                 name: slot,
             }),
         )
-        .map_err(|e| {
+    {
+        refresh(&api, &mut plan, disk).map_err(|check| {
             io::Error::other(format!(
-                "authorization failed ({e}), check quorum and repeat the same command"
+                "authorization failed ({e}): {check}, check quorum and repeat the same command"
             ))
         })?;
     }
-    monitor(&api, &remote, &plan, disk)?;
+    monitor(&api, &remote, &mut plan, disk)?;
     cfg.witness.publish(slot, disk)?;
     // Publication requires another network round trip. Recheck the live
     // mandate and both heads before recording success.
-    monitor(&api, &remote, &plan, disk)?;
+    monitor(&api, &remote, &mut plan, disk)?;
     fs::rename(job, current)?;
     lock.sync_all()?;
     println!("copies=2 synchronous lag=0 eta=0s disk={disk:032x}");

@@ -237,3 +237,71 @@ fn interrupted_command_and_target_resume_the_same_disk() {
             .contains("resumes at byte")
     );
 }
+
+#[test]
+fn existing_instance_client_uses_its_witness_connection_after_both_original_hosts_stop() {
+    let c = Cluster {
+        root: tempdir().unwrap(),
+        a: None,
+        b: None,
+        witness: None,
+    };
+    fs::write(
+        c.path("hosts"),
+        "a roles=data\nb roles=data\nc roles=witness\nclient\n",
+    )
+    .unwrap();
+    let mut servers = std::collections::BTreeMap::new();
+    for host in ["a", "b", "c", "client"] {
+        std::os::unix::fs::symlink(
+            format!("{host}/cluster.sock"),
+            c.path(&format!("{host}.sock")),
+        )
+        .unwrap();
+        let process = Command::new(BIN)
+            .current_dir(c.root.path())
+            .args(["instance", host, "lab", host, "hosts", "."])
+            .env("PULSARFS_MACHINE", host)
+            .stderr(fs::File::create(c.path(&format!("{host}.err"))).unwrap())
+            .spawn()
+            .unwrap();
+        servers.insert(host, Server(process));
+    }
+    let deadline = std::time::Instant::now() + PATIENCE;
+    let primary = loop {
+        if let Some(id) = ["a", "b"]
+            .into_iter()
+            .find(|id| c.status(&format!("{id}/data")).contains("copies=2"))
+        {
+            break id;
+        }
+        assert!(std::time::Instant::now() < deadline, "{}", c.logs());
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    };
+    let lost = other(primary);
+    let source = format!("{primary}/data");
+    let _hosts = hosts(&c, &source);
+    let mut cfg: serde_json::Value =
+        serde_json::from_slice(&fs::read(c.path("plan")).unwrap()).unwrap();
+    cfg["witness"]["dir"] = serde_json::json!(c.path("c/witness"));
+    fs::write(c.path("plan"), cfg.to_string()).unwrap();
+    c.ok(&source, &["create", "f"]);
+    servers.remove(lost);
+    c.wait(&source, "copies=1");
+    result(&c, replace(&c, lost).output().unwrap());
+    c.ok(&source, &["append", "f", "new"]);
+    c.proven_after_compaction();
+    servers.remove(primary);
+    c.wait("fresh/node", "role=primary");
+    for api in [
+        format!("client/{lost}.sock.via-c"),
+        "client/submit.sock".into(),
+    ] {
+        let out = Command::new(BIN)
+            .current_dir(c.root.path())
+            .args(["cat", &api, "f"])
+            .output()
+            .unwrap();
+        assert_eq!(result(&c, out), "new");
+    }
+}

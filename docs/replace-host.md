@@ -75,7 +75,16 @@ storage. Keep the disk mounted across reboots.
 
 ## Keep client paths stable
 
-At **initial deployment**, retain the two direct
+With [one instance per machine](cluster.md), set `source` to the surviving
+instance's `data` directory and `witness.dir` to the witness instance's
+`witness` directory. Updated instances provide the fallback routes
+automatically over their existing cluster connections. D runs a standalone
+elected copy under systemd. The cluster charter continues to show the
+initial host names. Check the actual copies with `status` on the survivor
+and the replacement route. Use an authorized fresh host outside the
+existing instance directories.
+
+For standalone nodes, at **initial deployment** retain the two direct
 [HA routes](high-availability.md#follow-the-primary-from-a-mount-or-docker)
 and provide two fallback forwards to C alongside them. For example, if
 the driver uses `/run/pfs/a.sock` and `/run/pfs/b.sock`, supervise this

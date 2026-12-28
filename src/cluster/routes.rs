@@ -21,6 +21,9 @@ pub enum Port {
     /// Replication and votes between copies.
     Peer,
     Witness,
+    // These are forwards on the witness, never new services of its own.
+    ReplacementA,
+    ReplacementB,
 }
 
 impl Port {
@@ -30,11 +33,16 @@ impl Port {
             Port::Submit => "data/submit.sock",
             Port::Peer => "data/peer.sock",
             Port::Witness => "witness/witness.sock",
+            Port::ReplacementA => "witness/.ha/a.api",
+            Port::ReplacementB => "witness/.ha/b.api",
         }
     }
 
     fn serves(self, slot: Slot) -> bool {
-        (self == Port::Witness) == (slot == Slot::C)
+        matches!(
+            self,
+            Port::Witness | Port::ReplacementA | Port::ReplacementB
+        ) == (slot == Slot::C)
     }
 }
 
@@ -48,9 +56,11 @@ pub enum Target {
     Submit,
 }
 
-pub const ROUTES: [(&str, Target); 5] = [
+pub const ROUTES: [(&str, Target); 7] = [
     ("a.sock", Target::Role(Slot::A, Port::Api)),
     ("b.sock", Target::Role(Slot::B, Port::Api)),
+    ("a.sock.via-c", Target::Role(Slot::C, Port::ReplacementA)),
+    ("b.sock.via-c", Target::Role(Slot::C, Port::ReplacementB)),
     ("submit.sock", Target::Submit),
     ("peer.sock", Target::Peer),
     ("witness.sock", Target::Role(Slot::C, Port::Witness)),
@@ -133,6 +143,8 @@ impl Instance {
                 // Nothing has been sent yet, so another copy can be tried.
                 self.reach(first, Port::Submit)
                     .or_else(|_| self.reach(second, Port::Submit))
+                    .or_else(|_| self.reach(Slot::C, Port::ReplacementA))
+                    .or_else(|_| self.reach(Slot::C, Port::ReplacementB))
             }
         }
     }
