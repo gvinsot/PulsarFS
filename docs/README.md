@@ -12,6 +12,7 @@ a different host or directory.
 | Environment | Guide |
 | --- | --- |
 | One Linux machine | [Build, try the CLI, mount twice and stop](getting-started.md) |
+| One Docker host | [Créer un volume Docker en deux étapes (français)](docker-local.md) |
 | Two machines, fixed primary | [Forward private sockets over SSH](two-hosts.md) |
 | Two copies and a witness | [Elect a primary and configure HA clients](high-availability.md) |
 | Any number of machines | [Run one instance per machine and assign the roles](cluster.md) |

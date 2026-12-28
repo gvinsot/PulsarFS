@@ -12,6 +12,58 @@ use tempfile::TempDir;
 const BIN: &str = env!("CARGO_BIN_EXE_pulsarfs");
 const SCRIPT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/deploy/pulsarfs-node");
 
+#[test]
+fn local_docker_launcher_reopens_both_copies_after_driver_failure() {
+    let home = tempfile::tempdir().unwrap();
+    let release = home.path().join("release");
+    fs::create_dir(&release).unwrap();
+    std::os::unix::fs::symlink(BIN, release.join("pulsarfs")).unwrap();
+    // Use real storage services. Replace the build and privileged calls,
+    // including the foreground driver, in this shell only.
+    let run = |action: &str, security: &str| {
+        Command::new("sh")
+            .arg("-c")
+            .arg(
+                r#"
+cargo() { test "$*" = "build --locked --release"; }
+sudo() {
+    case "$1" in
+        test|mkdir) return 0 ;;
+        docker) echo "linux [$SECURITY]" ;;
+        */pulsarfs)
+            test "$2" = docker
+            test "$4" = /srv/pulsarfs-local
+            if [ "$ACTION" = write ]; then
+                "$1" create "$3" /note
+                "$1" write "$3" /note 0 persistent
+                return 42
+            fi
+            "$1" cat "$3" /note ;;
+        *) return 1 ;;
+    esac
+}
+. scripts/docker-local.sh
+"#,
+            )
+            .env("HOME", home.path())
+            .env("CARGO_TARGET_DIR", home.path())
+            .env("ACTION", action)
+            .env("SECURITY", security)
+            .output()
+            .unwrap()
+    };
+    for option in ["name=rootless", "name=userns"] {
+        let out = run("write", option);
+        assert!(String::from_utf8_lossy(&out.stderr).contains("rootful Docker"));
+        assert!(!home.path().join(".pulsarfs-local").exists());
+    }
+    let first = run("write", "");
+    assert_eq!(first.status.code(), Some(42), "{first:?}");
+    let second = run("read", "");
+    assert!(second.status.success(), "{second:?}");
+    assert_eq!(second.stdout, b"persistent");
+}
+
 /// `systemctl` only writes down what it would do, and remembers what runs.
 const SYSTEMCTL: &str = r#"
 echo "$*" >> "$PULSARFS_TEST_ROOT/calls"

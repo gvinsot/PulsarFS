@@ -2,6 +2,8 @@
 
 [Documentation](README.md) / [Project](../README.md)
 
+For one Linux host without Swarm, see [Créer un volume Docker](docker-local.md) (in French).
+
 Run shell commands from the repository root. Start with the
 [release build](getting-started.md#build-the-binary) and a working FUSE device.
 
