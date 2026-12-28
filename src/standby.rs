@@ -29,13 +29,24 @@ use transfer::{Fetch, Info, Seal};
 // A zero-length pair is invalid in voter messages. Keep the existing voter
 // framing and reject peers without this extension during preparation.
 pub(crate) const MAGIC: &[u8] = b"\0PulsarFS-standby/1";
-/// Whether a reserve may send this command itself. Only an operator removes
-/// registrations, on the witness or a copy.
-pub(crate) fn harmless(frame: &[u8]) -> bool {
-    // The witness and the copies use different commands with the same frame.
-    let command = decode::<(String, String, Command)>(frame);
-    decode::<(String, String, Fetch)>(frame).is_ok()
-        || command.is_ok_and(|(.., command)| !matches!(command, Command::Remove(_)))
+
+/// The instance of the witness puts the authenticated host name before the
+/// command. A separate frame type keeps reserves from sending it themselves.
+pub(crate) const OWNED: &[u8] = b"\0PulsarFS-reserve/1";
+
+/// Check a request that a reserve sends to a copy.
+pub(crate) fn preload(frame: &[u8]) -> io::Result<Vec<u8>> {
+    decode::<(String, String, Fetch)>(frame).map(|_| frame.to_vec())
+}
+
+/// Check a command that a reserve sends to the witness, and add the name that
+/// the instance has authenticated. Only an operator removes registrations.
+pub(crate) fn own(frame: &[u8], owner: String) -> io::Result<Vec<u8>> {
+    let (version, pair, command): (String, String, Command) = decode(frame)?;
+    if matches!(command, Command::Remove(_)) {
+        return Err(invalid("a reserve can only prepare its own copy"));
+    }
+    encode(&(version, pair, (owner, command)))
 }
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");

@@ -186,7 +186,7 @@ impl Line {
         match (host, seen) {
             (None, _) => reasons.push("not in the list of authorized hosts".to_string()),
             (Some(_), None) => reasons.push("no answer yet".into()),
-            (Some(_), Some(Err(e))) => reasons.push(format!("offline: {e}")),
+            (Some(_), Some(Err(e))) => reasons.push(e.clone()),
             (Some(host), Some(Ok(_))) => {
                 for slot in [Slot::A, Slot::C] {
                     if host.may(slot)
@@ -222,7 +222,10 @@ impl Line {
             data: eligible(Slot::A),
             witness: eligible(Slot::C),
             free: report.map(|report| report.free),
-            id: report.map(|report| report.id),
+            // An operator needs the identity of a lost holder.
+            id: report
+                .map(|report| report.id)
+                .or_else(|| Some(charter?.member(slot?).id)),
             disk: status.and_then(|status| status.disk),
             standby: report.and_then(|r| r.standby.clone()),
             machine: report.map_or_else(dash, |report| report.machine.clone()),

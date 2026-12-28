@@ -37,13 +37,16 @@ w2
 | `dir` | The only directory that may hold a role on this machine. Use the path that the instance sees. |
 | `free` | Free space necessary before the machine can get a copy. |
 | `id` | The authorized identity of the machine, as `pulsarfs enroll` prints it. By default, each machine keeps the first one that it finds on its route to the host. |
+| `former` | Identities of lost directories of this machine, separated by commas. They only prove its vote on the first roles and give no access. |
+| `added` | `added=yes` marks a host with `roles` that you add after the first roles were chosen. It has no vote on them. |
 
 The three roles go to different machines and different domains. The first hosts in the
 list have priority. For the witness, a host that may not store data has priority.
 Two instances on the same running kernel count as one machine, also in containers.
 
 **Before the first start, give all machines the same list.** A majority of the hosts with
-`roles` must agree on the first roles. After that, you can add hosts at any time. The instances
+`roles` must agree on the first roles. After that, you can add hosts at any time. Mark new ones that have `roles` with `added=yes`:
+without it, they count as voters that did not agree, and new instances can refuse the roles. The instances
 read the file again when it changes, so replace it with an atomic rename. Removing a
 host that has a role does not stop it, but `pulsarfs cluster` shows a warning.
 
@@ -132,7 +135,7 @@ host=w1 online=true role=client service=- copy=none seq=- domain=w1 data=no witn
 | `copy` | `current`, `behind`, `new`, `rebuilding`, `damaged`, `unused` (without a role), `none` or `unknown` |
 | `data`, `witness` | `yes`, `no` (not authorized) or `blocked` (authorized, but see `reason`) |
 | `free`, `dir`, `disk` | Free bytes, directory, and [identifier of the disk](ha-recovery.md#replace-a-lost-disk) that holds the copy |
-| `id`, `machine`, `domain` | Identity of the directory, running kernel and failure domain |
+| `id`, `machine`, `domain` | Identity of the directory (for an offline machine with a role, the identity that got it), running kernel and failure domain |
 
 Administrative commands such as `pulsarfs degraded` need the primary: use `a.sock` if
 `primary` is the host after `a=`, or `b.sock`. Run them on a machine that holds copy A or B.
@@ -147,7 +150,7 @@ connection to one machine. A name in the list is not sufficient without its key.
 | Machine | Access through other instances |
 | --- | --- |
 | Not in the list, or with another identity | Status only |
-| Reserve for data | The same as a client, and the [preparation of its own copy](#prepare-a-reserve): registration, state and confirmed contents. It cannot vote, replicate or remove a registration. |
+| Reserve for data | The same as a client, and the [preparation of its own copy](#prepare-a-reserve): registration of one disk, its state and confirmed contents. It cannot vote, replicate, remove a registration or reach the one of another host. |
 | Client, reserve or witness | All files, sessions and status. `degraded`, `replace`, `compact`, `fence` and the preparation of a replacement fail. |
 | Holder of copy A or B | Also administration, votes of the witness, and replication with the other copy |
 
@@ -166,8 +169,9 @@ Give other machines access to `cluster.sock` only. The sockets of the services i
    The choice needs the three future holders and a majority of all storage hosts.
    Each vote is signed.
 4. The other instances accept the result only with valid signatures of the three holders and of
-   a majority. A report without them changes nothing, and `reason` names its sender.
-   If one holder was replaced since, its former signature counts only in the report of another holder.
+   a majority of the storage hosts in their own list, not only of those that the result names.
+   A report without them changes nothing, and `reason` names its sender.
+   The signature of a replaced holder counts only if the list contains its identity as `former`.
 5. Each holder creates its directory with the identities of all three. A
    voter refuses messages from any other group.
 
@@ -191,6 +195,11 @@ pulsarfs standby check /srv/pulsarfs/standby
 pulsarfs cluster /srv/pulsarfs/cluster.sock
 ```
 
+Each reserve can register one disk. To prepare another one, first run `pulsarfs standby remove`
+for the old disk on the machine of the witness, [as for any standby](ha-recovery.md#monitor-or-retire-a-standby).
+Do the same once for reserves that an earlier version registered through an instance,
+then prepare them again.
+
 Omit the rate for an empty standby. The service runs separately from
 the instance. Repeat preparation after restart or supervise
 [`standby run`](ha-recovery.md#keep-a-standby-for-either-copy).
@@ -205,7 +214,7 @@ its instance. Keep the reserve's original directory. Enroll the failed
 slot in a fresh directory on this machine on the same filesystem.
 In place of `pulsarfs prepare`, rename only the stopped `standby`
 subdirectory to `data` inside the new instance directory. Put the new
-identity into the host list, as below. Use the saved
+identity and the `former` one into the host list, as below. Use the saved
 disk ID for `new_disk`. Update the private routes and host list paths
 for this instance. Its supervisor starts the reserve and waits for
 authorization. Never transfer an instance identity or an active ballot.
@@ -227,8 +236,9 @@ the witness must be online. The example replaces copy `a` on `m1`.
    pulsarfs prepare /srv/pulsarfs/data prod a
    ```
 
-3. Add `id=` with the new identity to the line of `m1` in the host list, on all machines. The
-   former identity can then no longer use the name or the role. Start the instance.
+3. Add `id=` with the new identity and `former=` with the lost one to the line of `m1` in the host list,
+   on all machines. While `m1` is offline, `pulsarfs cluster` on another machine shows the lost identity as `id`.
+   It can then no longer use the name or the role. Start the instance.
 4. Authorize the disk on the machine with the primary, here copy `b`:
 
    ```sh

@@ -1957,7 +1957,8 @@ pub fn witness(dir: &Path, pair: &str) -> io::Result<()> {
                 if bytes == crate::replace::PROBE {
                     return send(&stream, &encode(&authority.instance)?);
                 }
-                if bytes == crate::standby::MAGIC {
+                let owned = bytes == crate::standby::OWNED;
+                if owned || bytes == crate::standby::MAGIC {
                     let (pair, disks) = {
                         let state = authority.state.lock().unwrap();
                         (state.ballot.pair.clone(), state.roster.disks)
@@ -1968,6 +1969,7 @@ pub fn witness(dir: &Path, pair: &str) -> io::Result<()> {
                         &authority.dir,
                         &pair,
                         disks,
+                        owned,
                     );
                 }
                 let message = decode(&bytes)?;

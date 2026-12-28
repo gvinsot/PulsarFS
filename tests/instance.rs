@@ -481,9 +481,13 @@ fn an_independent_reserve_follows_the_current_roles_and_replaces_a_disk() {
     s.stop("h4");
     s.stop("h1");
     s.wait("h3", " primary=h2 ");
+    s.wait("h3", "host=h1 online=false");
+    let old = lab::field(&s.line("h3", "h1"), "id").to_string();
     fs::rename(s.path("h1"), s.path("fenced")).unwrap();
     let id = s.ok(&["enroll", "h1", "lab", "h1"]);
-    s.list(&list.replace("h1 ", &format!("h1 id={} ", id.trim())));
+    // The offline reserve had a vote, so the former identity must count.
+    let line = format!("h1 id={} former={old} ", id.trim());
+    s.list(&list.replace("h1 ", &line));
     fs::rename(s.path("h4/standby"), s.path("h1/data")).unwrap();
     s.start("h1");
     s.until("standby inspection", || {

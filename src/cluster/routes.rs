@@ -49,11 +49,20 @@ impl Port {
 
 impl Port {
     /// Votes and records only pass between the holders of the roles. A
-    /// reserve is a host without a role that may store data.
-    pub fn admit(self, caller: Option<Slot>, reserve: bool, slot: Slot) -> Result<Access, String> {
+    /// reserve is the name of a host without a role that may store data.
+    pub fn admit(
+        self,
+        caller: Option<Slot>,
+        reserve: Option<String>,
+        slot: Slot,
+    ) -> Result<Access, String> {
         let copy = matches!(caller, Some(Slot::A | Slot::B));
+        match (self, reserve.filter(|_| caller.is_none())) {
+            (Port::Peer, Some(_)) => return Ok(Access::Preload),
+            (Port::Witness, Some(name)) => return Ok(Access::Register(name)),
+            _ => (),
+        }
         match self {
-            Port::Peer | Port::Witness if caller.is_none() && reserve => Ok(Access::Standby),
             Port::Peer if !copy || caller == Some(slot) => {
                 Err("only the other copy may replicate".into())
             }
@@ -65,13 +74,15 @@ impl Port {
 }
 
 /// What another machine may send to a local service.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Access {
     Full,
     /// Everything that a mount or a driver needs.
     Files,
-    /// Only one command to prepare a reserve on each connection.
-    Standby,
+    /// One request of a reserve for confirmed contents.
+    Preload,
+    /// One command of this reserve about its own disk.
+    Register(String),
 }
 
 /// Where a local socket leads.
@@ -121,14 +132,20 @@ fn restrict(client: &UnixStream, server: &UnixStream) -> io::Result<()> {
 }
 
 /// A reserve never sends a ballot or a record.
-fn prepare(client: &UnixStream, server: &UnixStream) -> io::Result<()> {
+fn prepare(
+    client: &UnixStream,
+    server: &UnixStream,
+    kind: &[u8],
+    check: impl FnOnce(&[u8]) -> io::Result<Vec<u8>> + Send,
+) -> io::Result<()> {
     join(client, server, || {
         let magic = receive(client)?;
         let command = receive(client)?;
-        if magic != crate::standby::MAGIC || !crate::standby::harmless(&command) {
+        if magic != crate::standby::MAGIC {
             return Err(invalid("a reserve can only prepare its own copy"));
         }
-        send(server, &magic)?;
+        let command = check(&command)?;
+        send(server, kind)?;
         send(server, &command)?;
         // Wait for the end. Nothing else may follow.
         receive(client).map(|_| ())
@@ -139,7 +156,15 @@ pub fn relay(client: &UnixStream, server: &UnixStream, access: Access) -> io::Re
     match access {
         Access::Full => splice(client, server),
         Access::Files => restrict(client, server),
-        Access::Standby => prepare(client, server),
+        Access::Preload => prepare(
+            client,
+            server,
+            crate::standby::MAGIC,
+            crate::standby::preload,
+        ),
+        Access::Register(owner) => prepare(client, server, crate::standby::OWNED, |frame| {
+            crate::standby::own(frame, owner)
+        }),
     }
 }
 

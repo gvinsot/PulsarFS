@@ -205,3 +205,20 @@ fn existing_client_discovers_the_replacement_through_the_witness() {
     client.call(Request::Sync).unwrap();
     assert!(matches!(replacement.join().unwrap(), Some(Request::Sync)));
 }
+
+#[test]
+fn a_session_request_contains_no_other_one() {
+    let inner = || Request::As(1, Box::new(Request::Discover));
+    // The next request on the same thread is not affected.
+    for _ in 0..2 {
+        let nested = encode(&Request::As(2, Box::new(inner()))).unwrap();
+        assert!(decode::<Request>(&nested).is_err());
+        let valid = encode(&inner()).unwrap();
+        assert!(decode::<Request>(&valid).is_ok());
+    }
+    // This many levels would overflow the stack.
+    let mut deep = encode(&inner()).unwrap();
+    let head = deep[..2].to_vec();
+    deep = head.repeat(2_000_000);
+    assert!(decode::<Request>(&deep).is_err());
+}

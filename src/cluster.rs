@@ -171,8 +171,21 @@ impl State {
         self.hosts.iter().find(|host| host.name == name)
     }
 
+    /// The report of a host, if it still comes from the authorized identity.
+    /// The list can change after the answer.
     fn online(&self, name: &str) -> Option<&Report> {
-        self.seen.get(name)?.as_ref().ok()
+        let report = self.seen.get(name)?.as_ref().ok()?;
+        (self.authorized(name) == Some(report.id)).then_some(report)
+    }
+
+    /// The report of the machine that rightfully has this role.
+    fn holder(&self, slot: Slot) -> Option<&Report> {
+        let report = self.online(&self.record.charter()?.member(slot).name)?;
+        let who = Member {
+            name: report.name.clone(),
+            id: report.id,
+        };
+        (self.role(&who) == Some(slot)).then_some(report)
     }
 
     fn conflict(&self) -> String {
@@ -196,15 +209,11 @@ impl State {
 
     /// The host that serves clients, if any, and its status.
     fn primary(&self) -> Option<(Slot, &Status)> {
-        let charter = self.record.charter()?;
         [Slot::A, Slot::B]
             .into_iter()
             .filter_map(|slot| {
-                let name = &charter.member(slot).name;
-                let report = self.online(name)?;
-                let status = report.status.as_ref()?;
-                (self.authorized(name) == Some(report.id) && status.role == "primary")
-                    .then_some((slot, status))
+                let status = self.holder(slot)?.status.as_ref()?;
+                (status.role == "primary").then_some((slot, status))
             })
             .max_by_key(|(_, status)| status.term)
     }
@@ -225,14 +234,14 @@ impl State {
         let charter = self.record.charter()?;
         for other in SLOTS.into_iter().filter(|&other| other != slot) {
             let name = &charter.member(other).name;
-            match self.seen.get(name) {
-                None => return Some(format!("waiting for a first answer of host {name}")),
-                Some(Ok(report)) if other < slot && report.machine == machine => {
-                    return Some(format!(
-                        "host {name} with role {other} runs on the same machine"
-                    ));
-                }
-                _ => (),
+            if !self.seen.contains_key(name) {
+                return Some(format!("waiting for a first answer of host {name}"));
+            }
+            // Anybody else on this route must not stop a role.
+            if other < slot && self.holder(other).is_some_and(|r| r.machine == machine) {
+                return Some(format!(
+                    "host {name} with role {other} runs on the same machine"
+                ));
             }
         }
         None
@@ -404,11 +413,12 @@ impl Instance {
                             name: host.clone(),
                             id: report.id,
                         };
-                        instance.note(&mut state, &report, &who);
-                        state.seen.insert(host.clone(), Ok(report));
+                        instance.receive(&mut state, report, &who);
                     }
                     Err(e) if last.is_none_or(|time| time.elapsed() > FRESH) => {
-                        state.seen.insert(host.clone(), Err(e.to_string()));
+                        state
+                            .seen
+                            .insert(host.clone(), Err(format!("offline: {e}")));
                     }
                     Err(_) => (),
                 }
@@ -460,12 +470,32 @@ impl Instance {
         }
     }
 
+    /// Use an answer from the route to a host only if it comes from the
+    /// authorized identity. A former one can still answer there.
+    fn receive(&self, state: &mut State, report: Report, who: &Member) {
+        self.note(state, &report, who);
+        let seen = match state.authorized(&who.name) {
+            Some(id) if id == who.id => Ok(report),
+            Some(id) => Err(format!(
+                "identity {:032x} is not the recorded one ({id:032x})",
+                who.id
+            )),
+            None => Err("its identity could not be stored".into()),
+        };
+        state.seen.insert(who.name.clone(), seen);
+    }
+
     /// Remember the identity and the roles that another host reports.
     fn note(&self, state: &mut State, report: &Report, who: &Member) {
         let State { record, hosts, .. } = state;
         let mut result = record.meet(&self.dir, hosts, who);
+        if authorized(hosts, &record.known, &who.name) != Some(who.id) {
+            // Its report counts for nothing. The view shows the identity.
+            state.conflicts.remove(&who.name);
+            return;
+        }
         if let (Ok(()), Some(certificate)) = (&result, &report.certificate) {
-            result = record.learn(&self.dir, hosts, certificate, Some(who));
+            result = record.learn(&self.dir, hosts, certificate);
         }
         if let Err(e) = result {
             let conflict = format!("host {}: {e}", who.name);
@@ -526,8 +556,11 @@ impl Instance {
         match call {
             Call::Survey => {
                 let state = self.state.lock().unwrap();
-                let report = state.online(&self.name).expect("own report");
-                Ok((Answer::Report(Box::new(report.clone())), None))
+                // Also without an authorization: others show this identity.
+                match state.seen.get(&self.name) {
+                    Some(Ok(report)) => Ok((Answer::Report(Box::new(report.clone())), None)),
+                    _ => Err("no report yet".into()),
+                }
             }
             Call::Vote(proposal) if proposal.from != *caller => {
                 Err("this proposal belongs to another host".into())
@@ -539,12 +572,13 @@ impl Instance {
                 port,
             } => {
                 let state = self.state.lock().unwrap();
-                let reserve = state.host(&caller.name).is_some_and(|host| host.data);
+                let host = state.host(&caller.name);
+                let reserve = host.filter(|host| host.data).map(|host| host.name.clone());
                 let role = state.role(caller);
                 // A lost holder with a new identity is no reserve either.
                 let named = state.record.charter().and_then(|c| c.slot(&caller.name));
                 drop(state);
-                let access = port.admit(role, reserve && named.is_none(), slot)?;
+                let access = port.admit(role, reserve.filter(|_| named.is_none()), slot)?;
                 let stream = self.local(slot, port, generation);
                 let stream = stream.map_err(|e| e.to_string())?;
                 Ok((Answer::Connected, Some((stream, access))))
@@ -668,7 +702,7 @@ impl Founding {
         let result = result.and_then(|certificate| {
             let mut state = instance.state.lock().unwrap();
             let State { record, hosts, .. } = &mut *state;
-            let learned = record.learn(&instance.dir, hosts, &certificate, None);
+            let learned = record.learn(&instance.dir, hosts, &certificate);
             learned.map_err(|e| (e.to_string(), (0, 0)))
         });
         match result {

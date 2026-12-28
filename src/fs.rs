@@ -252,7 +252,7 @@ pub enum Request {
     Discover,
     /// A request of a mount that has a session. Refused with ESTALE after
     /// the session was excluded.
-    As(u128, Box<Request>),
+    As(u128, #[serde(deserialize_with = "single")] Box<Request>),
     /// The complete list of volumes that the containers of a node use. The
     /// serial only orders the reports of one session.
     Report {
@@ -264,6 +264,20 @@ pub enum Request {
     /// Inspect an elected source and condition a replacement on that inspection.
     ReplacementPlan,
     Install(crate::replace::Install),
+}
+
+/// A client could otherwise nest a request in itself until the stack of the
+/// service overflows.
+fn single<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> std::result::Result<Box<Request>, D::Error> {
+    thread_local!(static INSIDE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+    if INSIDE.replace(true) {
+        return Err(serde::de::Error::custom("nested request"));
+    }
+    let request = Request::deserialize(input);
+    INSIDE.set(false);
+    request.map(Box::new)
 }
 
 impl Request {

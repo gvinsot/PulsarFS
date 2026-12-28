@@ -91,7 +91,7 @@ fn every_refusal_has_a_reason() {
     let hosts = parse(&LIST.replace("domain=r3", "domain=r3 dir=/mnt/disk")).unwrap();
     let known = Known::from([("h1".into(), 7)]);
     let mut seen = all(&hosts);
-    seen.insert("h2".into(), Err("no route".into()));
+    seen.insert("h2".into(), Err("offline: no route".into()));
     let reason = assign(&hosts, &seen, &known).unwrap_err();
     for part in [
         "h1: identity",
@@ -246,7 +246,7 @@ fn concurrent_proposals_have_one_result() {
                     if next(4) == 0 {
                         let mut record = lab.records[from].borrow_mut();
                         record
-                            .learn(lab.dirs[from].path(), &lab.hosts, &proof, None)
+                            .learn(lab.dirs[from].path(), &lab.hosts, &proof)
                             .unwrap();
                     }
                 }
@@ -348,7 +348,7 @@ fn only_a_proven_charter_is_believed() {
     hosts.extend(parse("w9").unwrap());
     let mut guest = Record::create(dir.path(), "lab", "w9").unwrap();
     let mut learn = |hosts: &[Host], proof: &Certificate| {
-        let result = guest.learn(dir.path(), hosts, proof, None);
+        let result = guest.learn(dir.path(), hosts, proof);
         assert_eq!(result.is_ok(), guest.charter().is_some());
         result.map_err(|e| e.to_string())
     };
@@ -416,7 +416,7 @@ fn a_replaced_machine_does_not_hide_the_roles() {
     // The operator authorizes the new directory of this host. The two other
     // signatures are still a majority.
     hosts[0].id = Some(fresh.id());
-    fresh.learn(dir.path(), &hosts, &proof, None).unwrap();
+    fresh.learn(dir.path(), &hosts, &proof).unwrap();
 
     // Another result can only mean that the same names formed two clusters.
     let other = Lab::new(3);
@@ -425,38 +425,99 @@ fn a_replaced_machine_does_not_hide_the_roles() {
         host.id = Some(other.member(i).id);
     }
     let proof = other.attempt(0, other.charter([1, 0, 2]), (0, 0), || (true, true));
-    let result = fresh.learn(dir.path(), &hosts, &proof.unwrap(), None);
+    let result = fresh.learn(dir.path(), &hosts, &proof.unwrap());
     assert!(result.unwrap_err().to_string().contains("other roles"));
 }
 
 #[test]
-fn a_holder_vouches_for_one_former_identity() {
+fn only_the_operator_declares_former_identities_and_later_hosts() {
     // Three of four hosts are a majority, and the fourth one is offline.
     let lab = Lab::new(4);
     let proof = lab.attempt(0, lab.charter([0, 1, 2]), (0, 0), || (true, true));
     let proof = proof.unwrap();
+    let old = lab.member(0).id;
     let dir = directory();
     let mut fresh = Record::create(dir.path(), "lab", "h0").unwrap();
     for i in [1, 2] {
         let who = lab.member(i);
         fresh.meet(dir.path(), &lab.hosts, &who).unwrap();
     }
-    let stranger = Member {
-        name: "h1".into(),
-        id: 5,
+    let mut learn = |hosts: &[Host]| {
+        let result = fresh.learn(dir.path(), hosts, &proof);
+        result.map_err(|e| e.to_string())
     };
-    for source in [None, Some(&lab.member(3)), Some(&stranger)] {
-        let result = fresh.learn(dir.path(), &lab.hosts, &proof, source);
-        let reason = result.unwrap_err().to_string();
-        assert!(reason.contains("only 2 of 3"), "{reason}");
+    let reason = learn(&lab.hosts).unwrap_err();
+    assert!(reason.contains("only 2 of 3"), "{reason}");
+    let mut hosts = lab.hosts.clone();
+    hosts[0].former = vec![5, old];
+    // Two hosts more than voted: three of six are no majority.
+    let later = parse("h4 roles=data\nh5 roles=data").unwrap();
+    hosts.extend(later);
+    let reason = learn(&hosts).unwrap_err();
+    assert!(reason.contains("only 3 of 4"), "{reason}");
+    for host in &mut hosts[4..] {
+        host.added = true;
     }
-    let mut two = lab.hosts.clone();
-    two[2].id = Some(9);
-    let holder = lab.member(1);
-    let result = fresh.learn(dir.path(), &two, &proof, Some(&holder));
-    assert!(result.unwrap_err().to_string().contains("only 1 of 3"));
-    let result = fresh.learn(dir.path(), &lab.hosts, &proof, Some(&holder));
-    result.unwrap();
+    assert_eq!(electorate(&hosts), ["h0", "h1", "h2", "h3"]);
+    learn(&hosts).unwrap();
+
+    // The former identity itself gets no access.
+    assert_ne!(authorized(&hosts, &fresh.known, "h0"), Some(old));
+}
+
+#[test]
+fn a_few_hosts_cannot_name_themselves_as_all_voters() {
+    let lab = Lab::new(7);
+    // The three last hosts follow the protocol among themselves.
+    let own: Vec<_> = lab.hosts[4..].to_vec();
+    let forge = |hosts: &[Host], records: &[(usize, &Record)], charter: Charter| {
+        let voter = records[0].1;
+        let ballot = voter.next_ballot((0, 0)).unwrap();
+        propose(voter, hosts, ballot, charter, |host, proposal| {
+            let (_, record) = records
+                .iter()
+                .find(|(i, _)| lab.hosts[*i].name == host)
+                .unwrap();
+            let dir = directory();
+            let mut record = (*record).clone();
+            Ok(record.vote(dir.path(), hosts, proposal))
+        })
+        .unwrap()
+    };
+    let records: Vec<Record> = (4..7).map(|i| lab.records[i].borrow().clone()).collect();
+    let mut parts: Vec<_> = records
+        .iter()
+        .enumerate()
+        .map(|(i, r)| (i + 4, r))
+        .collect();
+    let refused = |proof: &Certificate, list: &[Host], text: &str| {
+        let mut honest = lab.records[0].borrow().clone();
+        let result = honest.learn(lab.dirs[0].path(), list, proof);
+        let reason = result.unwrap_err().to_string();
+        assert!(reason.contains(text), "{reason}");
+        assert!(honest.charter().is_none());
+    };
+    refused(
+        &forge(&own, &parts, lab.charter([4, 5, 6])),
+        &lab.hosts,
+        "only 3 of 4",
+    );
+
+    // An invented former identity of a fourth host does not help either.
+    let dir = directory();
+    let fake = Record::create(dir.path(), "lab", "h3").unwrap();
+    let mut hosts = lab.hosts[3..].to_vec();
+    for (host, i) in hosts.iter_mut().zip(3..) {
+        host.id = Some(lab.member(i).id);
+    }
+    // The real host was replaced, so its own signature is not necessary.
+    let mut list = lab.hosts.clone();
+    list[3].id = hosts[0].id;
+    hosts[0].id = Some(fake.id());
+    let mut charter = lab.charter([3, 4, 5]);
+    charter.members[0].id = fake.id();
+    parts.insert(0, (3, &fake));
+    refused(&forge(&hosts, &parts, charter), &list, "only 3 of 4");
 }
 
 /// Three holders and a client, without the services of their roles.
@@ -513,7 +574,7 @@ impl Machines {
         let proof = proof.unwrap();
         for instance in &machines.all {
             let mut state = instance.state.lock().unwrap();
-            let learned = state.record.learn(&instance.dir, &hosts, &proof, None);
+            let learned = state.record.learn(&instance.dir, &hosts, &proof);
             learned.unwrap();
         }
         for (i, slot) in SLOTS.into_iter().enumerate() {
@@ -570,23 +631,34 @@ fn only_the_copies_reach_votes_and_replication() {
         m.connect(from, Slot::C, Port::Witness).unwrap();
     }
 
-    // A reserve only prepares its copy. The tags are Info, Poll and Remove.
+    // A reserve only prepares its copy. The tags are Info for a copy, and
+    // Register, Poll, List and Remove for the witness.
     let magic = crate::standby::MAGIC;
+    let owned = crate::standby::OWNED;
     let command = |body: &[u8]| {
         let mut frame = encode(&("version", "lab")).unwrap();
         frame.extend(body);
         frame
     };
-    let ports = [(Slot::A, Port::Peer), (Slot::C, Port::Witness)];
-    for (slot, port) in ports {
+    let mut named = encode(&"h3").unwrap();
+    named.extend([1, 7, 8, 0]);
+    let ports = [
+        (Slot::A, Port::Peer, command(&[0]), magic, command(&[0])),
+        (
+            Slot::C,
+            Port::Witness,
+            command(&[1, 7, 8, 0]),
+            owned,
+            command(&named),
+        ),
+    ];
+    for (slot, port, sent, kind, received) in ports {
         let stream = m.connect(3, slot, port).unwrap();
-        let info = command(&[0]);
-        let poll = command(&[1, 7, 8, 0]);
-        let allowed = if port == Port::Peer { info } else { poll };
-        for frame in [magic, &allowed] {
+        for frame in [magic, &sent] {
             send(&stream, frame).unwrap();
         }
-        for frame in [magic, &allowed] {
+        // The witness learns the authenticated name of the reserve.
+        for frame in [kind, &received] {
             assert_eq!(receive(&stream).unwrap(), frame);
         }
         // One command, then nothing that a voter could understand.
@@ -594,7 +666,8 @@ fn only_the_copies_reach_votes_and_replication() {
         assert!(receive(&stream).is_err());
         for frames in [
             [magic, &command(&[3, 7])],
-            [b"vote".as_slice(), &allowed],
+            [b"vote".as_slice(), &sent],
+            [owned, &received],
             [magic, b"vote"],
         ] {
             let stream = m.connect(3, slot, port).unwrap();
@@ -706,4 +779,55 @@ fn a_name_without_its_key_opens_nothing() {
     holder.note(&mut state, &report, &who);
     assert_eq!(state.record.known["h0"], known["h0"]);
     assert_eq!(state.record.charter().cloned(), before);
+}
+
+#[test]
+fn a_former_holder_on_the_route_stops_no_role() {
+    let m = Machines::new();
+    let b = &m.all[1];
+    let mut state = b.state.lock().unwrap();
+    let mut answer = report("h0", &state.hosts);
+    answer.machine = "same".into();
+    let real = m.all[0].own();
+    let old = Member {
+        name: "h0".into(),
+        id: 5,
+    };
+
+    let witness = report("h2", &state.hosts);
+    state.seen.insert("h2".into(), Ok(witness));
+    answer.id = old.id;
+    b.receive(&mut state, answer.clone(), &old);
+    assert!(state.online("h0").is_none());
+    assert_eq!(state.blocked(Slot::B, "same"), None);
+    let reason = state.seen["h0"].as_ref().unwrap_err();
+    assert!(reason.contains("is not the recorded one"), "{reason}");
+
+    // The real holder on this machine does have priority.
+    answer.id = real.id;
+    b.receive(&mut state, answer, &real);
+    let reason = state.blocked(Slot::B, "same").unwrap();
+    assert!(reason.contains("same machine"), "{reason}");
+    // Its last report counts no longer when the operator replaces it.
+    let index = state.hosts.iter().position(|h| h.name == "h0").unwrap();
+    state.hosts[index].id = Some(9);
+    assert!(state.online("h0").is_none());
+    assert_eq!(state.blocked(Slot::B, "same"), None);
+}
+
+#[test]
+fn a_machine_with_an_unauthorized_identity_still_reports_itself() {
+    let m = Machines::new();
+    let own = &m.all[3];
+    for change in [Some(9), None] {
+        let mut state = own.state.lock().unwrap();
+        match change {
+            Some(_) => state.hosts.iter_mut().for_each(|host| host.id = change),
+            None => state.hosts.clear(),
+        }
+        assert!(state.online("h3").is_none());
+        drop(state);
+        let answer = own.handle(&m.all[1].own(), Call::Survey);
+        assert!(matches!(answer, Ok((Answer::Report(_), None))));
+    }
 }

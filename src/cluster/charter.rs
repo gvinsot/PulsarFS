@@ -105,26 +105,21 @@ impl Certificate {
         &self.choice.charter
     }
 
-    /// Count only hosts that this list authorizes for storage, under the
-    /// identities that this instance knows itself. A holder that reports its
-    /// own charter has checked it before. Then the former identity of one
-    /// replaced holder counts as well, because other hosts can be offline.
-    fn verify(
-        &self,
-        voter: &Record,
-        hosts: &[Host],
-        source: Option<&Member>,
-    ) -> Result<(), String> {
+    /// The list of this host decides who has a vote, never the certificate:
+    /// a few storage hosts could otherwise name themselves as all voters.
+    /// Only identities that this instance knows itself count, or that the
+    /// operator declared as former ones.
+    fn verify(&self, voter: &Record, hosts: &[Host]) -> Result<(), String> {
         let known = &voter.known;
         let Choice {
-            electorate,
+            electorate: signed,
             charter,
             ..
         } = &self.choice;
         if self.choice.cluster != voter.cluster || charter.generation != 1 {
             return Err("the roles belong to another cluster".into());
         }
-        if !electorate.is_sorted_by(|a, b| a < b) {
+        if !signed.is_sorted_by(|a, b| a < b) {
             return Err("invalid list of voters".into());
         }
         charter.check(hosts)?;
@@ -132,45 +127,41 @@ impl Certificate {
         for (name, seal) in &self.seals {
             let id = seal.signer(ACCEPT, &self.choice);
             let id = id.map_err(|e| format!("host {name}: {e}"))?;
-            if !electorate.contains(name) || signers.insert(name.clone(), id).is_some() {
+            if !signed.contains(name) || signers.insert(name.clone(), id).is_some() {
                 return Err(format!("host {name} has no vote"));
             }
         }
-        let mut former = 0;
+        let host = |name: &str| hosts.iter().find(|host| host.name == name);
+        let trusted = |name: &str, id: u128| {
+            authorized(hosts, known, name) == Some(id)
+                || host(name).is_some_and(|host| host.former.contains(&id))
+        };
         for member in &charter.members {
             if signers.get(&member.name) != Some(&member.id) {
                 return Err(format!("host {} did not accept its role", member.name));
             }
-            // This machine may have been replaced since. The others must then
-            // form the majority.
-            let host = hosts.iter().find(|host| host.name == member.name);
-            let replaced = host
+            // This machine may have been replaced since. Without the former
+            // identity, the others must form the majority.
+            let replaced = host(&member.name)
                 .and_then(|host| host.id)
                 .is_some_and(|id| id != member.id);
             let own = member.name == voter.name;
-            if authorized(hosts, known, &member.name) == Some(member.id) {
-                continue;
-            }
-            if !replaced && !own {
+            if !replaced && !own && !trusted(&member.name, member.id) {
                 return Err(format!("the identity of host {} is not known", member.name));
             }
-            former += 1;
         }
-        let trusted = signers.iter().filter(|(name, id)| {
-            hosts
-                .iter()
-                .any(|host| host.name == **name && host.stores())
-                && authorized(hosts, known, name) == Some(**id)
-        });
-        let vouched = source.is_some_and(|source| {
-            charter.members.contains(source)
-                && authorized(hosts, known, &source.name) == Some(source.id)
-        });
-        let count = trusted.count() + usize::from(vouched && former == 1);
-        let majority = electorate.len() / 2 + 1;
+        let voters = electorate(hosts);
+        let count = signers
+            .iter()
+            .filter(|(name, id)| voters.contains(name) && trusted(name, **id))
+            .count();
+        // The list may have changed since. The votes must be a majority of
+        // the voters then and of those that this list still names.
+        let majority = signed.len().max(voters.len()) / 2 + 1;
         if count < majority {
             return Err(format!(
-                "only {count} of {majority} necessary signatures are from known hosts"
+                "only {count} of {majority} necessary signatures are from known voters. If the list \
+                 changed since, it needs former=ID for replaced hosts and added=yes for later ones"
             ));
         }
         Ok(())
@@ -286,19 +277,12 @@ impl Record {
         Ok(())
     }
 
-    /// Take over the choice of the cluster, if its signatures prove it. The
-    /// source is the authenticated host that reported it.
-    pub fn learn(
-        &mut self,
-        dir: &Path,
-        hosts: &[Host],
-        new: &Certificate,
-        source: Option<&Member>,
-    ) -> io::Result<()> {
+    /// Take over the choice of the cluster, if its signatures prove it.
+    pub fn learn(&mut self, dir: &Path, hosts: &[Host], new: &Certificate) -> io::Result<()> {
         if self.charter() == Some(new.charter()) {
             return Ok(());
         }
-        new.verify(self, hosts, source)
+        new.verify(self, hosts)
             .map_err(|e| invalid(format!("its roles are not proven: {e}")))?;
         if self.certificate.is_some() {
             return Err(invalid(
@@ -373,6 +357,9 @@ impl Record {
             return Err("another attempt has started".into());
         }
         value.check(hosts)?;
+        if let Some(member) = value.members.iter().find(|m| !names.contains(&m.name)) {
+            return Err(format!("host {} came after the first roles", member.name));
+        }
         value.members.iter().try_for_each(check)?;
         if let Some((last, old)) = &self.accepted
             && *last == ballot
@@ -413,7 +400,7 @@ pub fn propose(
     let mut note = |host: &str, reason: &str| reasons += &format!("; {host}: {reason}");
     let proven = |certificate: &Certificate| {
         certificate
-            .verify(voter, hosts, None)
+            .verify(voter, hosts)
             .map_err(|e| format!("its roles are not proven: {e}"))
     };
     let mut proposal = Proposal {

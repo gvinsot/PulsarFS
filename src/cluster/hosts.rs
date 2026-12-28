@@ -11,7 +11,8 @@ use std::io;
 use std::path::PathBuf;
 
 /// One line of the list:
-/// `NAME [domain=NAME] [roles=data,witness] [dir=PATH] [free=SIZE] [id=ID]`.
+/// `NAME [domain=NAME] [roles=data,witness] [dir=PATH] [free=SIZE] [id=ID]
+/// [former=ID,ID] [added=yes]`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Host {
     pub name: String,
@@ -26,6 +27,11 @@ pub struct Host {
     /// By default, the first identity that a machine shows is trusted. A new
     /// value lets another directory take the place of a lost one.
     pub id: Option<u128>,
+    /// Identities of lost directories. They prove earlier votes, and open
+    /// nothing.
+    pub former: Vec<u128>,
+    /// This host came after the choice of the first roles. It had no vote.
+    pub added: bool,
 }
 
 impl Host {
@@ -38,6 +44,8 @@ impl Host {
             dir: None,
             free: 0,
             id: None,
+            former: Vec::new(),
+            added: false,
         }
     }
 
@@ -95,6 +103,13 @@ pub fn parse(text: &str) -> io::Result<Vec<Host>> {
                     Some(("id", id)) => {
                         host.id = Some(u128::from_str_radix(id, 16).map_err(invalid)?);
                     }
+                    Some(("former", ids)) => {
+                        for id in ids.split(',') {
+                            let id = u128::from_str_radix(id, 16).map_err(invalid)?;
+                            host.former.push(id);
+                        }
+                    }
+                    Some(("added", "yes")) => host.added = true,
                     _ => return Err(invalid(format!("unexpected {word:?}"))),
                 }
             }
@@ -106,11 +121,11 @@ pub fn parse(text: &str) -> io::Result<Vec<Host>> {
 }
 
 /// The machines whose majority chooses the first roles. Clients come and go,
-/// so they do not count.
+/// so they do not count. Neither do reserves that the operator added later.
 pub fn electorate(hosts: &[Host]) -> Vec<String> {
     let mut names: Vec<_> = hosts
         .iter()
-        .filter(|host| host.stores())
+        .filter(|host| host.stores() && !host.added)
         .map(|host| host.name.clone())
         .collect();
     names.sort();
@@ -138,7 +153,8 @@ pub struct Report {
     pub problem: String,
 }
 
-/// A machine as another one sees it.
+/// A machine as another one sees it: the report of its authorized identity, or
+/// why there is none.
 pub type Seen = Result<Report, String>;
 pub type Known = BTreeMap<String, u128>;
 
@@ -152,7 +168,7 @@ pub fn refusal(host: &Host, seen: Option<&Seen>, known: &Known, slot: Slot) -> O
     }
     let report = match seen {
         None => return Some("no answer yet".into()),
-        Some(Err(e)) => return Some(format!("offline: {e}")),
+        Some(Err(e)) => return Some(e.clone()),
         Some(Ok(report)) => report,
     };
     if let Some(expected) = authorized(std::slice::from_ref(host), known, &host.name)
@@ -197,6 +213,7 @@ pub fn assign(
         hosts
             .iter()
             .enumerate()
+            .filter(|(_, host)| names.contains(&host.name))
             .filter(|(_, host)| refusal(host, seen.get(&host.name), known, slot).is_none())
             .filter_map(|(i, host)| Some((i, host, seen.get(&host.name)?.as_ref().ok()?)))
             .collect()
