@@ -11,8 +11,9 @@ The instances choose the first three machines together and store the result. Aft
 [the usual votes](high-availability.md) decide which copy is the primary. Docker managers,
 their number and their leader have no influence on the roles.
 
-The initial charter stays in place. An operator can [prepare a reserve](#prepare-a-reserve)
-and authorize its disk for either copy after a loss.
+With `recovery=automatic` in the list, the roles
+[move to a reserve](pool.md) after a loss or on request. Otherwise the initial charter stays in place. An
+operator can then [prepare a reserve](#prepare-a-reserve) and authorize its disk for either copy after a loss.
 
 Version 1.0.5 created identities without a key. This version refuses them, and there is no conversion:
 create new instance directories.
@@ -46,7 +47,8 @@ Two instances on the same running kernel count as one machine, also in container
 
 **Before the first start, give all machines the same list.** A majority of the hosts with
 `roles` must agree on the first roles. After that, you can add hosts at any time. Mark new ones that have `roles` with `added=yes`:
-without it, they count as voters that did not agree, and new instances can refuse the roles. The instances
+without it, they count as voters that did not agree, and new instances can refuse the roles. With [automatic
+recovery](pool.md), `former` and `added` are not necessary. The instances
 read the file again when it changes, so replace it with an atomic rename. Removing a
 host that has a role does not stop it, but `pulsarfs cluster` shows a warning.
 
@@ -65,6 +67,9 @@ Each machine needs a route to all the others. Each route must really lead to the
 named machine, because the first identity comes from there. To exclude this
 risk, run `pulsarfs enroll DIR CLUSTER HOST` on each machine first and put the printed identities into the list.
 A machine that cannot reach all the others also needs these identities, and so do the others for this machine.
+
+With [automatic recovery](pool.md), each instance also writes the file `pool` for `mount --pool`,
+and keeps the data of its roles in `member`.
 
 Each instance creates these sockets in `DIR`. Their paths stay valid
 when another copy becomes primary.
@@ -130,7 +135,7 @@ host=w1 online=true role=client service=- copy=none seq=- domain=w1 data=no witn
 
 | Field of a host | Values |
 | --- | --- |
-| `role` | `a`, `b`, `witness`, `reserve` (authorized, but without a role), `client` or `unlisted` |
+| `role` | `a`, `b`, `witness`, `reserve` (authorized, but without a role), `evacuated`, `client` or `unlisted` |
 | `service` | What runs now: `primary`, `replica`, `candidate`, `witness`, `starting` or `-` |
 | `copy` | `current`, `behind`, `new`, `rebuilding`, `damaged`, `unused` (without a role), `none` or `unknown` |
 | `data`, `witness` | `yes`, `no` (not authorized) or `blocked` (authorized, but see `reason`) |
@@ -154,11 +159,18 @@ connection to one machine. A name in the list is not sufficient without its key.
 | Client, reserve or witness | All files, sessions and status. `degraded`, `replace`, `compact`, `fence` and the preparation of a replacement fail. |
 | Holder of copy A or B | Also administration, votes of the witness, and replication with the other copy |
 
+With [automatic recovery](pool.md), every host listed with `data` has the rights of a holder, because it can become
+one at any time. All others have the rights of a client. A new machine also accepts the
+first roles if a majority of the storage hosts reports them, since the first holders may be gone.
+
 This limits the damage of a compromised client, but it still controls all files. The
 holders of the roles must be trustworthy: the votes protect against failures, not against a
 holder that lies. SSH must protect the connections, because only the calls that open them are signed.
 Give other machines access to `cluster.sock` only. The sockets of the services in `data` and
 `witness` do not check identities.
+
+With automatic recovery, the first line contains `recovery=automatic` and `generation=0`, and a reserve
+has `service=reserve`. After a loss, it can take up to eight seconds until the lost host is shown as offline.
 
 ## How the first roles are chosen
 
@@ -184,6 +196,9 @@ A host starts a role only if its name and identity match. If somebody moves a di
 roles are on one machine, only the first role in the order A, B, witness runs.
 
 ## Prepare a reserve
+
+This section and the next one apply without `recovery=automatic`. With it, use
+[`preload`](pool.md#start-a-cluster), and let the primary replace lost machines.
 
 On a running instance with `role=reserve data=yes` in a different
 failure domain and on a different machine from all three active roles,

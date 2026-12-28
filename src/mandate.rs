@@ -26,7 +26,17 @@
 //! the operator authorizes it, and the primary has rebuilt and verified it.
 //! The witness records a replacement first, which excludes the old disk even if
 //! it still runs. Only a pair whose three voters are all new starts by itself.
+//!
+//! In a pool of hosts, the seats of the three voters can move to other hosts.
+//! `pool` and `mandate::seats` explain how. The rules above stay the same, but
+//! the composition decides who is trusted and whose vote counts.
+mod seats;
+
+pub use seats::{Offer, Pooled};
+pub(crate) use seats::{first, found};
+
 use crate::journal::{Head, MANDATE, Volume, is_blank};
+use crate::pool::{ARBITER, Config};
 use crate::rpc::{configure, decode, encode, invalid, receive, send};
 use crate::service::bind;
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
@@ -39,6 +49,7 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime};
@@ -86,11 +97,11 @@ impl FromStr for Id {
 }
 
 impl Id {
-    pub(crate) fn slot(self) -> usize {
+    pub fn slot(self) -> usize {
         self as usize
     }
 
-    pub(crate) fn other(self) -> Self {
+    pub fn other(self) -> Self {
         match self {
             Id::A => Id::B,
             Id::B => Id::A,
@@ -126,6 +137,16 @@ pub struct Copy {
 pub enum Voter {
     Peer,
     Witness,
+}
+
+impl Voter {
+    /// The seat of this voter, seen from the given copy.
+    fn slot(self, own: Id) -> usize {
+        match self {
+            Voter::Peer => own.other().slot(),
+            Voter::Witness => ARBITER,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -278,6 +299,10 @@ pub enum Action {
     Replicate(Head),
     /// A client RPC follows in a separate frame on this connection.
     Forward,
+    /// State of the pair for a new arbiter, which has no vote yet.
+    Seed(Head),
+    /// Put aside a copy without a seat, whose history cannot be used.
+    Archive,
     /// Inspect a replacement outside the primary's request queue.
     Inspect(u128),
     /// Consume a reservation on this witness, then fence the old disk.
@@ -306,6 +331,8 @@ pub struct Message {
     pub disks: Disks,
     /// The sender has no vote yet.
     pub new: bool,
+    /// Only in a pool.
+    pub config: Option<Config>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -318,8 +345,10 @@ pub struct Answer {
     pub report: Option<Report>,
     /// End of the voter's own journal. Absent on a witness or a damaged copy.
     pub head: Option<Head>,
-    /// Only from a copy, also if it does not trust the sender.
+    /// From a copy or in a pool, also if it does not trust the sender.
     pub copy: Option<Copy>,
+    /// Only in a pool.
+    pub offer: Option<Offer>,
 }
 
 impl Answer {
@@ -346,14 +375,19 @@ pub struct Membership {
     hosts: [String; 3],
 }
 
-type Stored = (Ballot, Option<Membership>, Roster);
+type Stored = (Ballot, Option<Membership>, Roster, Option<Pooled>);
 
 fn ballot(dir: &Path) -> io::Result<Option<Stored>> {
-    // Older directories contain only the first one or two values. Strict
-    // decoding rejects trailing bytes, so a damaged extension cannot look
-    // like an old vote.
-    if let Ok(value) = load(dir, MANDATE) {
-        return Ok(value);
+    // Older directories contain only the first one, two or three values.
+    // Strict decoding rejects trailing bytes, so a damaged extension cannot
+    // look like an old vote.
+    if let Ok(value) = load::<(Ballot, Option<Membership>, Roster, Pooled)>(dir, MANDATE) {
+        return Ok(
+            value.map(|(vote, members, roster, pooled)| (vote, members, roster, Some(pooled)))
+        );
+    }
+    if let Ok(value) = load::<(Ballot, Option<Membership>, Roster)>(dir, MANDATE) {
+        return Ok(value.map(|(vote, members, roster)| (vote, members, roster, None)));
     }
     let (vote, members) = match load::<(Ballot, Option<Membership>)>(dir, MANDATE) {
         Ok(Some(value)) => value,
@@ -364,14 +398,29 @@ fn ballot(dir: &Path) -> io::Result<Option<Stored>> {
     };
     // These directories already hold a vote, so they are not new.
     let roster = Roster::create(vote.member, false)?;
-    Ok(Some((vote, members, roster)))
+    Ok(Some((vote, members, roster, None)))
+}
+
+/// Only a pool stores the last value.
+fn store_ballot(
+    dir: &Path,
+    ballot: &Ballot,
+    membership: &Option<Membership>,
+    roster: &Roster,
+    pooled: Option<&Pooled>,
+) -> io::Result<()> {
+    match pooled {
+        Some(pooled) => store(dir, MANDATE, &(ballot, membership, roster, pooled)),
+        None => store(dir, MANDATE, &(ballot, membership, roster)),
+    }
 }
 
 /// A preloaded directory must never bootstrap as an existing voter, even
 /// after a crash between installing its checkpoint and starting the service.
 pub(crate) fn reserve(dir: &Path, pair: &str, name: Id, disk: u128) -> io::Result<()> {
-    if let Some((vote, _, roster)) = ballot(dir)? {
-        if vote.pair != pair
+    if let Some((vote, _, roster, pooled)) = ballot(dir)? {
+        if pooled.is_some()
+            || vote.pair != pair
             || vote.member != Some(name)
             || roster.disks[name.slot()] != Some(disk)
             || !roster.new
@@ -443,8 +492,8 @@ pub fn install(
     };
     let members = Some(Membership { generation, hosts });
     match ballot(dir)? {
-        Some((vote, old, _)) => {
-            if vote.pair != pair || vote.member != member || old != members {
+        Some((vote, old, _, pooled)) => {
+            if pooled.is_some() || vote.pair != pair || vote.member != member || old != members {
                 return Err(invalid("this directory belongs to another placement"));
             }
         }
@@ -469,7 +518,13 @@ pub fn install(
 /// Each generation owns a disjoint range of terms, including for HA clients.
 pub fn reconfigure(dir: &Path, pair: &str, generation: u32, hosts: [String; 3]) -> io::Result<()> {
     let lock = lock_directory(dir)?;
-    let (mut vote, old, roster) = ballot(dir)?.ok_or_else(|| invalid("no existing mandate"))?;
+    let (mut vote, old, roster, pooled) =
+        ballot(dir)?.ok_or_else(|| invalid("no existing mandate"))?;
+    if pooled.is_some() {
+        return Err(invalid(
+            "this voter belongs to a pool, use `pulsarfs evacuate`",
+        ));
+    }
     if vote.pair != pair || vote.member.is_some() != dir.join("format").try_exists()? {
         return Err(invalid("wrong storage pair or voter directory"));
     }
@@ -484,7 +539,7 @@ pub fn reconfigure(dir: &Path, pair: &str, generation: u32, hosts: [String; 3]) 
     }
     vote.term = floor;
     vote.primary = None;
-    store(dir, MANDATE, &(vote, Some(members), roster))
+    store_ballot(dir, &vote, &Some(members), &roster, None)
 }
 
 /// The durable vote.
@@ -534,6 +589,10 @@ struct Lead {
     witness: Option<Duration>,
     // A copy that is being rebuilt answers, but its vote does not count.
     peer_votes: bool,
+    // The same for a new arbiter in a pool.
+    witness_votes: bool,
+    // The only voter of a pool that is being formed.
+    solo: bool,
     // Set after the last step of the promotion.
     serving: bool,
 }
@@ -545,6 +604,13 @@ struct State {
     ballot: Ballot,
     membership: Option<Membership>,
     roster: Roster,
+    // Only in a pool: the composition, and which other seats have stored it.
+    pooled: Option<Pooled>,
+    installed: [bool; 3],
+    // A new instance uses the directory now.
+    closed: bool,
+    // This copy leaves the next election to the other one.
+    hold: Duration,
     // This new copy has the same contents as the primary, and verified them.
     verified: bool,
     reserved: bool,
@@ -555,8 +621,13 @@ struct State {
     // Why the primary does not use the other copy, although it answers.
     peer_problem: String,
     transfer: Transfer,
+    // The same for a reserve that is being prepared for a seat.
+    preparation: Transfer,
     // End of the promise to `ballot.primary`.
     expires: Duration,
+    // The primary has contacted this process. After a restart, the promise is
+    // only an assumption, and the seat can belong to another host.
+    heard: bool,
     lead: Option<Lead>,
     // Highest term known to exist.
     seen: u64,
@@ -576,6 +647,7 @@ struct State {
 
 impl State {
     fn check_alone(&self, seq: u64) -> Result<(), String> {
+        self.check_composition()?;
         let report = self.report.ok_or("changes need both copies")?;
         report.check(seq)?;
         if !self.lead.as_ref().is_some_and(|lead| recent(lead.witness)) {
@@ -584,7 +656,18 @@ impl State {
         Ok(())
     }
 
+    fn lane(&mut self, reserve: bool) -> &mut Transfer {
+        if reserve {
+            &mut self.preparation
+        } else {
+            &mut self.transfer
+        }
+    }
+
     fn disk(&self) -> Option<u128> {
+        if let Some(pooled) = &self.pooled {
+            return Some(pooled.id);
+        }
         self.roster.disks[self.ballot.member?.slot()]
     }
 
@@ -660,6 +743,9 @@ impl State {
             return Err("the other copy did not identify itself".into());
         };
         let peer = member.other();
+        if self.pooled.is_some() {
+            return self.check_holder(Voter::Peer, answer);
+        }
         match self.roster.disks[peer.slot()] {
             Some(known) if known == copy.disk => Ok(()),
             // Both are new, or an earlier version did not store this.
@@ -684,6 +770,11 @@ pub struct Authority {
     state: Mutex<State>,
     // Lock `state` first if both are necessary.
     evidence: Mutex<Evidence>,
+    // How to reach the other voters of a pair, or the hosts of a pool.
+    routes: Mutex<Option<[PathBuf; 2]>>,
+    // Lock this last.
+    watch: Option<Mutex<seats::Watch>>,
+    stopped: AtomicBool,
     registry: Mutex<crate::standby::Registry>,
 }
 
@@ -755,7 +846,9 @@ fn recent(sent: Option<Duration>) -> bool {
 
 impl Lead {
     fn renewed(&self) -> bool {
-        recent(self.witness) || self.peer_votes && recent(self.peer)
+        self.solo
+            || self.witness_votes && recent(self.witness)
+            || self.peer_votes && recent(self.peer)
     }
 }
 
@@ -764,15 +857,20 @@ impl Authority {
     /// the directory does not contain a mandate yet.
     pub fn open(dir: &Path, pair: &str, member: Option<Id>, authored: bool) -> io::Result<Self> {
         let (ballot, membership, roster) = match ballot(dir)? {
+            Some((.., Some(_))) => {
+                return Err(invalid(
+                    "this directory belongs to a pool, use `pulsarfs host`",
+                ));
+            }
             Some((ballot, ..)) if ballot.pair != pair || ballot.member != member => {
                 return Err(invalid(
                     "this directory belongs to another pair or another copy",
                 ));
             }
-            Some(stored) => {
+            Some((ballot, membership, roster, None)) => {
                 // An earlier version did not store the identifier.
-                store(dir, MANDATE, &stored)?;
-                stored
+                store_ballot(dir, &ballot, &membership, &roster, None)?;
+                (ballot, membership, roster)
             }
             None if dir.join("reserved").try_exists()? => {
                 return Err(invalid("standby scratch space is not a voter"));
@@ -786,15 +884,21 @@ impl Authority {
                     authored,
                 };
                 let new = member.is_some() && is_blank(dir)?;
-                let stored = (ballot, None, Roster::create(member, new)?);
-                store(dir, MANDATE, &stored)?;
-                stored
+                let roster = Roster::create(member, new)?;
+                store_ballot(dir, &ballot, &None, &roster, None)?;
+                (ballot, None, roster)
             }
         };
+        Self::start(dir, (ballot, membership, roster, None), None)
+    }
+
+    fn start(dir: &Path, stored: Stored, watch: Option<seats::Watch>) -> io::Result<Self> {
+        let (ballot, membership, roster, pooled) = stored;
+        let member = ballot.member;
         let pending = match member {
-            Some(id) => load::<u128>(&dir.join(".ha"), "fence")?
+            Some(id) if pooled.is_none() => load::<u128>(&dir.join(".ha"), "fence")?
                 .filter(|&disk| Some(disk) != roster.disks[id.other().slot()]),
-            None => None,
+            _ => None,
         };
         // The time of the last promise is unknown, so assume it was just made.
         let foreign = ballot.primary.is_some() && ballot.primary != member;
@@ -805,12 +909,18 @@ impl Authority {
                 pending,
                 membership,
                 roster,
+                pooled,
+                installed: [false; 3],
+                closed: false,
+                hold: Duration::ZERO,
                 verified: false,
                 reserved: dir.join("reserved").try_exists()?,
                 authorized: false,
                 problem: String::new(),
                 peer_problem: String::new(),
                 transfer: Transfer::default(),
+                preparation: Transfer::default(),
+                heard: false,
                 expires: now() + if foreign { LEASE } else { Duration::ZERO },
                 seen: ballot.term,
                 ballot,
@@ -825,15 +935,20 @@ impl Authority {
                 fault: None,
             }),
             evidence: Mutex::new(Evidence::load(dir)?),
+            routes: Mutex::new(None),
+            watch: watch.map(Mutex::new),
+            stopped: AtomicBool::new(false),
             registry: Mutex::default(),
         })
     }
 
     fn save_ballot(&self, state: &mut State, ballot: Ballot) -> io::Result<()> {
-        store(
+        store_ballot(
             &self.dir,
-            MANDATE,
-            &(&ballot, &state.membership, &state.roster),
+            &ballot,
+            &state.membership,
+            &state.roster,
+            state.pooled.as_ref(),
         )?;
         state.ballot = ballot;
         Ok(())
@@ -841,10 +956,12 @@ impl Authority {
 
     fn save_roster(&self, state: &mut State, roster: Roster) -> io::Result<()> {
         if roster != state.roster {
-            store(
+            store_ballot(
                 &self.dir,
-                MANDATE,
-                &(&state.ballot, &state.membership, &roster),
+                &state.ballot,
+                &state.membership,
+                &roster,
+                state.pooled.as_ref(),
             )?;
             state.roster = roster;
         }
@@ -875,8 +992,7 @@ impl Authority {
             let mut ballot = state.ballot.clone();
             ballot.term = floor;
             ballot.primary = None;
-            let stored = (&ballot, &message.membership, &state.roster);
-            store(&self.dir, MANDATE, &stored)?;
+            store_ballot(&self.dir, &ballot, &message.membership, &state.roster, None)?;
             state.ballot = ballot;
             state.membership.clone_from(&message.membership);
         }
@@ -893,6 +1009,10 @@ impl Authority {
         state.report = None;
         state.alone = false;
         state.reason.clear();
+        if state.pooled.is_some() {
+            // A problem with an earlier primary says nothing about this one.
+            state.problem.clear();
+        }
         Ok(())
     }
 
@@ -902,16 +1022,36 @@ impl Authority {
         if message.pair != state.ballot.pair {
             return Err("this voter belongs to another pair".into());
         }
-        if state.ballot.member == Some(node) {
-            return Err(format!("both copies use the name {node}"));
+        if state.closed {
+            return Err("this service is restarting".into());
         }
-        self.join(state, message).map_err(failed)?;
-        if message.membership != state.membership {
-            return Err("this voter belongs to another pair or placement".into());
+        if state.pooled.is_some() != message.config.is_some() {
+            return Err("only one of the two voters belongs to a pool".into());
         }
-        state.trusts(message)?;
+        if let Some(config) = &message.config {
+            state.check_sender(message, config)?;
+        } else {
+            if state.ballot.member == Some(node) {
+                return Err(format!("both copies use the name {node}"));
+            }
+            self.join(state, message).map_err(failed)?;
+            if message.membership != state.membership {
+                return Err("this voter belongs to another pair or placement".into());
+            }
+            state.trusts(message)?;
+        }
+        if let (Some(config), Action::Renew(_)) = (&message.config, &message.action)
+            && term < state.ballot.term
+            && state.yields_to(config)
+        {
+            // This service has no vote any more, so a term in which it stood
+            // for itself does not matter. Give up the identifier first.
+            self.install(state, config, Some(node)).map_err(failed)?;
+            self.adopt(state, term, node).map_err(failed)?;
+        }
         let current = state.ballot.term;
-        if term == 0 || term >> 32 != current >> 32 {
+        // The terms of a pool never belong to an offline generation.
+        if term == 0 || message.config.is_none() && term >> 32 != current >> 32 {
             return Err("invalid mandate".into());
         }
         match &message.action {
@@ -929,13 +1069,19 @@ impl Authority {
                     return Err(format!("the mandate of {primary} can still be valid"));
                 }
                 self.covers(node, head)?;
-                state.may_start(message, head, self.proof().is_some())?;
+                if message.config.is_none() {
+                    state.may_start(message, head, self.proof().is_some())?;
+                }
                 if let Some(own) = &state.head
                     && own.seq > head.seq
                 {
                     return Err(format!("the copy of this voter is newer ({})", own.seq));
                 }
-                if *binding {
+                if *binding && let Some(config) = &message.config {
+                    self.adopt(state, term, node).map_err(failed)?;
+                    self.install(state, config, Some(node)).map_err(failed)?;
+                    state.expires = now() + LEASE;
+                } else if *binding {
                     if state.roster.new {
                         let mut roster = state.roster.clone();
                         roster.new = false;
@@ -951,6 +1097,8 @@ impl Authority {
             | Action::Allow(_)
             | Action::UseStandby(..)
             | Action::Replace(_)
+            | Action::Seed(_)
+            | Action::Archive
             | Action::Replicate(_) => {
                 if term < current || (term == current && state.ballot.primary != Some(node)) {
                     return Err(format!("the mandate of term {term} has ended"));
@@ -979,10 +1127,13 @@ impl Authority {
                     }
                     self.adopt(state, term, node).map_err(failed)?;
                 }
-                if matches!(message.action, Action::Renew(_)) && !state.roster.new {
+                if let Some(config) = &message.config {
+                    self.install(state, config, Some(node)).map_err(failed)?;
+                } else if matches!(message.action, Action::Renew(_)) && !state.roster.new {
                     self.learn(state, message).map_err(failed)?;
                 }
                 state.expires = now() + LEASE;
+                state.heard = true;
                 if let (Action::Replicate(_), Some(fault)) = (&message.action, &state.fault) {
                     return Err(fault.clone());
                 }
@@ -1095,6 +1246,9 @@ impl Authority {
                     }
                     self.keep_proof(head, message.node, *origin)
                 }
+                Action::Allow(_) | Action::Replace(_) if state.pooled.is_some() => {
+                    Err("the composition decides about this in a pool".into())
+                }
                 Action::Allow(allowance) => {
                     if state.ballot.member.is_some() {
                         return Err("only the witness decides about the degraded mode".into());
@@ -1121,13 +1275,19 @@ impl Authority {
                     self.set_disk(&mut state, message.node.other(), *disk)
                         .map_err(|e| format!("cannot store the replacement: {e}"))
                 }
+                Action::Seed(head) => self.seed(&state, head),
+                Action::Archive => state.may_archive(),
                 _ => Ok(()),
             });
         let evidence = self.evidence.lock().unwrap();
         // Only the other copy of this pair may learn about its state.
-        let paired = message.pair == state.ballot.pair && state.ballot.member != Some(message.node);
-        let known =
-            paired && message.membership == state.membership && state.trusts(message).is_ok();
+        let paired = message.pair == state.ballot.pair
+            && (state.pooled.is_some() || state.ballot.member != Some(message.node));
+        let known = paired
+            && match &message.config {
+                Some(config) => state.check_sender(message, config).is_ok(),
+                None => message.membership == state.membership && state.trusts(message).is_ok(),
+            };
         let witness = state.ballot.member.is_none();
         Answer {
             // The head of a new copy proves nothing about the pair, except in
@@ -1146,6 +1306,15 @@ impl Authority {
                 stage: state.stage(),
                 problem: state.problem.clone(),
             }),
+            offer: state
+                .pooled
+                .as_ref()
+                .filter(|_| paired)
+                .map(|pooled| Offer {
+                    host: pooled.host.clone(),
+                    free: seats::free_space(&self.dir),
+                    config: pooled.config.clone(),
+                }),
         }
     }
 
@@ -1166,9 +1335,13 @@ impl Authority {
 
     /// Ignore the vote and the contents of a disk that is not authorized.
     pub fn screen(&self, voter: Voter, mut answer: Answer) -> Answer {
-        if voter == Voter::Peer
-            && let Err(reason) = self.state.lock().unwrap().check_peer(&answer)
-        {
+        let state = self.state.lock().unwrap();
+        let checked = match voter {
+            Voter::Peer => state.check_peer(&answer),
+            Voter::Witness if state.pooled.is_some() => state.check_holder(voter, &answer),
+            Voter::Witness => Ok(()),
+        };
+        if let Err(reason) = checked {
             answer.granted = false;
             answer.term = 0;
             answer.reason = reason;
@@ -1295,15 +1468,16 @@ impl Authority {
     }
 
     /// Whether the primary may start to send data now.
-    pub fn may_transfer(&self) -> io::Result<()> {
-        let state = self.state.lock().unwrap();
-        if state.transfer.progress.is_some() {
+    pub fn may_transfer(&self, reserve: bool) -> io::Result<()> {
+        let mut state = self.state.lock().unwrap();
+        let lane = state.lane(reserve);
+        if lane.progress.is_some() {
             return Err(busy());
         }
-        match &state.transfer.failure {
+        match &lane.failure {
             Some((reason, until)) if *until > now() => {
                 let mut reason = format!("the last transfer failed: {reason}");
-                if !state.peer_problem.is_empty() {
+                if !reserve && !state.peer_problem.is_empty() {
                     reason += &format!(", the other copy reports: {}", state.peer_problem);
                 }
                 Err(io::Error::other(reason))
@@ -1312,26 +1486,35 @@ impl Authority {
         }
     }
 
-    pub fn transfers(&self) -> u32 {
-        self.state.lock().unwrap().transfer.rounds
+    pub fn transfers(&self, reserve: bool) -> u32 {
+        self.state.lock().unwrap().lane(reserve).rounds
     }
 
     /// Show the progress on either side.
-    pub fn set_progress(&self, progress: Option<(u64, u64)>) {
-        self.state.lock().unwrap().transfer.progress = progress;
+    pub fn set_progress(&self, reserve: bool, progress: Option<(u64, u64)>) {
+        self.state.lock().unwrap().lane(reserve).progress = progress;
     }
 
-    pub fn end_transfer(&self, result: io::Result<()>) {
+    pub fn end_transfer(&self, reserve: bool, result: io::Result<()>) {
         let mut state = self.state.lock().unwrap();
-        state.transfer.progress = None;
-        state.transfer.failure = None;
+        let lane = state.lane(reserve);
+        lane.progress = None;
+        lane.failure = None;
         match result {
-            Ok(()) => state.transfer.rounds += 1,
+            Ok(()) => lane.rounds += 1,
             Err(e) => {
                 eprintln!("replication: transfer interrupted: {e}");
-                state.transfer.failure = Some((e.to_string(), now() + TRANSFER_RETRY));
+                lane.failure = Some((e.to_string(), now() + TRANSFER_RETRY));
             }
         }
+    }
+
+    /// Another reserve is being prepared now.
+    pub fn restart_preparation(&self) {
+        let mut state = self.state.lock().unwrap();
+        // A transfer that still runs ends by itself, and clears its progress.
+        state.preparation.rounds = 0;
+        state.preparation.failure = None;
     }
 
     /// Why the other copy cannot be used at the moment.
@@ -1363,6 +1546,7 @@ impl Authority {
         Message {
             membership: state.membership.clone(),
             disks: state.roster.disks,
+            config: state.pooled.as_ref().and_then(|p| p.config.clone()),
             new: state.roster.new,
             pair: state.ballot.pair.clone(),
             node: state.ballot.member.expect("only copies send messages"),
@@ -1413,7 +1597,9 @@ impl Authority {
         let idle = !(state.reserved && state.roster.new)
             && !state.lead.as_ref().is_some_and(Lead::renewed)
             && state.expires <= now()
-            && state.fault.is_none();
+            && state.fault.is_none()
+            && state.hold <= now()
+            && !(state.pooled.is_some() && state.roster.new);
         let next = state.seen.max(state.ballot.term).checked_add(1)?;
         (idle && next >> 32 == state.ballot.term >> 32).then_some(next)
     }
@@ -1427,6 +1613,7 @@ impl Authority {
     pub fn stand(&self, term: u64) -> io::Result<()> {
         let mut state = self.state.lock().unwrap();
         if term >> 32 != state.ballot.term >> 32
+            || state.closed
             || term <= state.ballot.term
             || state.expires > now()
             || state.lead.as_ref().is_some_and(Lead::renewed)
@@ -1448,12 +1635,18 @@ impl Authority {
             peer: sent(Voter::Peer),
             witness: sent(Voter::Witness),
             peer_votes: true,
+            witness_votes: true,
+            solo: false,
             serving: false,
         };
-        if !lead.renewed() {
+        state.lead = Some(lead);
+        // The composition of a new term replaces all earlier ones.
+        let claimed = self.claim(&mut state, term);
+        if claimed.is_err() || !state.lead.as_ref().is_some_and(Lead::renewed) {
+            state.lead = None;
+            claimed?;
             return Err(io::Error::other("no current majority"));
         }
-        state.lead = Some(lead);
         Ok(())
     }
 
@@ -1508,7 +1701,10 @@ impl Authority {
     }
 
     /// Complete the last local change without the other copy.
-    pub fn commit_alone(&self, volume: &mut Volume, witness: &Path) -> io::Result<()> {
+    pub fn commit_alone(&self, volume: &mut Volume) -> io::Result<()> {
+        let witness = self
+            .route(Voter::Witness)
+            .ok_or_else(|| io::Error::other("no arbiter"))?;
         let term = self
             .term()
             .ok_or_else(|| io::Error::other("the mandate has ended"))?;
@@ -1523,8 +1719,9 @@ impl Authority {
             .as_ref()
             .map_or(0, |h| h.seq);
         let message = self.prove(term, head, Origin::Alone(base));
-        let answer = ask(witness, &message, STORE)
+        let answer = ask(&witness, &message, STORE)
             .map_err(|e| io::Error::other(format!("the witness does not answer: {e}")))?;
+        let answer = self.screen(Voter::Witness, answer);
         self.note(&answer);
         if !answer.granted || answer.term != term || !answer.matches_voter(Voter::Witness) {
             return Err(io::Error::other(answer.reason));
@@ -1630,7 +1827,6 @@ impl Authority {
         self.state.lock().unwrap().synced
     }
 
-    /// These two fields never change during the lifetime of a node.
     pub fn identity(&self) -> (String, Id) {
         let state = self.state.lock().unwrap();
         (
@@ -1649,12 +1845,14 @@ impl Authority {
             .as_ref()
             .is_some_and(|lead| lead.serving && lead.renewed());
         let known = state.lead.is_none()
+            && (state.heard || state.pooled.is_none())
             && state.ballot.primary.is_some()
             && state.ballot.primary != state.ballot.member
             && state.expires > now();
         let confirmed = state.confirmed.as_ref().map(|head| head.seq);
         let end = state.head.as_ref().map_or(0, |head| head.seq);
-        let synced = serving && state.synced && peer_alive;
+        let settled = state.check_composition().is_ok();
+        let synced = serving && state.synced && peer_alive && settled;
         let alone = state.check_alone(end + 1);
         let marked = state.report.and_then(|report| report.alone);
         let unreplicated = match marked {
@@ -1714,7 +1912,19 @@ impl Authority {
             Degraded::Active
         };
         let mut reason = reason;
-        if state.roster.new && state.fault.is_none() {
+        if serving && let Some(watch) = &self.watch {
+            for note in &watch.lock().unwrap().notes {
+                let separator = if reason.is_empty() { "" } else { "; " };
+                reason += &format!("{separator}{note}");
+            }
+        }
+        if state.pooled.is_some() && state.roster.new && state.fault.is_none() {
+            reason = if state.problem.is_empty() {
+                "this host does not hold a copy with a vote".into()
+            } else {
+                state.problem.clone()
+            };
+        } else if state.roster.new && state.fault.is_none() {
             let id = state.ballot.member.expect("data node");
             reason = if !state.authorized {
                 let cause = if reason.is_empty() {
@@ -1737,6 +1947,8 @@ impl Authority {
             "damaged"
         } else if serving {
             "primary"
+        } else if state.roster.new && state.pooled.is_some() && !state.authorized {
+            "reserve"
         } else if state.roster.new {
             if state.authorized {
                 "rebuilding"
@@ -1766,7 +1978,7 @@ impl Authority {
             },
             unreplicated,
             degraded,
-            transfer: state.transfer.progress,
+            transfer: state.transfer.progress.or(state.preparation.progress),
             disk: state.disk(),
             reason,
         }
@@ -1794,11 +2006,13 @@ impl Authority {
 
     /// Renew the mandate and report confirmed changes for as long as the
     /// process runs. An expired lead must stand for a fresh election.
-    pub fn keep(self: &Arc<Self>, voter: Voter, socket: &Path) {
-        let (authority, path) = (Arc::clone(self), socket.to_path_buf());
+    pub fn keep(self: &Arc<Self>, voter: Voter) {
+        let authority = Arc::clone(self);
         thread::spawn(move || {
-            loop {
-                if let Some(term) = authority.term() {
+            while !authority.stopped.load(Ordering::Relaxed) {
+                if let Some(term) = authority.term()
+                    && let Some(path) = authority.route(voter)
+                {
                     let sent = now();
                     let message = authority.renew(term);
                     match ask(&path, &message, RENEW) {
@@ -1816,32 +2030,75 @@ impl Authority {
                 thread::sleep(RENEW);
             }
         });
-        let (authority, path) = (Arc::clone(self), socket.to_path_buf());
+        let authority = Arc::clone(self);
         thread::spawn(move || {
             let mut reported = None;
-            loop {
+            while !authority.stopped.load(Ordering::Relaxed) {
                 thread::sleep(RENEW);
                 let both = authority.state.lock().unwrap().both.clone();
                 if let (Some(term), Some(head)) = (authority.term(), both)
                     && authority.is_serving()
-                    && reported.as_ref() != Some(&head)
+                    && let Some(path) = authority.route(voter)
+                    && reported.as_ref() != Some(&(head.clone(), path.clone()))
                 {
                     let message = authority.prove(term, head.clone(), Origin::Both);
                     if ask(&path, &message, STORE).is_ok_and(|a| a.granted) {
-                        reported = Some(head);
+                        reported = Some((head, path));
                     }
                 }
             }
         });
     }
 
+    /// Answer one message as the witness.
+    pub fn respond(&self, stream: &UnixStream) {
+        let exchange = || -> io::Result<()> {
+            configure(stream, 5)?;
+            let bytes = receive(stream)?;
+            if bytes == crate::replace::PROBE {
+                return send(stream, &encode(&self.instance)?);
+            }
+            let owned = bytes == crate::standby::OWNED;
+            if owned || bytes == crate::standby::MAGIC {
+                if self.is_pooled() {
+                    return Err(invalid("a pool prepares its own reserves"));
+                }
+                let (pair, disks) = {
+                    let state = self.state.lock().unwrap();
+                    (state.ballot.pair.clone(), state.roster.disks)
+                };
+                return crate::standby::registry(
+                    stream,
+                    &self.registry,
+                    &self.dir,
+                    &pair,
+                    disks,
+                    owned,
+                );
+            }
+            let message = decode(&bytes)?;
+            send(stream, &encode(&self.answer(&message))?)
+        };
+        if let Err(e) = exchange() {
+            eprintln!("witness: {e}");
+        }
+    }
+
+    pub fn set_routes(&self, peer: &Path, witness: &Path) {
+        *self.routes.lock().unwrap() = Some([peer.into(), witness.into()]);
+    }
+
     fn head(&self) -> Option<Head> {
         self.state.lock().unwrap().head.clone()
     }
 
-    fn renewed(&self, voter: Voter, term: u64, sent: Duration, answer: &Answer) {
+    pub(crate) fn renewed(&self, voter: Voter, term: u64, sent: Duration, answer: &Answer) {
         let mut state = self.state.lock().unwrap();
         if state.ballot.term != term {
+            return;
+        }
+        if state.pooled.is_some() && state.check_holder(voter, answer).is_err() {
+            // This service does not hold the seat, or not any more.
             return;
         }
         let mut votes = true;
@@ -1853,9 +2110,14 @@ impl Authority {
             }
             let copy = answer.copy.as_ref().expect("checked");
             state.peer_problem.clone_from(&copy.problem);
-            votes = copy.stage == Stage::Ready;
+            votes = if state.pooled.is_some() {
+                state.has_vote(voter)
+            } else {
+                copy.stage == Stage::Ready
+            };
             let peer = state.ballot.member.expect("data node").other();
             if votes
+                && state.pooled.is_none()
                 && state.roster.disks[peer.slot()].is_none()
                 && let Err(e) = self.set_disk(&mut state, peer, copy.disk)
             {
@@ -1885,6 +2147,7 @@ impl Authority {
                 }
                 Voter::Witness => lead.witness = Some(sent),
             }
+            state.note_installed(voter, answer);
         }
     }
 }
@@ -1892,14 +2155,15 @@ impl Authority {
 /// Send one message to several voters at the same time. Each answer comes
 /// with the time before the request, from which the promise counts.
 pub fn ask_all(
-    voters: &[(Voter, &Path)],
+    voters: &[(Voter, PathBuf)],
     message: &Message,
     timeout: Duration,
 ) -> Vec<(Voter, Duration, Answer)> {
     thread::scope(|scope| {
         let requests: Vec<_> = voters
             .iter()
-            .map(|&(voter, socket)| {
+            .map(|(voter, socket)| {
+                let voter = *voter;
                 scope.spawn(move || {
                     let sent = now();
                     let answer = ask(socket, message, timeout).ok()?;
@@ -1950,35 +2214,7 @@ pub fn witness(dir: &Path, pair: &str) -> io::Result<()> {
     for stream in listener.incoming() {
         let stream = stream?;
         let authority = Arc::clone(&authority);
-        thread::spawn(move || {
-            let respond = || -> io::Result<()> {
-                configure(&stream, 5)?;
-                let bytes = receive(&stream)?;
-                if bytes == crate::replace::PROBE {
-                    return send(&stream, &encode(&authority.instance)?);
-                }
-                let owned = bytes == crate::standby::OWNED;
-                if owned || bytes == crate::standby::MAGIC {
-                    let (pair, disks) = {
-                        let state = authority.state.lock().unwrap();
-                        (state.ballot.pair.clone(), state.roster.disks)
-                    };
-                    return crate::standby::registry(
-                        &stream,
-                        &authority.registry,
-                        &authority.dir,
-                        &pair,
-                        disks,
-                        owned,
-                    );
-                }
-                let message = decode(&bytes)?;
-                send(&stream, &encode(&authority.answer(&message))?)
-            };
-            if let Err(e) = respond() {
-                eprintln!("witness: {e}");
-            }
-        });
+        thread::spawn(move || authority.respond(&stream));
     }
     Ok(())
 }

@@ -18,6 +18,8 @@ a driver that started during the outage and could not
 [register its node](#volumes-in-use) yet. The driver checks
 the mounted directory against the primary before returning a bind path.
 A detached or replaced mount requires restarting the driver after recovery.
+With [automatic recovery](pool.md#connect-clients), start it with `--pool` instead. Stacks and
+volumes stay the same when roles move to other hosts.
 For fixed roles, use the single-socket setup below.
 Each named volume has [its own limits](files.md#volume-limits), which its containers
 see in `df`.

@@ -3,12 +3,13 @@
 use super::Slot;
 use super::charter::{Certificate, Charter, Member, authorized};
 use crate::mandate::Status;
+use crate::pool::{Pool, Roles};
 use crate::rpc::invalid;
 use crate::service::size;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// One line of the list:
 /// `NAME [domain=NAME] [roles=data,witness] [dir=PATH] [free=SIZE] [id=ID]
@@ -77,6 +78,9 @@ pub fn parse(text: &str) -> io::Result<Vec<Host>> {
         let line = line.split('#').next().unwrap_or_default();
         let mut words = line.split_whitespace();
         let Some(name) = words.next() else { continue };
+        if name.contains('=') {
+            continue; // Read by `settings`.
+        }
         let host = (|| {
             check_name(name)?;
             if hosts.iter().any(|host| host.name == name) {
@@ -120,6 +124,61 @@ pub fn parse(text: &str) -> io::Result<Vec<Host>> {
     Ok(hosts)
 }
 
+/// Settings for the automatic recovery, as lines of a
+/// [pool file](crate::pool::Pool).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Recovery(String);
+
+/// The optional line `recovery=automatic [lost=TIME] [stable=TIME]
+/// [reserve=SIZE] [preload=TIME]`.
+pub fn settings(text: &str) -> io::Result<Option<Recovery>> {
+    let mut found = None;
+    for (i, line) in text.lines().enumerate() {
+        let line = line.split('#').next().unwrap_or_default();
+        let mut words = line.split_whitespace();
+        let Some(first) = words.next().filter(|word| word.contains('=')) else {
+            continue;
+        };
+        let wrong = |e: &dyn std::fmt::Display| invalid(format!("host list, line {}: {e}", i + 1));
+        if first != "recovery=automatic" || found.is_some() {
+            return Err(wrong(&"expected one line `recovery=automatic [OPTIONS]`"));
+        }
+        let mut lines = String::new();
+        for word in words {
+            let (name, value) = word
+                .split_once('=')
+                .ok_or_else(|| wrong(&format!("unexpected {word:?}")))?;
+            lines += &format!("set {name} {value}\n");
+        }
+        Pool::parse(&lines, Path::new("/")).map_err(|e| wrong(&e))?;
+        found = Some(Recovery(lines));
+    }
+    Ok(found)
+}
+
+impl Recovery {
+    /// The storage hosts for the service of this one. `path` leads to the
+    /// sockets of a host.
+    pub fn pool(&self, hosts: &[Host], path: impl Fn(&str) -> PathBuf) -> String {
+        let mut text = self.0.clone();
+        for host in hosts.iter().filter(|host| host.stores()) {
+            let roles = match (host.data, host.witness) {
+                (true, true) => "data,arbiter",
+                (true, false) => "data",
+                _ => "arbiter",
+            };
+            text += &format!(
+                "{} {} {roles} {} {}\n",
+                host.name,
+                host.domain,
+                path(&host.name).display(),
+                host.free
+            );
+        }
+        text
+    }
+}
+
 /// The machines whose majority chooses the first roles. Clients come and go,
 /// so they do not count. Neither do reserves that the operator added later.
 pub fn electorate(hosts: &[Host]) -> Vec<String> {
@@ -147,6 +206,8 @@ pub struct Report {
     pub running: Option<Slot>,
     /// Answer of the local copy.
     pub status: Option<Status>,
+    /// Answer of the local service, if the primary assigns the roles.
+    pub roles: Option<Roles>,
     /// A directory of a copy exists, with or without a role.
     pub copy: bool,
     pub standby: Option<String>,

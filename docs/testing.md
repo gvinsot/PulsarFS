@@ -50,6 +50,8 @@ checkout of the default branch before retrying. Keep existing tags immutable.
 | File operations and protocol | `cargo test --locked --bin pulsarfs` |
 | Fixed-role processes and CLI | `cargo test --locked --test cluster` |
 | Elections, partitions and degraded writes | `cargo test --locked --test failover` |
+| Pools, evacuation and reserves | `cargo test --locked --test pool` |
+| Rules for the composition of a pool | `cargo test --locked --bin pulsarfs tests::seats::` |
 | Replacement of a host and managed routes | `cargo test --locked --test replace` |
 | Replacement of a disk, transfers and diagnosis | `cargo test --locked --test rebuild` |
 | Instances, assignment of roles and routes | `cargo test --locked --test instance` |
@@ -128,6 +130,16 @@ restart it, offer the outdated copy to the witness, stop the witness, and
 reach each limit. The tests that stop a process at an exact
 step need a debug build. In release builds, Cargo omits them. These tests use
 `/dev/shm` if it exists. Set `TMPDIR` to run them on a disk.
+
+The tests in `tests/pool.rs` run three to six hosts. A client writes numbered lines
+all the time, and another one checks that no role is held twice. They stop and
+evacuate the holder of each role, isolate the voters from a majority of reserves,
+exchange the arbiter and a copy, interrupt each step of a replacement, and let old and
+divergent holders return. Run them with `-- --nocapture` to see two separate durations:
+the interruption of writes, and the time until redundancy is restored.
+`mounts_follow_all_roles_of_a_pool` keeps files open on two mounts while each host
+leaves the pool once. In `tests/instance.rs`, instances with `recovery=automatic` lose each machine,
+evacuate one, and get hosts back that have lost their directory.
 
 ## Test with real FUSE mounts
 

@@ -5,7 +5,7 @@ use crate::locks::Mounts;
 use crate::mandate::{
     Access, Allowance, Authority, Degraded, Id, Message, Stage, Status, failpoint,
 };
-use crate::rebuild;
+use crate::rebuild::{self, Target};
 use crate::rpc::{
     MAINTENANCE_TIMEOUT, PEER_TIMEOUT, call, configure, decode, encode, invalid, receive, send,
 };
@@ -17,7 +17,6 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::FileTypeExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::mpsc::{RecvTimeoutError, sync_channel};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
@@ -44,6 +43,10 @@ pulsarfs standby status WITNESS_SOCKET PAIR
 pulsarfs standby remove WITNESS_SOCKET PAIR DISK
 pulsarfs prepare DIR PAIR (a|b) [CHECKPOINT_FILE]  (new directory for a lost copy, prints DISK)
 pulsarfs replace API_SOCKET (a|b) DISK  (on the primary: rebuild this copy on the new disk)
+pulsarfs host DIR PAIR HOST POOL_FILE  (any role in a pool, the primary assigns the seats)
+pulsarfs form API_SOCKET  (once: start a pool from the copy on this host)
+pulsarfs (evacuate|readmit) API_SOCKET HOST  (move the roles of a host elsewhere, or allow it again)
+pulsarfs roles API_SOCKET  (holders of the seats, reserves and missing roles)
 pulsarfs diagnose DIR PAIR [OTHER_DIR]  (offline and read-only: compare journals)
 pulsarfs status API_SOCKET
 pulsarfs degraded API_SOCKET (allow DURATION [CHANGES]|deny)  (changes on one copy, can lose data)
@@ -52,7 +55,7 @@ pulsarfs fence API_SOCKET ID  (exclude a lost session or node: frees its locks a
 pulsarfs reclaim DIR PAIR REPLICA_SOCKET  (offline: ignores open files, unmount all clients first)
 pulsarfs mount API MOUNTPOINT [--allow-other]  (default as root)
 pulsarfs docker API MOUNTPOINT [PLUGIN_SOCKET]
-  API is API_SOCKET or --ha PAIR A_API_SOCKET B_API_SOCKET
+  API is API_SOCKET, --ha PAIR A_API_SOCKET B_API_SOCKET or --pool PAIR POOL_FILE
 pulsarfs (sync|history) API_SOCKET
 pulsarfs quota API_SOCKET [PATH]
 pulsarfs volume API_SOCKET NEW [SIZE INODES]  (creates a directory with its own limits)
@@ -181,40 +184,43 @@ pub(crate) fn certify(volume: &mut Volume, authority: &Authority) -> io::Result<
 pub(crate) enum Link {
     /// Operators assigned the roles.
     Fixed(PathBuf),
-    /// The primary needs a valid mandate for each session.
-    Elected {
-        socket: PathBuf,
-        witness: PathBuf,
-        authority: Arc<Authority>,
-    },
+    /// The primary needs a valid mandate for each session. The authority also
+    /// knows how to reach the other copy and the witness.
+    Elected(Target),
 }
 
 impl Link {
     /// Also return whether the other copy still has to be admitted.
     fn connect(&self, volume: &mut Volume) -> io::Result<(UnixStream, Head, bool)> {
         let (socket, elected) = match self {
-            Link::Fixed(socket) => (socket, None),
-            Link::Elected {
-                socket, authority, ..
-            } => (socket, Some(authority)),
+            Link::Fixed(socket) => (Some(socket.clone()), None),
+            Link::Elected(target) => (
+                target.authority.route(crate::mandate::Voter::Peer),
+                Some(target),
+            ),
         };
-        if let Some(authority) = elected {
+        let socket = socket.ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotConnected, "nobody holds the second copy")
+        })?;
+        if let Some(Target { authority, .. }) = elected {
+            authority.check_peer_seat()?;
             if !authority.peer_alive() {
                 return Err(io::Error::new(
                     io::ErrorKind::NotConnected,
                     authority.peer_problem(),
                 ));
             }
-            authority.may_transfer()?;
+            authority.may_transfer(false)?;
         }
         let peer = UnixStream::connect(socket)?;
         // An idle replica answers at once. Do not wait longer for a lost host.
         configure(&peer, 5)?;
-        let Some(authority) = elected else {
+        let Some(target) = elected else {
             let head = decode(&receive(&peer)?)?;
             volume.check_prefix(&head)?;
             return Ok((peer, head, false));
         };
+        let authority = &target.authority;
         send(&peer, &authority.replicate(volume.head()?)?)?;
         self.wait(&peer)?;
         let answer: crate::mandate::Answer = decode(&receive(&peer)?)?;
@@ -232,10 +238,10 @@ impl Link {
         let missing = volume.head()?.seq - head.seq;
         if stage == Stage::New
             || head.seq < volume.base()
-            || missing > rebuild::TAIL && authority.transfers() < rebuild::ROUNDS
+            || missing > rebuild::TAIL && authority.transfers(false) < rebuild::ROUNDS
         {
             // Clients wait for this thread, so another one sends the data.
-            rebuild::start(volume, authority, peer, head.seq, stage == Stage::New)?;
+            rebuild::start(volume, target, peer, head.seq, stage == Stage::New)?;
             return Err(crate::mandate::busy());
         }
         Ok((peer, head, stage == Stage::Verified))
@@ -273,7 +279,7 @@ impl Link {
     fn wait(&self, peer: &UnixStream) -> io::Result<()> {
         match self {
             Link::Fixed(_) => Ok(()),
-            Link::Elected { authority, .. } => authority.wait(peer, || authority.peer_alive()),
+            Link::Elected(target) => target.wait(peer),
         }
     }
 
@@ -281,10 +287,7 @@ impl Link {
     /// all local changes first, then accept `more` new ones.
     fn continue_alone(&self, volume: &mut Volume, err: io::Error, more: u64) -> io::Result<()> {
         let err = self.failed(err);
-        let Link::Elected {
-            authority, witness, ..
-        } = self
-        else {
+        let Link::Elected(Target { authority, .. }) = self else {
             return Err(err);
         };
         let head = volume.head()?;
@@ -292,7 +295,7 @@ impl Link {
             return Err(err);
         }
         if volume.confirmed().as_ref() != Some(&head) {
-            authority.commit_alone(volume, witness).map_err(|e| {
+            authority.commit_alone(volume).map_err(|e| {
                 authority.set_synced(Err(&e));
                 err
             })?;
@@ -302,7 +305,7 @@ impl Link {
     }
 
     fn failed(&self, err: io::Error) -> io::Error {
-        if let Link::Elected { authority, .. } = self {
+        if let Link::Elected(Target { authority, .. }) = self {
             authority.set_synced(Err(&err));
         } else {
             eprintln!("replication: {err}");
@@ -318,18 +321,88 @@ fn replicate(
     seq: u64,
     bytes: &[u8],
 ) -> io::Result<()> {
-    if let Link::Elected { authority, .. } = link
-        && !authority.peer_alive()
-    {
+    match link {
+        Link::Elected(target) => exchange(volume, target, peer, seq, bytes),
+        Link::Fixed(_) => {
+            send(peer, bytes)?;
+            acknowledged(volume, peer, seq)
+        }
+    }
+}
+
+fn exchange(
+    volume: &Volume,
+    target: &Target,
+    peer: &UnixStream,
+    seq: u64,
+    bytes: &[u8],
+) -> io::Result<()> {
+    if !target.alive() {
         return Err(invalid("the peer promise has expired"));
     }
     send(peer, bytes)?;
-    link.wait(peer)?;
+    target.wait(peer)?;
+    acknowledged(volume, peer, seq)
+}
+
+fn acknowledged(volume: &Volume, peer: &UnixStream, seq: u64) -> io::Result<()> {
     let ack: Head = decode(&receive(peer)?)?;
     if ack.seq != seq {
         return Err(invalid("unexpected replica sequence"));
     }
     volume.check_prefix(&ack)
+}
+
+/// How far a reserve is from being a complete copy.
+pub(crate) enum Prepared {
+    /// It has verified all files and ends at the same change.
+    Complete,
+    /// A separate thread sends what it lacks.
+    Busy,
+    /// Its contents do not belong to the history of this copy.
+    Foreign(String),
+}
+
+/// Bring the copy on a host without a vote up to date. It confirms nothing:
+/// the caller must not count its acknowledgments as a second copy.
+pub(crate) fn prepare(volume: &Volume, target: &Target, id: u128) -> io::Result<Prepared> {
+    let authority = &target.authority;
+    let host = target.host.as_ref().ok_or_else(|| invalid("no host"))?;
+    match authority.may_transfer(true) {
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(Prepared::Busy),
+        result => result?,
+    }
+    let peer = UnixStream::connect(authority.socket(host)?)?;
+    configure(&peer, 5)?;
+    send(&peer, &authority.replicate(volume.head()?)?)?;
+    target.wait(&peer)?;
+    let answer: crate::mandate::Answer = decode(&receive(&peer)?)?;
+    let copy = answer.copy.filter(|copy| copy.disk == id);
+    let (Some(copy), Some(head), true) = (copy, answer.head, answer.granted) else {
+        return Err(io::Error::other(format!(
+            "{host} does not accept changes: {}",
+            answer.reason
+        )));
+    };
+    if let Err(e) = volume.check_prefix(&head) {
+        return Ok(Prepared::Foreign(e.to_string()));
+    }
+    let end = volume.head()?.seq;
+    let new = copy.stage == Stage::New;
+    if new
+        || head.seq < volume.base()
+        || end - head.seq > rebuild::TAIL && authority.transfers(true) < rebuild::ROUNDS
+    {
+        rebuild::start(volume, target, peer, head.seq, new)?;
+        return Ok(Prepared::Busy);
+    }
+    configure(&peer, PEER_TIMEOUT)?;
+    for previous in head.seq..end {
+        let seq = previous + 1;
+        exchange(volume, target, &peer, seq, &volume.record(seq)?)?;
+    }
+    let _ = send(&peer, &[]);
+    Ok(Prepared::Complete)
 }
 
 fn reconnect(volume: &mut Volume, link: &Link) -> io::Result<UnixStream> {
@@ -361,7 +434,7 @@ fn reconnect(volume: &mut Volume, link: &Link) -> io::Result<UnixStream> {
 fn synchronize(volume: &mut Volume, link: &Link) -> io::Result<UnixStream> {
     let peer = reconnect(volume, link)?;
     volume.confirm()?;
-    if let Link::Elected { authority, .. } = link {
+    if let Link::Elected(Target { authority, .. }) = link {
         authority.set_synced(Ok(volume.head()?));
     }
     Ok(peer)
@@ -410,7 +483,7 @@ pub(crate) fn execute(volume: &mut Volume, link: &Link, request: Request) -> io:
         }
         Request::Change(change) => {
             let bytes = volume.prepare(change, timestamp(SystemTime::now())?)?;
-            if let Link::Elected { authority, .. } = link
+            if let Link::Elected(Target { authority, .. }) = link
                 && !authority.is_serving()
             {
                 return Err(io::Error::from_raw_os_error(libc::EIO));
@@ -428,7 +501,7 @@ pub(crate) fn execute(volume: &mut Volume, link: &Link, request: Request) -> io:
                 }
                 failpoint("replicated");
                 volume.confirm()?;
-                if let Link::Elected { authority, .. } = link {
+                if let Link::Elected(Target { authority, .. }) = link {
                     authority.set_synced(Ok(head));
                 }
                 Ok(reply)
@@ -457,7 +530,7 @@ pub(crate) fn read(
     retry_at: &mut Option<Instant>,
     request: Request,
 ) -> io::Result<Reply> {
-    if matches!(link, Link::Elected { .. }) {
+    if matches!(link, Link::Elected(_)) {
         // The mandate excludes another primary, and the volume hides changes
         // that may not be on both copies. Only an unknown state needs the peer.
         if !volume.has_confirmed() {
@@ -708,6 +781,9 @@ impl Primary {
             // Fixed roles have no witness that could keep the proof.
             Request::Degraded(_)
             | Request::Replace(..)
+            | Request::Form
+            | Request::Evacuate(..)
+            | Request::Roles
             | Request::ReplacementPlan
             | Request::Install(_) => Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP)),
             request => self.execute(scoped(session, request)),
@@ -885,7 +961,7 @@ pub fn mode(input: &str) -> io::Result<u16> {
 }
 
 /// A number of seconds, or a number with a unit.
-fn duration(input: &str) -> io::Result<u64> {
+pub(crate) fn duration(input: &str) -> io::Result<u64> {
     let (digits, unit) = match input.as_bytes().last() {
         Some(b's') => (&input[..input.len() - 1], 1),
         Some(b'm') => (&input[..input.len() - 1], 60),
@@ -1039,6 +1115,12 @@ pub fn run(args: Vec<OsString>) -> io::Result<()> {
                 crate::rpc::Client::elected(text(pair)?, Path::new(a), Path::new(b))?,
                 rest,
             )
+        } else if socket == Path::new("--pool") {
+            let [pair, file, rest @ ..] = rest else {
+                return Err(invalid(HELP));
+            };
+            let client = crate::rpc::Client::pooled(text(pair)?, Path::new(file))?;
+            (client, rest)
         } else {
             (crate::rpc::Client::fixed(socket)?, rest)
         };
@@ -1075,6 +1157,36 @@ pub fn run(args: Vec<OsString>) -> io::Result<()> {
                 Path::new(peer),
                 Path::new(witness),
             );
+        }
+        ("host", [pair, host, file]) => {
+            return crate::host::serve(socket, text(pair)?, text(host)?, Path::new(file));
+        }
+        ("form", []) => {
+            return match call(socket, Request::Form) {
+                Err(e) if e.raw_os_error() == Some(libc::EEXIST) => {
+                    Err(invalid("this host already belongs to a pool"))
+                }
+                result => result.map(|_| ()),
+            };
+        }
+        ("evacuate" | "readmit", [host]) => {
+            let request = Request::Evacuate(text(host)?.into(), cmd == "evacuate");
+            return match call(socket, request) {
+                Err(e) if e.raw_os_error() == Some(libc::ENOENT) => {
+                    Err(invalid("this host is not in the pool file of the primary"))
+                }
+                result => result.map(|_| ()),
+            };
+        }
+        ("roles", []) => {
+            let Reply::Roles(roles) = call(socket, Request::Roles)? else {
+                return Err(invalid("expected roles"));
+            };
+            let mut out = io::stdout().lock();
+            for line in roles.lines {
+                writeln!(out, "{line}")?;
+            }
+            return writeln!(out, "local: copy={} arbiter={}", roles.copy, roles.arbiter);
         }
         ("witness", [pair]) => return crate::mandate::witness(socket, text(pair)?),
         ("reconfigure", [pair, generation, a, b, c]) => {

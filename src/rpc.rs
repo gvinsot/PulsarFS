@@ -25,7 +25,7 @@ pub const MAINTENANCE_TIMEOUT: u64 = 120;
 // The primary bounds its own wait by the volume size, which clients do not know.
 const COMPACT_TIMEOUT: u64 = 24 * 60 * 60;
 // Reject older replicas before publishing records they cannot replay.
-const MAGIC: &[u8; 4] = b"PF13";
+const MAGIC: &[u8; 4] = b"PF14";
 
 pub fn invalid(reason: impl ToString) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, reason.to_string())
@@ -134,14 +134,23 @@ struct Session {
 
 struct Election {
     pair: String,
-    other: PathBuf,
+    places: Places,
     known: Mutex<Known>,
 }
 
-#[derive(Default, Clone, Copy)]
+/// Where the copies can be.
+enum Places {
+    /// The API sockets of A and B.
+    Pair([PathBuf; 2]),
+    /// All hosts in this file. The last valid list remains in use.
+    Pool(PathBuf, Mutex<Vec<PathBuf>>),
+}
+
+#[derive(Default, Clone)]
 struct Known {
     term: u64,
-    primary: Option<Id>,
+    // The API socket of the primary.
+    primary: Option<PathBuf>,
     confirmed: u64,
 }
 
@@ -156,6 +165,8 @@ pub fn needs_write(request: &Request) -> bool {
         | Request::Compact(_)
         | Request::Sync
         | Request::Degraded(_)
+        | Request::Form
+        | Request::Evacuate(..)
         | Request::Install(_)
         | Request::Replace(..) => true,
         Request::Lease(_, Action::Open(_) | Action::Close(_) | Action::Renew(_) | Action::End)
@@ -175,6 +186,7 @@ pub fn needs_write(request: &Request) -> bool {
         // know the volumes of this node. Repeating a report is harmless.
         | Request::Report { .. }
         | Request::Sessions(_)
+        | Request::Roles
         | Request::ReplacementPlan
         | Request::Discover => false,
     }
@@ -190,6 +202,8 @@ pub fn administrative(request: &Request) -> bool {
         | Request::Degraded(_)
         | Request::Replace(..)
         | Request::ReplacementPlan
+        | Request::Form
+        | Request::Evacuate(..)
         | Request::Install(_) => true,
         Request::Lookup(_)
         | Request::Stat(_)
@@ -207,6 +221,7 @@ pub fn administrative(request: &Request) -> bool {
         | Request::Volume(_)
         | Request::Status
         | Request::Discover
+        | Request::Roles
         | Request::Report { .. }
         | Request::Sessions(_) => false,
     }
@@ -292,7 +307,26 @@ impl Client {
             session: Arc::default(),
             election: Some(Arc::new(Election {
                 pair: pair.into(),
-                other: std::path::absolute(b)?,
+                places: Places::Pair([std::path::absolute(a)?, std::path::absolute(b)?]),
+                known: Mutex::default(),
+            })),
+        })
+    }
+
+    /// Client of a pool. The primary can be on any host, also on one that the
+    /// operator adds to the file later.
+    pub fn pooled(pair: &str, file: &Path) -> io::Result<Self> {
+        if pair.is_empty() {
+            return Err(invalid("expected a pair name"));
+        }
+        let file = std::path::absolute(file)?;
+        let hosts = Mutex::new(pool_sockets(&file)?);
+        Ok(Self {
+            socket: file.clone(),
+            session: Arc::default(),
+            election: Some(Arc::new(Election {
+                pair: pair.into(),
+                places: Places::Pool(file, hosts),
                 known: Mutex::default(),
             })),
         })
@@ -301,12 +335,12 @@ impl Client {
     pub fn arguments(&self) -> Vec<&std::ffi::OsStr> {
         match &self.election {
             None => vec![self.socket.as_os_str()],
-            Some(e) => vec![
-                "--ha".as_ref(),
-                e.pair.as_ref(),
-                self.socket.as_os_str(),
-                e.other.as_os_str(),
-            ],
+            Some(e) => match &e.places {
+                Places::Pair([a, b]) => {
+                    vec!["--ha".as_ref(), e.pair.as_ref(), a.as_ref(), b.as_ref()]
+                }
+                Places::Pool(file, _) => vec!["--pool".as_ref(), e.pair.as_ref(), file.as_ref()],
+            },
         }
     }
 
@@ -361,7 +395,7 @@ impl Client {
         let write = needs_write(&request);
         let mut scan = false;
         while Instant::now() < deadline {
-            if let Some((mut connection, access)) = election.route(&self.socket, deadline, scan)? {
+            if let Some((mut connection, access)) = election.route(deadline, scan)? {
                 if write && access == Access::Read {
                     return Err(io::Error::from_raw_os_error(libc::EROFS));
                 }
@@ -402,8 +436,33 @@ impl Client {
     }
 }
 
+/// The API sockets of all hosts in a pool file.
+fn pool_sockets(file: &Path) -> io::Result<Vec<PathBuf>> {
+    let pool = crate::pool::Pool::load(file)?;
+    Ok(pool.hosts.iter().map(|h| h.path.join("api.sock")).collect())
+}
+
 impl Election {
-    fn probe(&self, id: Id, path: &Path, deadline: Instant) -> io::Result<(Connection, Status)> {
+    /// The sockets to try, with the expected copy if its place is fixed.
+    fn targets(&self, scan: bool) -> Vec<(Option<Id>, PathBuf)> {
+        match &self.places {
+            Places::Pair([a, b]) => vec![(Some(Id::A), a.clone()), (Some(Id::B), b.clone())],
+            Places::Pool(file, hosts) => {
+                let mut hosts = hosts.lock().unwrap();
+                if scan && let Ok(current) = pool_sockets(file) {
+                    *hosts = current;
+                }
+                hosts.iter().map(|path| (None, path.clone())).collect()
+            }
+        }
+    }
+
+    fn probe(
+        &self,
+        id: Option<Id>,
+        path: &Path,
+        deadline: Instant,
+    ) -> io::Result<(Connection, Id, Status)> {
         let mut connection = Connection::connect(path, deadline.min(Instant::now() + PROBE))?;
         let Ok(Reply::Identity {
             pair,
@@ -413,44 +472,40 @@ impl Election {
         else {
             return Err(invalid("expected an elected PulsarFS node"));
         };
-        if pair != self.pair || member != id {
+        let misplaced = id.is_some_and(|id| member != id);
+        if pair != self.pair || misplaced && status.access != Access::None {
             return Err(invalid(format!(
                 "wrong pair or member on {}",
                 path.display()
             )));
         }
-        Ok((connection, status))
+        if misplaced {
+            // A route of an instance can lead to a former holder for a moment.
+            return Err(io::Error::other("this host does not hold the copy"));
+        }
+        Ok((connection, member, status))
     }
 
-    fn route(
-        &self,
-        a: &Path,
-        deadline: Instant,
-        scan: bool,
-    ) -> io::Result<Option<(Connection, Access)>> {
-        let previous = *self.known.lock().unwrap();
-        let mut order = [(Id::A, a), (Id::B, self.other.as_path())];
-        if previous.primary == Some(Id::B) {
-            order.reverse();
-        }
+    fn route(&self, deadline: Instant, scan: bool) -> io::Result<Option<(Connection, Access)>> {
+        let previous = self.known.lock().unwrap().clone();
+        let mut order = self.targets(scan);
+        order.sort_by_key(|(_, path)| previous.primary.as_ref() != Some(path));
         let mut candidate = None;
         let mut highest = previous.term;
         // A managed replacement publishes an independent API forward at
         // the witness. Try it only if neither original path still serves.
-        let via = order.map(|(id, path)| (id, path.as_os_str().to_owned()));
-        let via = via.map(|(id, mut path)| {
-            path.push(".via-c");
-            (id, PathBuf::from(path))
-        });
-        for (index, (id, path)) in order
-            .into_iter()
-            .chain(via.iter().map(|(id, path)| (*id, path.as_path())))
-            .enumerate()
-        {
-            if index >= 2 && candidate.is_some() {
+        let direct = order.len();
+        if let Places::Pair(_) = self.places {
+            order.extend_from_within(..);
+            for (_, path) in &mut order[direct..] {
+                path.as_mut_os_string().push(".via-c");
+            }
+        }
+        for (index, (id, path)) in order.into_iter().enumerate() {
+            if index >= direct && candidate.is_some() {
                 break;
             }
-            let (connection, status) = match self.probe(id, path, deadline) {
+            let (connection, id, status) = match self.probe(id, &path, deadline) {
                 Ok(result) => result,
                 Err(e) if e.kind() == io::ErrorKind::InvalidData => return Err(e),
                 Err(_) => continue,
@@ -472,8 +527,8 @@ impl Election {
             {
                 return Err(invalid("conflicting PulsarFS mandates"));
             }
-            let cached = previous.primary == Some(id) && previous.term == status.term;
-            candidate = Some((id, connection, status));
+            let cached = previous.primary.as_ref() == Some(&path) && previous.term == status.term;
+            candidate = Some((path, connection, status));
             if cached && !scan {
                 break;
             }
@@ -485,7 +540,7 @@ impl Election {
             known.term = highest;
             known.primary = None;
         }
-        let Some((id, connection, status)) = candidate else {
+        let Some((path, connection, status)) = candidate else {
             return Ok(None);
         };
         if status.term < known.term {
@@ -496,10 +551,10 @@ impl Election {
             // A concurrent request observed a newer snapshot. Probe again.
             return Ok(None);
         }
-        if known.primary.is_some_and(|old| old != id) || confirmed < known.confirmed {
+        if known.primary.as_ref().is_some_and(|old| *old != path) || confirmed < known.confirmed {
             return Err(io::Error::from_raw_os_error(libc::ESTALE));
         }
-        known.primary = Some(id);
+        known.primary = Some(path);
         known.confirmed = confirmed;
         Ok(Some((connection, status.access)))
     }

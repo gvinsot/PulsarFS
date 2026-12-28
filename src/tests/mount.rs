@@ -2,6 +2,7 @@
 //! covers opens and releases on two mounts without /dev/fuse or privileges.
 #[cfg(debug_assertions)]
 mod ha;
+mod pool;
 
 use super::*;
 use crate::mount;

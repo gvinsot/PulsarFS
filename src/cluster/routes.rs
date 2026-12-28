@@ -39,6 +39,12 @@ impl Port {
         }
     }
 
+    /// The name of its socket on a host that can have any role.
+    pub fn socket(self) -> &'static str {
+        let path = self.path();
+        path.rsplit('/').next().unwrap_or(path)
+    }
+
     fn serves(self, slot: Slot) -> bool {
         matches!(
             self,
@@ -73,6 +79,19 @@ impl Port {
     }
 }
 
+impl Port {
+    /// The same if the primary assigns the roles. Every host that may store
+    /// data can become primary, and a host that was offline cannot know which
+    /// one it is now. The services then check the composition themselves.
+    pub fn admit_member(self, data: bool) -> Result<Access, String> {
+        match self {
+            _ if data => Ok(Access::Full),
+            Port::Api => Ok(Access::Files),
+            _ => Err("only hosts that may store data vote and replicate".into()),
+        }
+    }
+}
+
 /// What another machine may send to a local service.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Access {
@@ -86,13 +105,15 @@ pub enum Access {
 }
 
 /// Where a local socket leads.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub enum Target {
     Role(Slot, Port),
     /// The other copy, from the point of view of the local one.
     Peer,
     /// The local copy or, elsewhere, first the one that is primary.
     Submit,
+    /// A service of this host, whatever its role is.
+    Member(String, Port),
 }
 
 pub const ROUTES: [(&str, Target); 9] = [
@@ -218,8 +239,45 @@ impl Instance {
         UnixStream::connect(self.dir.join(port.path()))
     }
 
+    /// Connect to the local service that can have any role.
+    pub fn member(&self, port: Port) -> io::Result<UnixStream> {
+        if !self.state.lock().unwrap().is_automatic() {
+            return Err(invalid("the roles of this cluster are fixed"));
+        }
+        UnixStream::connect(self.dir.join(super::MEMBER).join(port.socket()))
+    }
+
+    fn reach_member(&self, name: &str, port: Port) -> io::Result<UnixStream> {
+        if name == self.name {
+            return self.member(port);
+        }
+        let state = self.state.lock().unwrap();
+        let host = state.host(name).ok_or_else(|| invalid("unknown host"))?;
+        if let Some(report) = state.online(name)
+            && host.dir.as_ref().is_some_and(|dir| *dir != report.dir)
+        {
+            return Err(invalid("another directory is authorized"));
+        }
+        drop(state);
+        self.connect(name, Call::Member(port))
+    }
+
+    fn connect(&self, name: &str, call: Call) -> io::Result<UnixStream> {
+        match self.ask(name, call)? {
+            (Answer::Connected, stream) => Ok(stream),
+            (Answer::Refused(reason), _) => Err(invalid(reason)),
+            _ => Err(invalid("unexpected answer")),
+        }
+    }
+
     fn reach(&self, slot: Slot, port: Port) -> io::Result<UnixStream> {
         let state = self.state.lock().unwrap();
+        if state.is_automatic() {
+            let host = state.host_of(slot).map(String::from);
+            drop(state);
+            let host = host.ok_or_else(|| invalid(format!("nobody has role {slot}")))?;
+            return self.reach_member(&host, port);
+        }
         let charter = state.record.charter();
         let charter = charter.ok_or_else(|| invalid("the cluster has no roles yet"))?;
         let (generation, name) = (charter.generation, charter.member(slot).name.clone());
@@ -232,16 +290,13 @@ impl Instance {
             slot,
             port,
         };
-        match self.ask(&name, call)? {
-            (Answer::Connected, stream) => Ok(stream),
-            (Answer::Refused(reason), _) => Err(invalid(reason)),
-            _ => Err(invalid("unexpected answer")),
-        }
+        self.connect(&name, call)
     }
 
-    fn open(&self, target: Target) -> io::Result<UnixStream> {
-        match target {
+    fn open(&self, target: &Target) -> io::Result<UnixStream> {
+        match *target {
             Target::Role(slot, port) => self.reach(slot, port),
+            Target::Member(ref host, port) => self.reach_member(host, port),
             Target::Peer => {
                 let running = self.state.lock().unwrap().running;
                 let other = match running {
@@ -251,6 +306,10 @@ impl Instance {
                 };
                 self.reach(other, Port::Peer)
             }
+            Target::Submit if self.state.lock().unwrap().is_automatic() => {
+                // Any host can be primary, so the client looks for it.
+                Err(invalid("no fixed copy"))
+            }
             Target::Submit => {
                 let (first, second) = self.state.lock().unwrap().entry();
                 // Nothing has been sent yet, so another copy can be tried.
@@ -258,6 +317,25 @@ impl Instance {
                     .or_else(|_| self.reach(second, Port::Submit))
             }
         }
+    }
+
+    /// The client that finds the primary, among two copies or all hosts.
+    fn discovery(&self, pair: Client) -> io::Result<Client> {
+        if !self.state.lock().unwrap().is_automatic() {
+            return Ok(pair);
+        }
+        if let Some(client) = self.client.get() {
+            return Ok(client.clone());
+        }
+        let list = self.dir.join(super::POOL);
+        // A new machine writes the list just after it has learned the roles.
+        for _ in 0..4 {
+            if !list.exists() {
+                thread::sleep(super::TICK);
+            }
+        }
+        let client = Client::pooled(&self.cluster, &list)?;
+        Ok(self.client.get_or_init(|| client).clone())
     }
 
     pub fn route(self: &Arc<Self>, name: &str, target: Target) -> io::Result<()> {
@@ -272,6 +350,7 @@ impl Instance {
             None
         };
         let instance = Arc::clone(self);
+        let target = Arc::new(target);
         thread::spawn(move || {
             for client in listener.incoming() {
                 let Ok(client) = client else {
@@ -280,10 +359,11 @@ impl Instance {
                 };
                 let instance = Arc::clone(&instance);
                 let fallback = fallback.clone();
+                let target = Arc::clone(&target);
                 thread::spawn(move || {
                     // The client sees a closed connection, like without a
                     // tunnel. `pulsarfs cluster` explains the cause.
-                    if let Ok(server) = instance.open(target) {
+                    if let Ok(server) = instance.open(&target) {
                         let _ = splice(&client, &server);
                     } else if let Some(api) = fallback {
                         // Do not queue a request from an unadmitted instance
@@ -293,7 +373,9 @@ impl Instance {
                         }
                         // Only connection setup failed. Never fall back after
                         // splice has started forwarding the client's bytes.
-                        let _ = submit(&client, &api);
+                        if let Ok(api) = instance.discovery(api) {
+                            let _ = submit(&client, &api);
+                        }
                     }
                 });
             }

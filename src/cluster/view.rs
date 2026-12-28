@@ -11,6 +11,7 @@ pub struct View {
     cluster: String,
     state: String,
     generation: u32,
+    automatic: bool,
     term: u64,
     primary: String,
     copies: u8,
@@ -51,6 +52,11 @@ impl View {
             .iter()
             .find(|h| h.name == name && h.id == Some(id))
             .ok_or_else(|| crate::rpc::invalid("wrong local instance"))?;
+        if self.automatic {
+            return Err(crate::rpc::invalid(
+                "the primary prepares the reserves of this cluster itself",
+            ));
+        }
         if self.generation == 0 || local.role != "reserve" || local.data != "yes" {
             return Err(crate::rpc::invalid("expected an eligible data reserve"));
         }
@@ -73,9 +79,9 @@ impl View {
         let charter = state.record.charter();
         let primary = state.primary();
         let mut names: Vec<_> = state.hosts.iter().map(|host| host.name.clone()).collect();
-        for member in charter.iter().flat_map(|c| &c.members) {
-            if !names.contains(&member.name) {
-                names.push(member.name.clone());
+        for holder in SLOTS.into_iter().filter_map(|slot| state.host_of(slot)) {
+            if !names.iter().any(|name| name == holder) {
+                names.push(holder.into());
             }
         }
         if !names.contains(&state.record.name) {
@@ -86,12 +92,16 @@ impl View {
         // The primary knows best why changes or reads are not possible.
         let mut reasons = Vec::new();
         for slot in SLOTS {
-            let Some(name) = charter.map(|c| &c.member(slot).name) else {
+            if charter.is_none() {
                 break;
+            }
+            let Some(name) = state.host_of(slot) else {
+                reasons.push(format!("nobody has role {slot}"));
+                continue;
             };
             match state.online(name) {
                 None => reasons.push(format!("host {name} with role {slot} is offline")),
-                Some(report) if report.running != Some(slot) => reasons.push(format!(
+                Some(report) if !state.runs(report, slot) => reasons.push(format!(
                     "role {slot} does not run on host {name}: {}",
                     report.problem
                 )),
@@ -126,13 +136,13 @@ impl View {
             cluster: state.record.cluster.clone(),
             state: label.into(),
             generation: charter.map_or(0, |c| c.generation),
+            automatic: state.is_automatic(),
             term: primary.map_or(0, |(_, status)| status.term),
-            primary: match (charter, primary) {
-                (Some(charter), Some((slot, _))) => charter.member(slot).name.clone(),
-                _ => dash(),
-            },
+            primary: primary
+                .and_then(|(slot, _)| state.host_of(slot))
+                .map_or_else(dash, String::from),
             copies: primary.map_or(0, |(_, status)| status.copies),
-            members: SLOTS.map(|slot| charter.map_or_else(dash, |c| c.member(slot).name.clone())),
+            members: SLOTS.map(|slot| state.host_of(slot).map_or_else(dash, String::from)),
             reason: reasons.join("; "),
             hosts,
         }
@@ -144,8 +154,10 @@ impl Line {
         let host = state.host(name);
         let seen = state.seen.get(name);
         let report = seen.and_then(|seen| seen.as_ref().ok());
-        let charter = state.record.charter();
-        let slot = charter.and_then(|c| c.slot(name));
+        let slot = state.roles(name).first().copied();
+        let automatic = state.is_automatic();
+        let config = state.composition.as_ref();
+        let evacuated = config.is_some_and(|config| config.drained.contains(name));
         let status = report.and_then(|report| report.status.as_ref());
         let known = &state.record.known;
         let refused = |slot| host.and_then(|host| refusal(host, seen, known, slot));
@@ -161,6 +173,13 @@ impl Line {
         };
         let service = match (report, status) {
             (None, _) => dash(),
+            (Some(report), _) if automatic => match (&report.roles, slot) {
+                (None, _) if report.copy => "starting".into(),
+                (None, _) => dash(),
+                (Some(roles), Some(Slot::C)) if roles.arbiter == "arbiter" => "witness".into(),
+                (Some(roles), Some(Slot::C)) => roles.arbiter.clone(),
+                (Some(roles), _) => roles.copy.clone(),
+            },
             (Some(_), Some(status)) => status.role.clone(),
             (Some(report), None) => match report.running {
                 Some(Slot::C) => "witness".into(),
@@ -212,6 +231,7 @@ impl Line {
             role: match (slot, host) {
                 (Some(slot), _) => slot.to_string(),
                 (None, None) => "unlisted".into(),
+                (None, _) if evacuated => "evacuated".into(),
                 (None, Some(host)) if host.stores() => "reserve".into(),
                 _ => "client".into(),
             },
@@ -223,9 +243,10 @@ impl Line {
             witness: eligible(Slot::C),
             free: report.map(|report| report.free),
             // An operator needs the identity of a lost holder.
-            id: report
-                .map(|report| report.id)
-                .or_else(|| Some(charter?.member(slot?).id)),
+            id: report.map(|report| report.id).or_else(|| {
+                let charter = state.record.charter().filter(|_| !automatic)?;
+                Some(charter.member(slot?).id)
+            }),
             disk: status.and_then(|status| status.disk),
             standby: report.and_then(|r| r.standby.clone()),
             machine: report.map_or_else(dash, |report| report.machine.clone()),
@@ -248,13 +269,18 @@ impl fmt::Display for View {
         let [a, b, witness] = &self.members;
         writeln!(
             f,
-            "cluster={} state={} generation={} term={} primary={} copies={} a={a} b={b} witness={witness} reason={:?}",
+            "cluster={} state={} generation={} term={} primary={} copies={}{} a={a} b={b} witness={witness} reason={:?}",
             self.cluster,
             self.state,
             self.generation,
             self.term,
             self.primary,
             self.copies,
+            if self.automatic {
+                " recovery=automatic"
+            } else {
+                ""
+            },
             self.reason
         )?;
         for host in &self.hosts {

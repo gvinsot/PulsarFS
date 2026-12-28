@@ -24,9 +24,37 @@ fn report(name: &str, hosts: &[Host]) -> Report {
         certificate: None,
         running: None,
         status: None,
+        roles: None,
         copy: false,
         standby: None,
         problem: String::new(),
+    }
+}
+
+#[test]
+fn automatic_recovery_is_one_strict_line() {
+    assert_eq!(settings(LIST).unwrap(), None);
+    let text = format!("recovery=automatic lost=6s preload=1m # comment\n{LIST}");
+    let hosts = parse(&text).unwrap();
+    assert_eq!(hosts, parse(LIST).unwrap());
+    let recovery = settings(&text).unwrap().unwrap();
+    // Only storage hosts can get a role.
+    let pool = recovery.pool(&hosts, |name| Path::new("hosts").join(name));
+    let pool = crate::pool::Pool::parse(&pool, Path::new("/x")).unwrap();
+    let names: Vec<_> = pool.hosts.iter().map(|h| h.name.as_str()).collect();
+    assert_eq!(names, ["h1", "h2", "h3"]);
+    assert_eq!(pool.hosts[1].path, Path::new("/x/hosts/h2"));
+    assert_eq!(pool.lost, Duration::from_secs(6));
+    assert_eq!(pool.preload, Some(Duration::from_secs(60)));
+    for bad in [
+        "recovery=maybe",
+        "lost=6s",
+        "recovery=automatic lost",
+        "recovery=automatic lost=1s",
+        "recovery=automatic other=1s",
+        "recovery=automatic\nrecovery=automatic",
+    ] {
+        assert!(settings(bad).is_err(), "{bad}");
     }
 }
 
@@ -528,6 +556,10 @@ struct Machines {
 
 impl Machines {
     fn new() -> Self {
+        Self::founded(1)
+    }
+
+    fn founded(generation: u32) -> Self {
         let root = directory();
         let list = "h0 roles=data\nh1 roles=data\nh2 roles=witness\nh3 roles=data\nw\n";
         let hosts = parse(list).unwrap();
@@ -542,7 +574,12 @@ impl Machines {
                 let socket = routes.join(format!("{}.sock", host.name));
                 std::os::unix::fs::symlink(dir.join(SOCKET), socket).unwrap();
                 let instance = Instance::new(record, dir, "m".into(), routes);
-                instance.state.lock().unwrap().hosts = hosts.clone();
+                let mut state = instance.state.lock().unwrap();
+                state.hosts = hosts.clone();
+                if generation == AUTOMATIC {
+                    state.recovery = settings("recovery=automatic").unwrap();
+                }
+                drop(state);
                 instance.observe();
                 Arc::new(instance)
             })
@@ -560,7 +597,7 @@ impl Machines {
         let voter = machines.all[0].state.lock().unwrap().record.clone();
         let members = [0, 1, 2].map(|i| machines.all[i].own());
         let wanted = Charter {
-            generation: 1,
+            generation,
             members,
         };
         let ballot = voter.next_ballot((0, 0)).unwrap();
@@ -779,6 +816,50 @@ fn a_name_without_its_key_opens_nothing() {
     holder.note(&mut state, &report, &who);
     assert_eq!(state.record.known["h0"], known["h0"]);
     assert_eq!(state.record.charter().cloned(), before);
+}
+
+#[test]
+fn most_storage_hosts_prove_the_roles_after_the_first_holders_are_gone() {
+    let try_with = |generation, reports: usize, wrong_identity: bool| {
+        let m = Machines::founded(generation);
+        let w = &m.all[4];
+        let mut state = w.state.lock().unwrap();
+        let proof = state.record.certificate.take().unwrap();
+        // Two founders have returned with new directories since.
+        for name in ["h0", "h2"] {
+            state.record.known.insert(name.into(), 7);
+        }
+        let hosts = state.hosts.clone();
+        let refused = state.record.learn(&w.dir, &hosts, &proof);
+        assert!(refused.is_err());
+        for (i, name) in ["h0", "h1", "h2", "h3"].into_iter().enumerate() {
+            let mut answer = report(name, &hosts);
+            answer.id = state.record.known[name];
+            if wrong_identity {
+                answer.id += 1;
+            }
+            answer.certificate = (i < reports).then(|| proof.clone());
+            state.seen.insert(name.into(), Ok(answer));
+        }
+        confirmed(&state.record, &hosts, &state.seen, &proof)
+    };
+    assert!(try_with(AUTOMATIC, 3, false));
+    assert!(!try_with(AUTOMATIC, 2, false));
+    assert!(!try_with(AUTOMATIC, 4, true));
+    // With fixed roles, the operator has to name the former identities.
+    assert!(!try_with(1, 4, false));
+}
+
+#[test]
+fn only_data_hosts_reach_the_votes_of_automatic_recovery() {
+    use super::routes::Access;
+    for port in [Port::Peer, Port::Witness, Port::Api] {
+        assert_eq!(port.admit_member(true), Ok(Access::Full));
+    }
+    assert_eq!(Port::Api.admit_member(false), Ok(Access::Files));
+    for port in [Port::Peer, Port::Witness, Port::Submit] {
+        assert!(port.admit_member(false).is_err());
+    }
 }
 
 #[test]

@@ -400,6 +400,7 @@ fn inspect(
     donor: Id,
 ) -> io::Result<()> {
     let mut reply = Answer {
+        offer: None,
         granted: false,
         term: 0,
         proof: None,

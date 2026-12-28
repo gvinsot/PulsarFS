@@ -15,6 +15,7 @@ a different host or directory.
 | Two machines, fixed primary | [Forward private sockets over SSH](two-hosts.md) |
 | Two copies and a witness | [Elect a primary and configure HA clients](high-availability.md) |
 | Any number of machines | [Run one instance per machine and assign the roles](cluster.md) |
+| Any number of machines, roles that move | [Replace lost hosts automatically](pool.md) |
 | Test Swarm | [Install the driver and run the example stack](docker-swarm.md) |
 
 ## Use the file system
@@ -37,6 +38,7 @@ a different host or directory.
 | A storage host is lost | [Replace it from the survivor](replace-host.md) |
 | Keep spare capacity for either data slot | [Prepare an SSH host](replace-host.md#prepare-a-standby) or [manage private forwards](ha-recovery.md#keep-a-standby-for-either-copy) |
 | The disk of a copy is lost or damaged | [Rebuild it from the other copy](ha-recovery.md#replace-a-lost-disk) |
+| A host is lost or needs maintenance, with automatic recovery | [Roles that move](pool.md#what-happens-after-a-failure) and [evacuation](pool.md#evacuate-a-host) |
 | The primary shows `divergent` | [Compare both histories](ha-recovery.md#examine-a-different-history) |
 | A mount or Docker node disappeared | [Inspect sessions](locks.md#exclude-a-lost-client) and [volumes in use](docker-swarm.md#volumes-in-use) |
 | A deletion did not free space | [Logical quota](storage.md#reclaim-deleted-files) and [disk usage](storage.md#compact-the-journals) |

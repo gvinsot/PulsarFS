@@ -1,25 +1,28 @@
 //! A copy that can become primary. One thread owns the volume and handles the
 //! requests of clients or of the current primary, one at a time. Votes have
 //! their own threads, so that long operations do not end a mandate.
+mod reorganize;
+
 use crate::fs::{Reply, Request};
 use crate::journal::{Head, Source, Volume};
 use crate::mandate::{
     Access, Action, Allowance, Answer, Authority, Id, Message, Origin, RENEW, STORE, Voter, ask,
     ask_all, failpoint,
 };
+use crate::rebuild::Target;
 use crate::rpc::{PEER_TIMEOUT, configure, decode, encode, invalid, receive, send};
 use crate::service::{Link, Primary, bind, certify, follow};
 use std::io;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::mpsc::{RecvTimeoutError, SyncSender, sync_channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 const TICK: Duration = Duration::from_millis(200);
 
-enum Event {
+pub(crate) enum Event {
     Client {
         stream: UnixStream,
         request: Request,
@@ -27,19 +30,19 @@ enum Event {
         discovered: bool,
     },
     Snapshot(Option<Head>, SyncSender<io::Result<Source>>),
-    Inspected(UnixStream, u64, Request, io::Result<Answer>),
+    Inspected(UnixStream, u64, Request, Box<io::Result<Answer>>),
     // The connection thread has already accepted this mandate.
-    Session(UnixStream, Message),
+    Session(UnixStream, Box<Message>),
+    // The primary cannot use the copy of this reserve.
+    Archive,
 }
 
 pub(crate) struct Node {
     primary: Primary,
     authority: Arc<Authority>,
-    peer: PathBuf,
-    witness: PathBuf,
-    name: Id,
     // Next attempt to be elected, or to reach the other copy as primary.
     retry_at: Instant,
+    reorganization: reorganize::Progress,
 }
 
 /// Compare the local copy with all the evidence. Return whether the last
@@ -52,7 +55,9 @@ pub(crate) fn examine(
 ) -> Result<bool, String> {
     let head = volume.head().map_err(|e| e.to_string())?;
     let mut certain = !authority.authored() || volume.confirmed().as_ref() == Some(&head);
-    let mut established = false;
+    // The operator chose the first copy of a pool.
+    let mut established = authority.is_solo();
+    certain |= established;
     let mut equal = false;
     let keep = "Keep both journals for diagnosis";
     for (voter, answer) in answers {
@@ -108,6 +113,7 @@ pub(crate) fn examine(
 }
 
 impl Node {
+    /// Copy `name` of a pair with fixed places.
     pub(crate) fn new(
         volume: Volume,
         authority: Arc<Authority>,
@@ -115,25 +121,26 @@ impl Node {
         peer: &Path,
         witness: &Path,
     ) -> io::Result<Self> {
-        authority.publish(&volume);
-        let link = Link::Elected {
-            socket: peer.into(),
-            witness: witness.into(),
-            authority: Arc::clone(&authority),
-        };
-        Ok(Self {
-            primary: Primary::new(volume, link)?,
-            authority,
-            peer: peer.into(),
-            witness: witness.into(),
-            name,
-            // Both copies often start together. Let one of them go first.
-            retry_at: Instant::now() + delay(name) - delay(Id::A),
-        })
+        authority.set_routes(peer, witness);
+        let mut node = Self::pooled(volume, authority)?;
+        // Both copies often start together. Let one of them go first.
+        node.retry_at = Instant::now() + delay(name) - delay(Id::A);
+        Ok(node)
     }
 
-    fn voters(&self) -> [(Voter, &Path); 2] {
-        [(Voter::Peer, &self.peer), (Voter::Witness, &self.witness)]
+    /// The copy of a host in a pool, with or without a seat.
+    pub(crate) fn pooled(volume: Volume, authority: Arc<Authority>) -> io::Result<Self> {
+        authority.publish(&volume);
+        let link = Link::Elected(Target {
+            authority: Arc::clone(&authority),
+            host: None,
+        });
+        Ok(Self {
+            primary: Primary::new(volume, link)?,
+            retry_at: Instant::now() + delay(authority.name()) - delay(Id::A),
+            authority,
+            reorganization: reorganize::Progress::default(),
+        })
     }
 
     /// Try to become primary. Every step can be interrupted: a restart only
@@ -141,30 +148,39 @@ impl Node {
     pub(crate) fn elect(&mut self, term: u64) -> Result<(), String> {
         let head = self.primary.volume.head().map_err(|e| e.to_string())?;
         let survey = ask_all(
-            &self.voters(),
+            &self.authority.voters(),
             &self.authority.campaign(term, head.clone(), false),
             RENEW,
         );
         let mut answers = Vec::new();
         for (voter, _, answer) in survey {
+            // Another host may have the seat of this one by now.
+            self.authority
+                .learn_composition(&answer)
+                .map_err(|e| e.to_string())?;
             let answer = self.authority.screen(voter, answer);
             self.authority.saw(answer.term);
             self.authority.note(&answer);
             answers.push((voter, answer));
         }
-        if answers.is_empty() {
+        let solo = self.authority.is_solo();
+        if answers.is_empty() && !solo {
             return Err(no_votes(&answers));
         }
         let first = self.authority.is_new();
+        if first && self.authority.is_pooled() {
+            return Err("this host no longer holds a copy with a vote".into());
+        }
         if !first {
             examine(&self.primary.volume, &self.authority, &answers)?;
         }
         let voters: Vec<_> = self
+            .authority
             .voters()
             .into_iter()
             .filter(|(voter, _)| answers.iter().any(|(v, a)| v == voter && a.granted))
             .collect();
-        if voters.is_empty() || first && voters.len() < 2 {
+        if voters.is_empty() && !solo || first && voters.len() < 2 {
             return Err(no_votes(&answers));
         }
 
@@ -181,7 +197,7 @@ impl Node {
             answers.retain(|(v, _)| *v != voter);
             answers.push((voter, answer));
         }
-        if votes.is_empty() || first && votes.len() < 2 {
+        if votes.is_empty() && !solo || first && votes.len() < 2 {
             return Err(no_votes(&answers));
         }
         self.authority.start_pair(&answers)?;
@@ -192,7 +208,11 @@ impl Node {
         self.promote(term, &votes, &answers).inspect_err(|_| {
             // Do not make the other copy wait for the end of the promises.
             self.authority.abandon();
-            ask_all(&self.voters(), &self.authority.resign(term), RENEW);
+            ask_all(
+                &self.authority.voters(),
+                &self.authority.resign(term),
+                RENEW,
+            );
         })
     }
 
@@ -216,18 +236,22 @@ impl Node {
         if let Some(head) = volume.confirmed() {
             // Keep what this copy knows for a restart: the next line makes
             // its last record uncertain without such a proof.
-            self.authority.keep_proof(&head, self.name, Origin::Known)?;
+            self.authority
+                .keep_proof(&head, self.authority.name(), Origin::Known)?;
         }
         // From now on, the last record can be missing on the other copy.
         self.authority.set_authored(true).map_err(failed)?;
         failpoint("marked");
         self.authority.publish(volume);
-        if let Some(head) = volume.confirmed() {
+        if let Some(head) = volume.confirmed()
+            && !self.authority.is_solo()
+        {
             // A later primary must not hide what this one shows. One of the
             // voters of this term also takes part in every later election.
             // The witness gets a proof before the first change in any case.
             let voted = |voter| votes.iter().any(|(v, _)| *v == voter);
             let voters: Vec<_> = self
+                .authority
                 .voters()
                 .into_iter()
                 .filter(|(voter, _)| *voter == Voter::Witness || voted(*voter))
@@ -237,6 +261,10 @@ impl Node {
                 &self.authority.prove(term, head, Origin::Known),
                 STORE,
             );
+            // They now also know the composition of this term.
+            for (voter, sent, answer) in &stored {
+                self.authority.renewed(*voter, term, *sent, answer);
+            }
             if !stored.iter().any(|(v, _, a)| voted(*v) && a.granted) {
                 return Err("no voter could store the last confirmed change".into());
             }
@@ -245,7 +273,10 @@ impl Node {
         self.primary.promoted().map_err(failed)?;
         self.authority.set_reason("");
         self.authority.finish_promotion(term)?;
-        eprintln!("node: copy {} is primary in term {term}", self.name);
+        eprintln!(
+            "node: copy {} is primary in term {term}",
+            self.authority.name()
+        );
         Ok(())
     }
 
@@ -270,6 +301,11 @@ impl Node {
     fn respond(&mut self, term: u64, request: Request, discovered: bool) -> io::Result<Reply> {
         // A request can sit in the queue across an election. Only a
         // rejection before execution permits an HA client to reroute it.
+        if let Request::Form = request {
+            self.authority.form()?;
+            self.retry_at = Instant::now();
+            return Ok(Reply::Done);
+        }
         let current = self.authority.status();
         if discovered {
             if current.term != term || current.access == Access::None {
@@ -290,6 +326,7 @@ impl Node {
         }
         let reply = match request {
             Request::Degraded(allowance) => self.set_degraded(allowance)?,
+            Request::Evacuate(host, on) => self.evacuate(host, on)?,
             Request::ReplacementPlan => {
                 let (pair, member) = self.authority.identity();
                 let volume = &self.primary.volume;
@@ -300,7 +337,7 @@ impl Node {
                     instance: self.authority.instance,
                     disk: self.authority.disk().unwrap(),
                     old: self.authority.peer_disk(),
-                    witness: std::path::absolute(&self.witness)?,
+                    witness: std::path::absolute(self.route(Voter::Witness)?)?,
                     volumes: volume.volume_names(),
                     bytes: volume.bytes(),
                 })
@@ -320,9 +357,13 @@ impl Node {
     /// without it, and it applies at once to whichever copy is primary.
     fn set_degraded(&mut self, allowance: Option<Allowance>) -> io::Result<Reply> {
         let failed = |code| io::Error::from_raw_os_error(code);
+        if self.authority.is_pooled() {
+            return self.agree(|config| config.allowance = allowance);
+        }
         let term = self.authority.term().ok_or_else(|| failed(libc::EIO))?;
         let message = self.authority.allow(term, allowance);
-        let answer = ask(&self.witness, &message, STORE).map_err(|_| failed(libc::EHOSTUNREACH))?;
+        let witness = self.route(Voter::Witness)?;
+        let answer = ask(&witness, &message, STORE).map_err(|_| failed(libc::EHOSTUNREACH))?;
         self.authority.note(&answer);
         if !answer.granted {
             eprintln!("node: degraded mode not changed: {}", answer.reason);
@@ -358,7 +399,10 @@ impl Node {
             Request::Replace(name, disk) => (name, disk, None),
             _ => return Err(failed(libc::EINVAL)),
         };
-        if name == self.name {
+        if self.authority.is_pooled() {
+            return Err(failed(libc::EOPNOTSUPP));
+        }
+        if name == self.authority.name() {
             return Err(failed(libc::EINVAL));
         }
         if route.is_none() && self.authority.dir.join(".ha/job").try_exists()? {
@@ -395,20 +439,26 @@ impl Node {
             _ => (self.authority.replacement(term, disk), Reply::Done),
         };
         self.authority.fence(term, disk)?;
-        let answer = ask(&self.witness, &message, STORE).map_err(|_| failed(libc::EHOSTUNREACH))?;
+        let witness = self.route(Voter::Witness)?;
+        let answer = ask(&witness, &message, STORE).map_err(|_| failed(libc::EHOSTUNREACH))?;
         if !answer.granted {
             eprintln!("node: replacement not recorded: {}", answer.reason);
             return Err(failed(libc::EPERM));
         }
         failpoint("replacing");
         if let Some(route) = route {
-            crate::replace::switch(&self.peer, &route)?;
+            crate::replace::switch(&self.route(Voter::Peer)?, &route)?;
         }
         self.authority.replace(disk)?;
         if self.authority.term() != Some(term) {
             return Err(failed(libc::EIO));
         }
         Ok(reply)
+    }
+
+    fn route(&self, voter: Voter) -> io::Result<PathBuf> {
+        let missing = || io::Error::from_raw_os_error(libc::EHOSTUNREACH);
+        self.authority.route(voter).ok_or_else(missing)
     }
 
     /// Whether an attempt can complete the last change or reach both copies.
@@ -447,6 +497,7 @@ impl Node {
                 discovered,
             } if self.authority.term() == Some(term)
                 && self.authority.is_serving()
+                && !self.authority.is_pooled()
                 && (!discovered || self.authority.status().access == Access::Write) =>
             {
                 // A reserve may need to read back a large image. Clients and
@@ -455,7 +506,10 @@ impl Node {
                     Request::Install(i) => {
                         (crate::replace::route(&self.authority.dir, i.disk), i.disk)
                     }
-                    Request::Replace(_, disk) => (self.peer.clone(), *disk),
+                    Request::Replace(_, disk) => match self.route(Voter::Peer) {
+                        Ok(peer) => (peer, *disk),
+                        Err(e) => return eprintln!("node: {e}"),
+                    },
                     _ => unreachable!(),
                 };
                 let message = self.authority.message(term, Action::Inspect(disk));
@@ -466,13 +520,13 @@ impl Node {
                         &message,
                         Duration::from_secs(crate::rpc::MAINTENANCE_TIMEOUT),
                     );
-                    let _ = events.send(Event::Inspected(stream, term, request, result));
+                    let _ = events.send(Event::Inspected(stream, term, request, Box::new(result)));
                 });
                 return;
             }
             Event::Inspected(stream, term, request, answer) => {
                 let result = self
-                    .replace(term, request, answer)
+                    .replace(term, request, *answer)
                     .map_err(|e| e.raw_os_error().unwrap_or(libc::EIO));
                 encode(&result).and_then(|bytes| send(&stream, &bytes))
             }
@@ -490,7 +544,7 @@ impl Node {
             Event::Session(stream, message) => {
                 let result =
                     configure(&stream, PEER_TIMEOUT).and_then(|()| self.session(&stream, &message));
-                self.authority.set_progress(None);
+                self.authority.set_progress(false, None);
                 match result {
                     // The primary explains why it ended the session.
                     Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => Ok(()),
@@ -501,6 +555,7 @@ impl Node {
                     }
                 }
             }
+            Event::Archive => Ok(()),
         };
         if let Err(e) = result {
             eprintln!("node: {e}");
@@ -518,12 +573,13 @@ impl Node {
                 self.retry_at = Instant::now() + RENEW;
             }
             self.primary.reclaim(elapsed);
+            self.reorganize();
         } else if Instant::now() >= self.retry_at
             && let Some(term) = self.authority.next_term()
             && let Err(reason) = self.elect(term)
         {
             self.authority.set_reason(&reason);
-            self.retry_at = Instant::now() + delay(self.name);
+            self.retry_at = Instant::now() + delay(self.authority.name());
         }
         self.authority.publish(&self.primary.volume);
         self.primary.volume.head()?;
@@ -551,19 +607,19 @@ fn no_votes(answers: &[(Voter, Answer)]) -> String {
 
 /// Read a message from the other copy. Everything except a replication
 /// session is answered here, even while the volume is busy.
-fn vote(
-    stream: UnixStream,
-    authority: &Authority,
-    events: &SyncSender<Event>,
-    witness: &Path,
-) -> io::Result<()> {
+fn vote(stream: UnixStream, authority: &Authority, events: &SyncSender<Event>) -> io::Result<()> {
     configure(&stream, 5)?;
     let bytes = receive(&stream)?;
     if bytes == crate::replace::PROBE {
         return send(&stream, &encode(&authority.instance)?);
     }
     if bytes == crate::standby::MAGIC {
-        return crate::standby::export(&stream, authority, witness, |head| {
+        // The primary of a pool prepares its reserves itself.
+        let witness = authority
+            .route(Voter::Witness)
+            .filter(|_| !authority.is_pooled())
+            .ok_or_else(|| invalid("a standby needs a pair with fixed places"))?;
+        return crate::standby::export(&stream, authority, &witness, |head| {
             let (sender, receiver) = sync_channel(1);
             events
                 .send(Event::Snapshot(head, sender))
@@ -589,8 +645,13 @@ fn vote(
         };
         return events.send(event).map_err(io::Error::other);
     }
+    if answer.granted && matches!(message.action, Action::Archive) {
+        // Answer first: the copy is not available for a moment.
+        send(&stream, &encode(&answer)?)?;
+        return events.send(Event::Archive).map_err(io::Error::other);
+    }
     if answer.granted && matches!(message.action, Action::Replicate(_)) {
-        let event = Event::Session(stream, message);
+        let event = Event::Session(stream, Box::new(message));
         return events.send(event).map_err(io::Error::other);
     }
     send(&stream, &encode(&answer)?)
@@ -600,7 +661,8 @@ fn admit(
     stream: UnixStream,
     authority: &Authority,
     events: &SyncSender<Event>,
-    relay: Option<&Path>,
+    relay: bool,
+    arbiter: Option<&Authority>,
 ) -> io::Result<()> {
     configure(&stream, 5)?;
     let initial = authority.status();
@@ -609,6 +671,19 @@ fn admit(
     if let Request::Status = request {
         let reply: crate::fs::Result<Reply> = Ok(Reply::Status(authority.status()));
         return send(&stream, &encode(&reply)?);
+    }
+    let roles = |arbiter: &Authority| {
+        let roles = crate::pool::Roles {
+            config: authority.view().map(|view| view.config),
+            lines: authority.describe(),
+            copy: authority.status().role,
+            arbiter: arbiter.arbiter_role().into(),
+        };
+        let reply: crate::fs::Result<Reply> = Ok(Reply::Roles(Box::new(roles)));
+        send(&stream, &encode(&reply)?)
+    };
+    if let (Request::Roles, Some(arbiter)) = (&request, arbiter) {
+        return roles(arbiter);
     }
     let (request, term, discovered) = if let Request::Discover = request {
         let (pair, member) = authority.identity();
@@ -630,14 +705,19 @@ fn admit(
             Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
             result => result?,
         };
-        (decode(&bytes)?, term, true)
-    } else if authority.is_new() {
+        let request = decode(&bytes)?;
+        if let (Request::Roles, Some(arbiter)) = (&request, arbiter) {
+            return roles(arbiter);
+        }
+        (request, term, true)
+    } else if authority.is_new() && !authority.is_pooled() {
         // A rebuilding copy must not relay, or queue work for later
         // execution when a slow verification finally completes.
         let reply: crate::fs::Result<Reply> = Err(libc::EIO);
         return send(&stream, &encode(&reply)?);
-    } else if let Some(path) = relay
+    } else if relay
         && authority.is_replica(initial.term)
+        && let Some(path) = authority.route_to_primary()
     {
         // Relay once, outside the volume thread. The primary can now
         // replicate back to this node while the client waits for its ACK.
@@ -658,19 +738,27 @@ fn admit(
     events.send(event).map_err(io::Error::other)
 }
 
-#[derive(Clone)]
-enum Endpoint {
-    Peer(PathBuf),
-    Client(Option<PathBuf>),
+#[derive(Clone, Copy)]
+pub(crate) enum Endpoint {
+    Peer,
+    Client,
+    /// Relays requests to the primary.
+    Submission,
 }
 
-fn listen(
-    listener: UnixListener,
-    authority: &Arc<Authority>,
-    events: &SyncSender<Event>,
-    endpoint: Endpoint,
-) {
-    let (authority, events) = (Arc::clone(authority), events.clone());
+/// The copy that currently answers on the sockets of this process.
+#[derive(Clone)]
+pub(crate) struct Service {
+    pub(crate) authority: Arc<Authority>,
+    pub(crate) events: SyncSender<Event>,
+    /// Runs on the same host of a pool.
+    pub(crate) arbiter: Option<Arc<Authority>>,
+}
+
+pub(crate) type Slot = Arc<Mutex<Option<Service>>>;
+
+pub(crate) fn listen(listener: UnixListener, slot: &Slot, endpoint: Endpoint) {
+    let slot = Arc::clone(slot);
     thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(stream) = stream else {
@@ -678,12 +766,21 @@ fn listen(
                 thread::sleep(TICK);
                 continue;
             };
-            let (authority, events) = (Arc::clone(&authority), events.clone());
-            let endpoint = endpoint.clone();
+            let Some(service) = slot.lock().unwrap().clone() else {
+                continue; // The copy is being opened.
+            };
             thread::spawn(move || {
+                let Service {
+                    authority,
+                    events,
+                    arbiter,
+                } = &service;
                 let result = match endpoint {
-                    Endpoint::Peer(witness) => vote(stream, &authority, &events, &witness),
-                    Endpoint::Client(relay) => admit(stream, &authority, &events, relay.as_deref()),
+                    Endpoint::Peer => vote(stream, authority, events),
+                    Endpoint::Client | Endpoint::Submission => {
+                        let relay = matches!(endpoint, Endpoint::Submission);
+                        admit(stream, authority, events, relay, arbiter.as_deref())
+                    }
                 };
                 if let Err(e) = result {
                     eprintln!("node: {e}");
@@ -691,6 +788,29 @@ fn listen(
             });
         }
     });
+}
+
+impl Node {
+    /// Handle requests until an error, or until the primary asks this reserve
+    /// to put its copy aside.
+    pub(crate) fn run(
+        mut self,
+        events: &Receiver<Event>,
+        sender: &SyncSender<Event>,
+    ) -> io::Result<()> {
+        let mut last = Instant::now();
+        loop {
+            match events.recv_timeout(TICK) {
+                Ok(Event::Archive) if self.authority.may_archive() => return Ok(()),
+                Ok(event) => self.handle(event, sender),
+                Err(RecvTimeoutError::Timeout) => (),
+                Err(e) => return Err(io::Error::other(e)),
+            }
+            let now = Instant::now();
+            self.tick((now - last).min(Duration::from_secs(1)))?;
+            last = now;
+        }
+    }
 }
 
 pub(crate) fn serve(
@@ -722,29 +842,19 @@ pub(crate) fn serve_at(
     let clients = bind(&path)?;
     let submissions = bind(&sockets.join("submit.sock"))?;
     let seq = volume.head()?.seq;
-    let mut node = Node::new(volume, Arc::clone(&authority), name, peer, witness)?;
+    let node = Node::new(volume, Arc::clone(&authority), name, peer, witness)?;
     eprintln!("node {name} {} (seq {seq})", path.display());
     let (sender, events) = sync_channel(0);
-    listen(peers, &authority, &sender, Endpoint::Peer(witness.into()));
-    listen(clients, &authority, &sender, Endpoint::Client(None));
-    listen(
-        submissions,
-        &authority,
-        &sender,
-        Endpoint::Client(Some(peer.into())),
-    );
-    for (voter, socket) in [(Voter::Peer, peer), (Voter::Witness, witness)] {
-        authority.keep(voter, socket);
+    let slot = Arc::new(Mutex::new(Some(Service {
+        authority: Arc::clone(&authority),
+        events: sender.clone(),
+        arbiter: None,
+    })));
+    listen(peers, &slot, Endpoint::Peer);
+    listen(clients, &slot, Endpoint::Client);
+    listen(submissions, &slot, Endpoint::Submission);
+    for voter in [Voter::Peer, Voter::Witness] {
+        authority.keep(voter);
     }
-    let mut last = Instant::now();
-    loop {
-        match events.recv_timeout(TICK) {
-            Ok(event) => node.handle(event, &sender),
-            Err(RecvTimeoutError::Timeout) => (),
-            Err(e) => return Err(io::Error::other(e)),
-        }
-        let now = Instant::now();
-        node.tick((now - last).min(Duration::from_secs(1)))?;
-        last = now;
-    }
+    node.run(&events, &sender)
 }

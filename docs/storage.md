@@ -11,7 +11,7 @@ See [replication](replication.md) for journal replay and outage behavior.
 
 Stop the clients, unmount the file systems and stop both services before
 you replace the executable files. Use the same version on both computers,
-including the Docker drivers. The socket protocol (`PF13`) rejects
+including the Docker drivers. The socket protocol (`PF14`) rejects
 earlier versions before the primary records a change that an older
 replica cannot process.
 
@@ -20,7 +20,9 @@ versioned exchange on private peer and witness sockets. Upgrade all voters
 together before using `standby` or `replace`. Older services lack the disk
 inspection message. The separate witness registry is independent of the
 existing ballot, proof and journal encodings. Upgrade all instances
-together as well. Their internal reports now include standby health.
+together as well. Their internal reports now include standby health and the
+roles of [automatic recovery](pool.md). An existing instance keeps its fixed roles.
+A directory of a pool stores the composition with its vote, so earlier versions refuse it.
 
 This version can read existing journals and checkpoints without conversion.
 While a Docker node is registered, checkpoints use `PulsarFS/9`. Earlier

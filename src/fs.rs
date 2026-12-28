@@ -261,6 +261,12 @@ pub enum Request {
     },
     /// Sessions and Docker nodes, optionally only those that use one volume.
     Sessions(Option<u64>),
+    /// Start a pool from the copy of this host.
+    Form,
+    /// Move all roles away from a host, or allow it to hold them again.
+    Evacuate(String, bool),
+    /// Answered by every host of a pool, even without a primary.
+    Roles,
     /// Inspect an elected source and condition a replacement on that inspection.
     ReplacementPlan,
     Install(crate::replace::Install),
@@ -353,6 +359,7 @@ pub enum Reply {
     /// changes now, and refuses to remove volumes until the next report.
     Reported(bool),
     Sessions(Vec<Info>),
+    Roles(Box<crate::pool::Roles>),
     ReplacementPlan(crate::replace::Plan),
     StandbyReplacement {
         full: bool,
@@ -959,6 +966,9 @@ impl Tree {
             | Request::Discover
             | Request::Status
             | Request::Degraded(_)
+            | Request::Form
+            | Request::Evacuate(..)
+            | Request::Roles
             | Request::ReplacementPlan
             | Request::Install(_)
             | Request::Replace(..) => Err(libc::EINVAL),

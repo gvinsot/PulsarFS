@@ -7,6 +7,7 @@ mod mount;
 mod outage;
 mod owners;
 mod reclaim;
+mod seats;
 mod symlinks;
 mod volumes;
 
@@ -440,7 +441,7 @@ fn missing_and_lost_ack_recover_without_duplicate_append() {
 #[test]
 fn framing_rejects_oversize_bad_version_and_trailing_bytes() {
     for header in [
-        b"PF13\xff\xff\xff\xff",
+        b"PF14\xff\xff\xff\xff",
         b"PFS9\0\0\0\0",
         b"PFS8\0\0\0\0",
         b"PFS7\0\0\0\0",

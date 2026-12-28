@@ -201,11 +201,12 @@ hold the disk identity, routes and outstanding operation. A retry reuses
 the disk and any verified progress. The CLI can exit before the background
 transfer finishes. Repeat it to verify both copies and publish the client
 route. An automated selector should invoke this same command on the
-survivor. Concurrent invocations follow the running operation and cannot
+survivor. Clusters with [automatic recovery](pool.md) choose and authorize
+the replacement themselves, so this command does not apply to them. Concurrent invocations follow the running operation and cannot
 admit a second destination for that loss.
 
 Upgrade all voters together using the [offline upgrade procedure](storage.md#upgrade-an-existing-volume).
-The new management messages extend PF13. Older nodes cannot process a
+The new management messages use PF14. Older nodes cannot process a
 replacement plan or answer a route probe. There is no journal conversion.
 Use [manual disk preparation](ha-recovery.md#replace-a-lost-disk) for a
 standalone checkpoint or independently managed tunnels.

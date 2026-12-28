@@ -7,6 +7,8 @@ With `pulsarfs node`, either copy can become primary. If the primary stops,
 the other copy takes over and serves all confirmed data after about five seconds.
 A slow disk adds the time to synchronize a few small files.
 A third service, the witness, has a vote but stores no files.
+Here, each role stays on its host. To move roles to reserve hosts
+automatically, use [automatic recovery](pool.md).
 
 | Service | Command |
 | --- | --- |

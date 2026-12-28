@@ -1,12 +1,14 @@
 mod cluster;
 mod docker;
 mod fs;
+mod host;
 mod journal;
 mod lease;
 mod locks;
 mod mandate;
 mod mount;
 mod node;
+mod pool;
 mod rebuild;
 mod replace;
 mod rpc;

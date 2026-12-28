@@ -26,6 +26,7 @@ fn message(node: Id, term: u64, action: Action) -> Message {
         action,
         disks: [Some(1), Some(2)],
         new: false,
+        config: None,
     }
 }
 
@@ -49,6 +50,7 @@ fn agree(socket: &Path, proof: Option<Head>, head: Option<Head>) {
                     stage: crate::mandate::Stage::Ready,
                     problem: String::new(),
                 }),
+                offer: None,
             };
             rpc::send(&stream, &rpc::encode(&answer).unwrap()).unwrap();
         }

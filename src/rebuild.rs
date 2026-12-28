@@ -81,7 +81,7 @@ pub fn receive_image(
     }
     loop {
         if let Some((authority, term)) = mandate {
-            authority.set_progress(Some((partial.done, total)));
+            authority.set_progress(false, Some((partial.done, total)));
             authority.wait(peer, || authority.is_replica(term))?;
         }
         let chunk = receive(peer)?;
@@ -97,9 +97,34 @@ pub fn receive_image(
     Ok(())
 }
 
+/// The receiving end of a transfer: the other copy, or a reserve on this host.
+#[derive(Clone)]
+pub struct Target {
+    pub authority: Arc<Authority>,
+    pub host: Option<String>,
+}
+
+impl Target {
+    pub fn is_reserve(&self) -> bool {
+        self.host.is_some()
+    }
+
+    pub fn alive(&self) -> bool {
+        match &self.host {
+            Some(host) => self.authority.host_alive(host),
+            None => self.authority.peer_alive(),
+        }
+    }
+
+    /// Stop waiting for an acknowledgment if the other host has disappeared.
+    pub fn wait(&self, peer: &UnixStream) -> io::Result<()> {
+        self.authority.wait(peer, || self.alive())
+    }
+}
+
 struct Job {
     source: Source,
-    authority: Arc<Authority>,
+    target: Target,
     peer: UnixStream,
     /// Let the other copy read everything back at the end.
     verify: bool,
@@ -111,21 +136,17 @@ impl Job {
     fn advance(&mut self, bytes: u64) {
         self.done += bytes;
         let progress = (self.done.min(self.total), self.total);
-        self.authority.set_progress(Some(progress));
-    }
-
-    fn wait(&self) -> io::Result<()> {
-        let authority = &self.authority;
-        authority.wait(&self.peer, || authority.peer_alive())
+        let reserve = self.target.is_reserve();
+        self.target.authority.set_progress(reserve, Some(progress));
     }
 
     /// Send a message after which the other copy must end at this change.
     fn exchange(&self, seq: u64, bytes: &[u8]) -> io::Result<()> {
-        if !self.authority.peer_alive() {
+        if !self.target.alive() {
             return Err(invalid("the peer promise has expired"));
         }
         send(&self.peer, bytes)?;
-        self.wait()?;
+        self.target.wait(&self.peer)?;
         let ack: Head = decode(&receive(&self.peer)?)?;
         if ack != self.source.head(seq) {
             return Err(invalid(format!(
@@ -138,8 +159,8 @@ impl Job {
     fn run(&mut self) -> io::Result<()> {
         if let Some(image) = self.source.image.take() {
             let peer = self.peer.try_clone()?;
-            let authority = Arc::clone(&self.authority);
-            let wait = || authority.wait(&peer, || authority.peer_alive());
+            let target = self.target.clone();
+            let wait = || target.wait(&peer);
             send_image(image, &peer, wait, |bytes| self.advance(bytes))?;
             self.exchange(self.source.first, &[])?;
         }
@@ -161,7 +182,7 @@ impl Job {
 /// which the other copy has accepted a replication session.
 pub fn start(
     volume: &Volume,
-    authority: &Arc<Authority>,
+    target: &Target,
     peer: UnixStream,
     seq: u64,
     verify: bool,
@@ -171,19 +192,21 @@ pub fn start(
     let mut job = Job {
         total: source.len()?,
         source,
-        authority: Arc::clone(authority),
+        target: target.clone(),
         peer,
         verify,
         done: 0,
     };
-    eprintln!("replication: sending {} bytes to the other copy", job.total);
+    let name = target.host.as_deref().unwrap_or("the other copy");
+    eprintln!("replication: sending {} bytes to {name}", job.total);
     job.advance(0);
     let spawned = thread::Builder::new().spawn(move || {
         let result = job.run();
-        job.authority.end_transfer(result);
+        let reserve = job.target.is_reserve();
+        job.target.authority.end_transfer(reserve, result);
     });
     if let Err(e) = spawned {
-        authority.set_progress(None);
+        target.authority.set_progress(target.is_reserve(), None);
         return Err(e);
     }
     Ok(())

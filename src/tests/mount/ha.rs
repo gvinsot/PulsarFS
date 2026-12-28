@@ -27,7 +27,7 @@ fn start(dir: &Path, name: &str) -> Server {
     Server(child)
 }
 
-fn append(client: &Kernel, ino: u64, n: u8) -> Result<(), i32> {
+pub(super) fn append(client: &Kernel, ino: u64, n: u8) -> Result<(), i32> {
     let mut body = vec![0; 40];
     body[..8].copy_from_slice(&ino.to_ne_bytes());
     body[16..20].copy_from_slice(&1u32.to_ne_bytes());

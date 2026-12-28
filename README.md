@@ -36,6 +36,7 @@ To keep the services running and try two mounts, follow the
 | Share a tree over SSH with fixed roles | [Two computers](docs/two-hosts.md) and [outage behavior](docs/replication.md) |
 | Let either copy take over | [Automatic promotion with a witness](docs/high-availability.md) |
 | Serve many machines and assign the roles automatically | [One instance per machine](docs/cluster.md) |
+| Replace lost hosts automatically | [Automatic recovery with reserves](docs/pool.md) |
 | Use named volumes in a stack | [Docker driver](docs/docker-swarm.md) and [example stack](examples/swarm.yml) |
 | Work on PulsarFS | [Testing](docs/testing.md) and [agent guide](AGENTS.md) |
 

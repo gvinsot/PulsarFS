@@ -87,11 +87,7 @@ fn discovery_rejects_foreign_conflicting_and_regressing_mandates() {
     // The old primary is now the only reachable endpoint.
     let old = endpoint(&a, identity(Id::A, 4), None);
     let e = api.election.as_ref().unwrap();
-    assert!(
-        e.route(&a, Instant::now() + BUDGET, false)
-            .unwrap()
-            .is_none()
-    );
+    assert!(e.route(Instant::now() + BUDGET, false).unwrap().is_none());
     assert!(old.join().unwrap().is_none());
     let conflict = endpoint(&a, identity(Id::A, 5), None);
     let error = api.clone().call(Request::Sync).unwrap_err();

@@ -18,6 +18,8 @@ struct Swarm {
     running: BTreeMap<&'static str, Server>,
 }
 
+/// Short times, and little free space as in a temporary directory in memory.
+const AUTOMATIC: &str = "recovery=automatic lost=6s stable=1s reserve=1M\n";
 const THREE: &str = "h1 roles=data,witness\nh2 roles=data,witness\nh3 roles=data,witness\n";
 
 impl Swarm {
@@ -439,7 +441,7 @@ fn a_lost_witness_does_not_vote_again() {
 fn ha_clients_use_the_local_routes() {
     let s = Swarm::ready(&format!("{THREE}h4\n"), &["h1", "h2", "h3", "h4"]);
     let exchange = |stream: &mut UnixStream, body: &[u8]| {
-        let mut frame = b"PF13".to_vec();
+        let mut frame = b"PF14".to_vec();
         frame.extend((body.len() as u32).to_be_bytes());
         frame.extend(body);
         stream.write_all(&frame).unwrap();
@@ -569,4 +571,190 @@ fn submit_through_the_witness_skips_a_replica_on_the_first_route() {
     s.ok(&["append", "h4/submit.sock", "log", "!"]);
     assert_eq!(s.ok(&["cat", "h4/submit.sock", "log"]), "once!");
     assert_eq!(s.journal("h1"), s.journal("h2"));
+}
+
+impl Swarm {
+    /// A host by its role in the composition, as the client machine sees it.
+    fn holder(&self, role: &str) -> &'static str {
+        let view = self.view("h5");
+        let start = format!(" {role}=");
+        let name = view.split(&start).nth(1).and_then(|s| s.split(' ').next());
+        let hosts = ["h1", "h2", "h3", "h4"];
+        hosts
+            .into_iter()
+            .find(|host| Some(*host) == name)
+            .unwrap_or_else(|| panic!("no {role} in {view}"))
+    }
+
+    /// Wait for all roles on other hosts than this one.
+    fn without(&self, host: &str) {
+        self.until(&format!("cluster without {host}"), || {
+            let view = self.view("h5");
+            let first = view.lines().next().unwrap_or_default();
+            first.contains(" state=ready ") && !first.contains(&format!("={host} "))
+        });
+    }
+
+    /// Repeat a change only after a refusal that precedes its execution.
+    fn append(&self, text: &str) {
+        self.until("write", || {
+            let out = self.run(&["append", "h5/submit.sock", "log", text]);
+            let error = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                out.status.success() || error.contains("code: 30"),
+                "{error}\n{}",
+                self.logs()
+            );
+            out.status.success()
+        });
+    }
+
+    fn automatic(settings: &str) -> Self {
+        let list = format!("{AUTOMATIC}{THREE}h4 roles=data,witness\nh5\n");
+        let list = list.replace("reserve=1M", &format!("reserve=1M{settings}"));
+        let s = Self::ready(&list, &["h1", "h2", "h3", "h4", "h5"]);
+        assert_eq!(s.members(), " a=h1 b=h2 witness=h3");
+        s.ok(&["create", "h5/submit.sock", "log"]);
+        s
+    }
+}
+
+#[test]
+fn a_reserve_replaces_each_lost_machine() {
+    let mut s = Swarm::automatic("");
+    let mut expected = String::new();
+    for (n, role) in ["witness", "primary", "b", "a"].into_iter().enumerate() {
+        let lost = s.holder(role);
+        s.stop(lost);
+        s.without(lost);
+        expected += &format!("<{n}>");
+        s.append(&format!("<{n}>"));
+        assert_eq!(s.ok(&["cat", "h5/submit.sock", "log"]), expected);
+        // It returns with its directory, but without its role.
+        s.start(lost);
+        s.until("reserve", || {
+            s.line("h5", lost)
+                .contains(" online=true role=reserve service=reserve ")
+        });
+        s.without(lost);
+    }
+    // The initial choice never comes back, also after a restart of all hosts.
+    let members = s.members();
+    s.running.clear();
+    for host in ["h1", "h2", "h3", "h4", "h5"] {
+        s.start(host);
+    }
+    s.wait("h5", " state=ready ");
+    assert_eq!(s.members(), members);
+    assert_eq!(s.ok(&["cat", "h5/submit.sock", "log"]), expected);
+}
+
+#[test]
+fn a_machine_is_evacuated_and_loses_its_directory() {
+    let mut s = Swarm::automatic("");
+    s.append("first");
+    let host = s.holder("primary");
+    // A machine without data may use all files, but not change the roles.
+    let refused = s.run(&["evacuate", "h5/submit.sock", host]);
+    let error = String::from_utf8_lossy(&refused.stderr);
+    assert!(error.contains("code: 1,"), "{error}");
+    let admin = format!("{}/submit.sock", s.holder("witness"));
+    s.ok(&["evacuate", &admin, host]);
+    s.without(host);
+    s.until("evacuated host", || {
+        s.line("h5", host).contains(" role=evacuated ")
+    });
+    s.append("second");
+
+    // An empty directory gets a new identity. It is only a reserve, although
+    // the first choice names this host.
+    s.stop(host);
+    fs::remove_dir_all(s.path(host)).unwrap();
+    s.start(host);
+    s.ok(&["readmit", &admin, host]);
+    s.until("empty reserve", || {
+        s.line("h5", host)
+            .contains(" role=reserve service=reserve ")
+    });
+    let next = s.holder("b");
+    s.ok(&["evacuate", &admin, next]);
+    s.without(next);
+    assert!(s.members().contains(host), "{}", s.logs());
+    s.append("third");
+    let log = s.ok(&["cat", "h5/submit.sock", "log"]);
+    assert_eq!(log, "firstsecondthird");
+}
+
+#[test]
+fn a_holder_that_returns_without_its_files_is_replaced() {
+    let mut s = Swarm::automatic("");
+    s.append("text");
+    for role in ["b", "witness"] {
+        let host = s.holder(role);
+        let version = |s: &Swarm| {
+            let roles = s.run(&["roles", "h5/submit.sock"]);
+            let roles = String::from_utf8(roles.stdout).unwrap();
+            let settled =
+                roles.contains(" confirmed=yes\n") && roles.matches("vote=yes").count() == 3;
+            settled.then(|| roles.lines().next().unwrap().to_string())
+        };
+        let before = version(&s).unwrap();
+        s.stop(host);
+        fs::remove_dir_all(s.path(host)).unwrap();
+        // It answers again before it counts as lost.
+        s.start(host);
+        s.until("holders with their directories", || {
+            version(&s).is_some_and(|now| now != before)
+                && s.run(&["status", "h5/submit.sock"])
+                    .stdout
+                    .windows(8)
+                    .any(|w| w == b"copies=2")
+        });
+        s.append(role);
+    }
+
+    // Two of the three first identities no longer exist. A new machine still
+    // finds the cluster, because most storage hosts confirm its charter.
+    let list = fs::read_to_string(s.path("list")).unwrap();
+    s.list(&format!("{list}h6\n"));
+    s.start("h6");
+    s.wait("h6", " state=ready ");
+    assert_eq!(s.ok(&["cat", "h6/submit.sock", "log"]), "textbwitness");
+}
+
+#[test]
+fn a_reserve_can_have_the_files_before_a_loss() {
+    let s = Swarm::automatic(" preload=1s");
+    s.append("text");
+    s.until("complete reserve", || {
+        s.line("h5", "h4").contains(" role=reserve ") && s.line("h5", "h4").contains(" seq=2 ")
+    });
+    assert_eq!(s.members(), " a=h1 b=h2 witness=h3");
+    // It follows later changes as well, but never confirms one.
+    s.append("more");
+    s.until("current reserve", || s.line("h5", "h4").contains(" seq=3 "));
+    // A manual standby would compete with the primary for the same machine.
+    let refused = s.run(&["standby", "prepare", "h4"]);
+    let error = String::from_utf8_lossy(&refused.stderr);
+    assert!(error.contains("prepares the reserves"), "{error}");
+}
+
+#[test]
+fn automatic_recovery_needs_the_same_list_and_separate_machines() {
+    let automatic = format!("{AUTOMATIC}{THREE}h4 roles=data,witness\n");
+    let mut s = Swarm::new(&automatic);
+    s.start("h1");
+    s.start("h2");
+    s.start("h3");
+    s.wait("h1", " state=ready ");
+    // The fourth instance is on a machine that already runs a service.
+    s.start_on("h4", "h1");
+    s.wait("h4", "host h1 runs on the same machine");
+    thread::sleep(Duration::from_secs(2));
+    assert!(!s.path("h4/member").exists());
+    assert!(s.line("h1", "h4").contains(" service=- copy=none "));
+    // The setting applies from the start, or not at all.
+    s.list(THREE);
+    s.wait("h1", "`recovery` only applies to a new cluster");
+    assert_eq!(s.ok(&["ls", "h1/submit.sock", "/"]), "");
 }

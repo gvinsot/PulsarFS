@@ -39,7 +39,15 @@ pub struct Charter {
     pub members: [Member; 3],
 }
 
+/// Generation of a choice that only founds the cluster. Afterwards the
+/// primary changes the composition, see [`crate::pool`].
+pub const AUTOMATIC: u32 = 0;
+
 impl Charter {
+    pub fn is_automatic(&self) -> bool {
+        self.generation == AUTOMATIC
+    }
+
     pub fn member(&self, slot: Slot) -> &Member {
         &self.members[slot as usize]
     }
@@ -116,7 +124,7 @@ impl Certificate {
             charter,
             ..
         } = &self.choice;
-        if self.choice.cluster != voter.cluster || charter.generation != 1 {
+        if self.choice.cluster != voter.cluster || charter.generation > 1 {
             return Err("the roles belong to another cluster".into());
         }
         if !signed.is_sorted_by(|a, b| a < b) {
@@ -144,7 +152,8 @@ impl Certificate {
             // identity, the others must form the majority.
             let replaced = host(&member.name)
                 .and_then(|host| host.id)
-                .is_some_and(|id| id != member.id);
+                .is_some_and(|id| id != member.id)
+                || charter.is_automatic() && known.contains_key(&member.name);
             let own = member.name == voter.name;
             if !replaced && !own && !trusted(&member.name, member.id) {
                 return Err(format!("the identity of host {} is not known", member.name));
@@ -268,7 +277,9 @@ impl Record {
         let replaceable = known.is_none()
             || !host.stores()
             || host.id == Some(who.id)
-            || self.charter().is_some_and(|c| c.slot(&who.name).is_none());
+            || self
+                .charter()
+                .is_some_and(|c| c.is_automatic() || c.slot(&who.name).is_none());
         if known != Some(&who.id) && replaceable && host.id.is_none_or(|id| id == who.id) {
             self.update(dir, |r| {
                 r.known.insert(who.name.clone(), who.id);
@@ -288,6 +299,14 @@ impl Record {
             return Err(invalid(
                 "this host belongs to a cluster with other roles. Keep its directory for diagnosis",
             ));
+        }
+        self.adopt(dir, new)
+    }
+
+    /// Take over a choice that the caller has verified.
+    pub fn adopt(&mut self, dir: &Path, new: &Certificate) -> io::Result<()> {
+        if self.certificate.is_some() {
+            return Err(invalid("this host already belongs to a cluster"));
         }
         let [a, b, witness] = &new.charter().members;
         eprintln!(

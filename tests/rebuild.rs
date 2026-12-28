@@ -56,7 +56,7 @@ fn noise(len: usize, seed: u8) -> Vec<u8> {
 
 fn raw(c: &Cluster, name: &str, body: &[u8]) -> Vec<u8> {
     let mut stream = UnixStream::connect(c.path(name).join("api.sock")).unwrap();
-    stream.write_all(b"PF13").unwrap();
+    stream.write_all(b"PF14").unwrap();
     stream
         .write_all(&(body.len() as u32).to_be_bytes())
         .unwrap();
