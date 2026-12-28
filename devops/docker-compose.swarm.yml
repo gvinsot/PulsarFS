@@ -1,0 +1,21 @@
+version: "3.8"
+
+# Build artifacts only. Storage roles and persistent paths belong to the operator.
+services:
+  pulsarfs:
+    image: ${REGISTRY_URL}/pulsarfs:latest
+    build:
+      context: ..
+      dockerfile: devops/Dockerfile
+      target: runtime
+    deploy:
+      replicas: 0
+
+  # PulsarCD runs this service once with docker compose run --rm test.
+  test:
+    build:
+      context: ..
+      dockerfile: devops/Dockerfile
+      target: test
+    deploy:
+      replicas: 0

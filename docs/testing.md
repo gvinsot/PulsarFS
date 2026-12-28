@@ -21,6 +21,28 @@ sh scripts/smoke.sh target/release/pulsarfs
 python3 scripts/check-docs.py
 ```
 
+## Build and test with PulsarCD
+
+[PulsarCD Compose configuration](../devops/docker-compose.swarm.yml) defines
+the release image and a one-off test service. The [Dockerfile](../devops/Dockerfile)
+builds the same release binary for both targets. The test image also compiles
+the debug suite and checks documentation, a disposable pair and the Rust
+tests at runtime. Neither service starts a persistent storage role.
+
+To reproduce the two stages on a Linux host with Docker Compose, run the
+following from the repository root. The local image stays on this host.
+
+```sh
+export REGISTRY_URL=localhost
+docker compose -f devops/docker-compose.swarm.yml build pulsarfs test
+docker compose -f devops/docker-compose.swarm.yml run --rm test
+```
+
+PulsarCD supplies its own registry address. Check the commit in each action
+log. An error resolving `HEAD` before checkout means that the build host's
+working copy needs attention. Preserve any local state and initialize a clean
+checkout of the default branch before retrying. Keep existing tags immutable.
+
 ## Select a test suite
 
 | Change | Command |

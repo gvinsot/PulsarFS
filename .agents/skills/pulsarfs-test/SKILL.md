@@ -22,5 +22,8 @@ volume test needs about 1 GiB. Keep Unix socket paths short.
    Raw FUSE requests and Docker driver tests work without privileged access.
    Real mounts require a usable `/dev/fuse`. Run Swarm tests only in an
    isolated test cluster designated for the task. The outage hook stops services.
+   To reproduce [PulsarCD checks](../../../docs/testing.md#build-and-test-with-pulsarcd),
+   build both targets, then run the test service. Check the commit and
+   the test exit status before reporting a pipeline result.
 4. Report passing suites, remaining failures and any environment-dependent
    tests skipped. Keep the original failure visible if a rerun passes.
