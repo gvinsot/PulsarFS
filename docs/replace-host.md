@@ -125,11 +125,15 @@ and repeat `node remove D` once reachable to finish disabling the units.
 With [one instance per machine](cluster.md), set `source` to the surviving
 instance's `data` directory and `witness.dir` to the witness instance's
 `witness` directory. Updated instances provide the fallback routes
-automatically over their existing cluster connections. D runs a standalone
-elected copy under systemd. The cluster charter continues to show the
-initial host names. Check the actual copies with `status` on the survivor
-and the replacement route. Use an authorized fresh host outside the
-existing instance directories.
+automatically over their existing cluster connections. If neither direct
+connection opens, the local `submit.sock` discovers the elected primary
+through C, even after both hosts have been replaced. It checks the mandate
+before forwarding the operation and never retries an unconfirmed write.
+
+D runs a standalone elected copy under systemd. The cluster charter
+continues to show the initial host names. Check the actual copies with
+`status` on the survivor and the replacement route. Use an authorized
+fresh host outside the existing instance directories.
 
 For standalone nodes, at **initial deployment** retain the two direct
 [HA routes](high-availability.md#follow-the-primary-from-a-mount-or-docker)

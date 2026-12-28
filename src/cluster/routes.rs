@@ -1,7 +1,7 @@
 //! Private sockets that lead to the current holder of a role. Services and
 //! clients keep the same local path, wherever the role is.
 use super::{Answer, Call, Instance, Slot, ask};
-use crate::rpc::{configure, invalid};
+use crate::rpc::{Client, configure, decode, encode, invalid, receive, send};
 use crate::service::bind;
 use serde::{Deserialize, Serialize};
 use std::io;
@@ -89,6 +89,18 @@ pub fn splice(client: &UnixStream, server: &UnixStream) -> io::Result<()> {
     })
 }
 
+/// The witness forwards to api.sock. A successful connect can lead to a
+/// replica, which cannot relay a request on that port. Use the same discovery
+/// and single-execution rules as mounts, including on a lost write reply.
+fn submit(client: &UnixStream, api: &Client) -> io::Result<()> {
+    configure(client, 5)?;
+    let request = decode(&receive(client)?)?;
+    let result = api
+        .call(request)
+        .map_err(|e| e.raw_os_error().unwrap_or(libc::EIO));
+    send(client, &encode(&result)?)
+}
+
 impl Instance {
     /// Connect to the local service of a role for another host.
     pub fn local(&self, slot: Slot, port: Port, generation: u32) -> io::Result<UnixStream> {
@@ -145,14 +157,21 @@ impl Instance {
                 // Nothing has been sent yet, so another copy can be tried.
                 self.reach(first, Port::Submit)
                     .or_else(|_| self.reach(second, Port::Submit))
-                    .or_else(|_| self.reach(Slot::C, Port::ReplacementA))
-                    .or_else(|_| self.reach(Slot::C, Port::ReplacementB))
             }
         }
     }
 
     pub fn route(self: &Arc<Self>, name: &str, target: Target) -> io::Result<()> {
         let listener = bind(&self.dir.join(name))?;
+        let fallback = if matches!(target, Target::Submit) {
+            Some(Client::elected(
+                &self.cluster,
+                &self.dir.join("a.sock"),
+                &self.dir.join("b.sock"),
+            )?)
+        } else {
+            None
+        };
         let instance = Arc::clone(self);
         thread::spawn(move || {
             for client in listener.incoming() {
@@ -161,11 +180,21 @@ impl Instance {
                     continue;
                 };
                 let instance = Arc::clone(&instance);
+                let fallback = fallback.clone();
                 thread::spawn(move || {
                     // The client sees a closed connection, like without a
                     // tunnel. `pulsarfs cluster` explains the cause.
                     if let Ok(server) = instance.open(target) {
                         let _ = splice(&client, &server);
+                    } else if let Some(api) = fallback {
+                        // Do not queue a request from an unadmitted instance
+                        // while discovery waits for the cluster to appear.
+                        if instance.state.lock().unwrap().record.charter.is_none() {
+                            return;
+                        }
+                        // Only connection setup failed. Never fall back after
+                        // splice has started forwarding the client's bytes.
+                        let _ = submit(&client, &api);
                     }
                 });
             }

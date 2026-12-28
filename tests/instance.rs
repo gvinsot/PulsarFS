@@ -60,6 +60,10 @@ impl Swarm {
         if !route.is_symlink() {
             symlink(self.path(host).join("cluster.sock"), route).unwrap();
         }
+        self.launch(host, machine, "routes");
+    }
+
+    fn launch(&mut self, host: &'static str, machine: &str, routes: &str) {
         let log = File::options()
             .create(true)
             .append(true)
@@ -67,7 +71,7 @@ impl Swarm {
             .unwrap();
         let child = Command::new(BIN)
             .current_dir(self.root.path())
-            .args(["instance", host, "lab", host, "list", "routes"])
+            .args(["instance", host, "lab", host, "list", routes])
             .env("PULSARFS_MACHINE", machine)
             .stderr(log)
             .spawn()
@@ -391,6 +395,11 @@ fn a_lost_machine_needs_an_explicit_replacement() {
     );
     s.wait("h3", " primary=h2 ");
     assert!(!s.path("h1/data").exists());
+    // The witness may still report the offline host until its next poll,
+    // especially if h2 was already primary before the restart.
+    s.until("replacement identity at the witness", || {
+        s.line("h3", "h1").contains("with identity ")
+    });
     let line = s.line("h3", "h1");
     assert!(line.contains(" data=blocked "), "{line}");
 
@@ -489,4 +498,59 @@ fn an_independent_reserve_follows_the_current_roles_and_replaces_a_disk() {
     s.wait("h3", " state=ready ");
     assert_eq!(s.ok(&["cat", "h1/submit.sock", "file"]), "hello!");
     assert_eq!(lab::field(&s.line("h3", "h1"), "disk"), disk.trim());
+}
+
+#[test]
+fn submit_through_the_witness_skips_a_replica_on_the_first_route() {
+    let mut s = Swarm::ready(&format!("{THREE}h4\n"), &["h1", "h2", "h3"]);
+    if s.view("h3").contains(" primary=h1 ") {
+        s.stop("h1");
+        s.wait("h3", " primary=h2 ");
+        s.start("h1");
+        s.wait("h3", " state=ready ");
+    }
+
+    // Model both published replacement forwards. Only the witness has
+    // routes to the API sockets. The client cannot use either submit port.
+    fs::create_dir(s.path("h3/witness/.ha")).unwrap();
+    for (slot, host) in [("a", "h1"), ("b", "h2")] {
+        symlink(
+            s.path(host).join("data/api.sock"),
+            s.path("h3/witness/.ha").join(format!("{slot}.api")),
+        )
+        .unwrap();
+    }
+    fs::create_dir(s.path("via-c")).unwrap();
+    symlink(s.path("h3/cluster.sock"), s.path("via-c/h3.sock")).unwrap();
+    s.launch("h4", "h4", "via-c");
+    s.wait("h4", " a=h1 b=h2 witness=h3 ");
+    assert!(
+        s.ok(&["status", "h4/a.sock.via-c"])
+            .contains("role=replica")
+    );
+    assert!(
+        s.ok(&["status", "h4/b.sock.via-c"])
+            .contains("access=write copies=2")
+    );
+    s.ok(&["create", "h4/b.sock.via-c", "control"]);
+    s.ok(&["create", "h4/submit.sock", "log"]);
+    s.ok(&["append", "h4/submit.sock", "log", "once"]);
+    assert_eq!(s.ok(&["cat", "h4/submit.sock", "log"]), "once");
+    assert_eq!(s.journal("h1"), s.journal("h2"));
+
+    // Keep the same client and forwards across promotion and recovery.
+    s.stop("h2");
+    s.wait("h3", " state=read-only ");
+    assert_eq!(s.ok(&["cat", "h4/submit.sock", "log"]), "once");
+    assert!(
+        !s.run(&["append", "h4/submit.sock", "log", "blocked"])
+            .status
+            .success()
+    );
+    s.start("h2");
+    s.wait("h3", " state=ready ");
+    assert!(s.view("h3").contains(" primary=h1 "));
+    s.ok(&["append", "h4/submit.sock", "log", "!"]);
+    assert_eq!(s.ok(&["cat", "h4/submit.sock", "log"]), "once!");
+    assert_eq!(s.journal("h1"), s.journal("h2"));
 }
