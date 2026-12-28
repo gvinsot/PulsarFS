@@ -1,0 +1,167 @@
+# Docker Swarm volumes
+
+[Documentation](README.md) / [Project](../README.md)
+
+Run shell commands from the repository root. Start with the
+[release build](getting-started.md#build-the-binary) and a working FUSE device.
+
+The `pulsarfs` [Docker volume driver](https://docs.docker.com/engine/extend/plugins_volume/)
+runs on each Linux host. It mounts PulsarFS once and gives Docker a separate
+directory for each named volume. The driver reports `global` scope.
+A task that moves to another node can read the same files there.
+
+For elected roles, [start the driver with both API sockets](high-availability.md#follow-the-primary-from-a-mount-or-docker)
+on each eligible node. The driver follows promotions without remounting.
+It can attach an existing named volume during a read-only outage. A missing
+namespace or volume then requires a write and is refused. The same applies to
+a driver that started during the outage and could not
+[register its node](#volumes-in-use) yet. The driver checks
+the mounted directory against the primary before returning a bind path.
+A detached or replaced mount requires restarting the driver after recovery.
+For fixed roles, use the single-socket setup below.
+Each named volume has [its own limits](files.md#volume-limits), which its containers
+see in `df`.
+
+## Start the driver on each node
+
+Use a test Swarm with rootful Docker Engine and no user namespace remapping.
+The driver must run as root. Containers can use any
+[UID and GID](files.md#owners-and-permissions).
+The containers do not need privileged mode, a Docker socket, or a FUSE device.
+
+1. Start the storage services and SSH tunnel as in
+   [Test on two computers](two-hosts.md#test-on-two-computers).
+   Stop before the `pulsarfs mount` commands.
+2. On each node, select the API socket for the **same primary**.
+   Keep the sockets and their parent directories private.
+3. Run the following commands from the project directory on each node.
+   Keep the driver in the foreground.
+
+```sh
+# On A
+api=/home/alice/pfs/volume/api.sock
+# On B, use api=/home/alice/pfs/api.sock
+
+sudo mkdir -p /run/docker/plugins /srv/pulsarfs
+sudo target/release/pulsarfs docker "$api" /srv/pulsarfs
+```
+
+Use an empty mount point. The driver creates
+`/run/docker/plugins/pulsarfs.sock` with mode `0600`.
+Docker [discovers the driver by the socket name](https://docs.docker.com/engine/extend/plugin_api/#plugin-discovery).
+An optional last argument sets a different socket path.
+For automatic startup, start the driver after the storage services and
+tunnel are ready and before Docker starts the containers.
+
+## Deploy the example
+
+On each node, run `docker info --format '{{.Plugins.Volume}}'` and check for
+`pulsarfs`. On the manager, replace `machine-a` and `machine-b` with the names
+from `docker node ls`. Give the label only to nodes that use this storage pair.
+
+```sh
+docker node update --label-add pulsarfs=lab machine-a
+docker node update --label-add pulsarfs=lab machine-b
+docker stack deploy -c examples/swarm.yml lab
+docker stack ps lab
+docker service logs lab_writer
+```
+
+[The example](../examples/swarm.yml) starts one writer on each labeled node.
+Each writer appends its host name to `/data/writers` in the volume `lab_shared`.
+The last writer reads both names. Use `driver: pulsarfs` and `nocopy: true`
+in your stack to prevent Docker from copying image files into the volume.
+
+You can also create a volume directly on a node with the driver.
+
+```sh
+docker volume create --driver pulsarfs notes
+docker volume inspect notes
+docker run --rm \
+  --mount type=volume,source=notes,target=/data,volume-driver=pulsarfs,volume-nocopy \
+  busybox:1.37 sh -c 'echo hello >> /data/note'
+```
+
+Set the limits of a new volume with the options `size` and `inodes`.
+In a stack, put them under `driver_opts` as in the example.
+Without these options, a volume gets 64 MiB and 4,096 inodes.
+
+```sh
+docker volume create --driver pulsarfs -o size=10G -o inodes=100000 media
+docker run --rm --mount type=volume,source=media,target=/data,volume-nocopy \
+  busybox:1.37 df -h /data
+pulsarfs limit "$api" /.pulsarfs-docker/media 20G 200000   # Change them later
+```
+
+The driver returns an error if you request different limits for a volume that
+already exists. Use `pulsarfs limit` instead.
+
+By default, only root in a container can use a new volume. Set the initial
+owner and mode of its directory with the options `uid`, `gid` and `mode`.
+For example, a service with `user: "1000:1000"` can use this volume.
+
+```sh
+docker volume create --driver pulsarfs -o uid=1000 -o gid=1000 -o mode=0750 app
+docker run --rm --user 1000:1000 \
+  --mount type=volume,source=app,target=/data,volume-nocopy \
+  busybox:1.37 sh -c 'umask 077; echo secret > /data/note'
+```
+
+The defaults are UID 0, GID 0 and mode `0700`. The options accept only numbers.
+The rights apply when the driver creates the volume. For a volume that
+already exists, the driver keeps the current rights and logs any difference.
+Change them with `pulsarfs chown` and `pulsarfs chmod`, for example on
+`/.pulsarfs-docker/app`. Root in a container without `cap_drop` can bypass the
+permissions in its volumes, as with local volumes.
+
+Volumes from earlier versions keep their files but continue to share the
+limits of the root volume. You can increase these with `pulsarfs limit "$api" /`.
+To give such a volume its own limits, create a new one and copy the files.
+
+## Stop the example
+
+Run `docker stack rm lab` on the manager. The volume and its files remain.
+The driver reserves `/.pulsarfs-docker/<volume-name>` in the shared tree.
+Use unique names for unrelated services.
+
+The driver refuses to remove a nonempty directory. After you empty a test
+volume, you can run `docker volume rm` with its name on one node. This fails
+while a container on any node [uses the volume](#volumes-in-use).
+
+Stop the driver with Ctrl+C or SIGTERM after all its containers stop.
+It removes the socket and unmounts the file system.
+If the driver crashes, check that it has stopped before you unmount the
+old mount point and remove the stale plugin socket. Then start it again. The
+containers that used the old mount must also start again.
+
+## Volumes in use
+
+Both copies record which containers of each node use a volume. Mounting and
+unmounting are safe to repeat. The primary refuses to remove or rename a volume, with
+`EBUSY`, in these cases. The error message of the driver names the nodes.
+
+- A container on any node still uses the volume, also if its driver has stopped.
+- **The use cannot be verified.** After a promotion or a restart of the
+  primary, each registered node must first report its containers. The drivers do
+  this every 10 seconds. A stopped or lost node therefore delays the removal of
+  *all* volumes until it returns or you [exclude it](locks.md#exclude-a-lost-client).
+
+If Docker unmounts a volume while the primary cannot accept changes, the
+driver saves this on the local disk and reports it later. Until then, the volume stays in use.
+During such an outage, a registered node can also mount an existing volume. No
+volume can be removed until this node has reported again.
+
+The driver keeps its node ID and the list of containers in the directory
+`<mount point>.state`, for example `/srv/pulsarfs.state`. Keep this directory on
+a disk that survives a restart, and never copy it to another computer.
+After a restart of the computer, the driver knows that the old containers
+have ended. A driver that stops without any container removes its registration.
+
+Use `pulsarfs sessions "$api" /.pulsarfs-docker/app` to show the nodes that use
+a volume. To exclude a lost node, run `pulsarfs fence` with its `node` ID. This also
+frees its volumes and locks. If the node returns, stop its containers and restart the driver.
+
+If a container ended while the driver was not running, Docker may not repeat the
+unmount request. The volume then stays in use until the computer restarts. To
+correct this earlier, stop all containers of this node that use PulsarFS and
+stop its driver. Delete the state directory, exclude the node, and start the driver.

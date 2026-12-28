@@ -1,0 +1,118 @@
+# Testing PulsarFS
+
+[Documentation](README.md) / [Project](../README.md)
+
+Run commands from the repository root on [Linux with Rust and Cargo](getting-started.md).
+The default checks work without a FUSE device, root privileges or a Docker daemon.
+Allow about 1 GiB of temporary disk space. Use a short `TMPDIR` path for Unix sockets.
+
+## Local checks
+
+Use a toolchain with rustfmt and Clippy. The documentation check requires
+Python 3.9 or later. It validates local Markdown links and headings, and
+checks the syntax of `sh` examples without executing them.
+
+```sh
+cargo fmt --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
+cargo build --locked --release
+sh scripts/smoke.sh target/release/pulsarfs
+python3 scripts/check-docs.py
+```
+
+## Select a test suite
+
+| Change | Command |
+| --- | --- |
+| File operations and protocol | `cargo test --locked --bin pulsarfs` |
+| Fixed-role processes and CLI | `cargo test --locked --test cluster` |
+| Elections, partitions and degraded writes | `cargo test --locked --test failover` |
+| Journal checkpoints | `cargo test --locked --bin pulsarfs tests::checkpoint::` |
+| FUSE clients during promotion | `cargo test --locked --bin pulsarfs tests::mount::ha::` |
+| Docker driver without a daemon | `cargo test --locked --bin pulsarfs docker::tests::` |
+
+List test names with `cargo test --locked -- --list`. When filtering by name,
+check that at least one test ran. To see the output from one process test, run
+
+```sh
+cargo test --locked --test cluster primary_serves_confirmed_data_until_the_replica_returns -- --exact --nocapture
+```
+
+## What the Rust suites cover
+
+The Rust tests include concurrent access, a missing acknowledgment, reads
+during a replica outage, and a restart of the two services.
+They also send raw FUSE messages to two mounts of the same volume.
+`cargo test --locked two_mounts_follow_promotion` interrupts a numbered append after
+replication, removes the primary's socket forward, checks both open handles
+and mounts a third client. It exercises strict mode, a two-change degraded
+allowance and recovery with both copies.
+`cargo test --locked the_holder_is_excluded` takes a `flock` and a POSIX lock in two
+tests. It replaces the primary, cuts off the holder, excludes it and
+lets it return. The Docker tests in `src/docker/tests.rs` restart a
+driver, the primary and a node while a container uses an empty volume. They use a real
+primary and replica without a Docker daemon.
+
+The other tests include hard links, symbolic links, path traversal limits, sparse
+files, limits per volume, owners and permissions, quota reclamation, journal corruption, interrupted compaction,
+recovery from the oldest verifiable backup and refusal of older backups.
+One test fills a volume with 128 MiB and 5,000 files, writes to a second one,
+and checks both after compaction, a restart and a transfer to a new replica.
+It also verifies that both working directories remain empty after these reads.
+It needs about 1 GiB in `TMPDIR` and takes one to two minutes on a slow disk.
+
+The tests in `tests/failover.rs` run two copies and a witness. Run
+`cargo test --locked --test failover` to exercise isolation of each voter,
+asymmetric links, loss of all links, concurrent submissions through both
+nodes, and an offline change of placement. The debug tests suspend a
+process after replication but before its client reply, promote the other
+copy and check the term after restarting the old primary. They stop the
+primary before and after replication and after the answer to the client, with
+each copy as primary, and measure the time until reads resume. They also
+interrupt each step of a promotion, suspend a primary during an election, and
+start old, empty and damaged copies. They also write on one copy in degraded mode,
+restart it, offer the outdated copy to the witness, stop the witness, and
+reach each limit. The tests that stop a process at an exact
+step need a debug build. In release builds, Cargo omits them. These tests use
+`/dev/shm` if it exists. Set `TMPDIR` to run them on a disk.
+
+## Test with real FUSE mounts
+
+After the release build, run
+
+```sh
+sh tests/fuse.sh target/release/pulsarfs
+```
+
+The script uses two temporary mounts. It checks lock conflicts,
+shared access, independent ranges, blocking calls, interrupted waiters,
+holder exit and recovery after a broken connection. It checks the limits and `df` of
+two volumes. It fills the root volume,
+deletes the file while the other mount has it open and uses the space again. One cycle
+restarts the primary and waits about one minute. The command requires FUSE,
+Python 3 and `fallocate` from util-linux. The test also
+checks `SEEK_DATA` and `SEEK_HOLE` on a mount. Run it as root to also check
+that Linux refuses access to other users on both mounts.
+
+## Test on a Docker Swarm
+
+Use an isolated [test Swarm](docker-swarm.md). The script creates and removes
+services and a volume.
+
+To test a Swarm with the driver on the manager and both test nodes, run
+`sh tests/swarm.sh machine-a machine-b` on the manager.
+The test runs a service as UID and GID 1000 without capabilities. It creates a
+file with mode `0600` on the first node. Then the test moves the service to the
+second node, and checks the value, owner, mode and write access. On both nodes, a
+service with UID 2000 must not be able to read, change or delete the file.
+At the end, the test removes the file, services and volume.
+
+On an isolated test Swarm with `--ha` and strict mode, optionally run
+`sh tests/swarm.sh machine-a machine-b /path/to/outage-hook`. Supply an executable
+for the test environment. On `stop` it must stop the current primary and its
+API tunnel, leaving the other copy and witness online. On `restore` it must
+restart both stopped services and wait for `access=write copies=2`. Make
+`restore` safe to repeat on error. The test moves the service during the
+outage, checks its original file and refusal of writes, then verifies that
+writes resume on the second node.

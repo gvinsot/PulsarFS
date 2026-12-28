@@ -1,0 +1,198 @@
+# Recover an elected pair
+
+[Documentation](README.md) / [Project](../README.md)
+
+Use `pulsarfs status` on both [API sockets](high-availability.md#what-each-copy-can-do)
+to identify the current primary. Set `api` to its socket for administrative
+commands. Check [recovery objectives](#recovery-objectives) and
+[restart steps](#after-a-failure) first. For fixed roles see [replication](replication.md).
+
+## Storage quorum and fencing
+
+A candidate stores its own vote and needs at least one other durable vote
+in the same term. A voter writes the pair, slot, configuration, term and
+chosen primary with a checksum, file sync, atomic rename and directory
+sync before granting the vote. Every two-vote majority intersects every
+other one. The common voter either gives up its own leadership or waits
+out its promise to the previous primary before voting for a different one.
+A rebooted voter conservatively waits a full promise interval for a foreign
+primary. An explicit release closes that term durably.
+
+Promises last 5 seconds. The primary renews every second and stops counting
+a vote 4.5 seconds after **sending** the request. It checks the majority
+again at the end of promotion and before reporting success. Expiration
+requires a fresh election. A delayed renewal cannot revive an expired lead.
+Replication checks the session term on receipt and before acknowledgment.
+In degraded mode C orders its durable proof and permission changes with
+votes. A reply already sent can arrive late. Its delivery time does not
+determine the order of writes.
+
+This assumes trusted, authenticated private tunnels, one live instance
+and one non-rollback disk per slot, correct durable syncs and Linux
+`CLOCK_BOOTTIME` advancing through suspension. Over a promise interval,
+4.5 seconds on the primary must elapse before 5 seconds on a voter.
+Do not freeze or restore VM clocks or snapshots. The degraded time limit
+also needs a reliable wall clock on C. Network delays, one-way cuts, process
+pauses and crashes can stop service. Cloned voters, malicious peers and
+correlated disk loss are outside this model.
+
+**Choosing a copy.** A candidate verifies its local journal, checks that
+the reachable peer's head is an identical prefix, and compares sequence
+numbers and digests against the proofs. An equal sequence with a different
+digest is a conflict. An older copy waits for the newer one. A proof or
+a peer head is needed even for an empty tree. After compaction, identical
+heads on both copies can supersede an obsolete proof outside retained
+history. An uncertain tail from a former primary stays hidden until
+confirmed. C stores evidence only and cannot reconstruct lost bytes.
+
+## Recovery objectives
+
+These are targets for a single failure with responsive disks, a small
+journal, healthy remaining links and a verifiable current copy. Allow extra
+time for verification, tunnel recovery, blocked I/O and copying missing
+data. RPO counts acknowledged changes. An interrupted request can still
+appear once.
+
+| Availability and policy | Recovery time objective (RTO) | Recovery point objective (RPO) |
+| --- | --- | --- |
+| A and B synchronized, C lost | No planned interruption to writes or reads | Zero |
+| Strict mode, one data copy lost | Confirmed reads continue or resume within 12 s of primary loss. Writes wait for both copies and catch-up. | Zero for either single data disk loss |
+| Degraded mode allowed, one current copy and C | Continue or resume reads and writes within 12 s of loss, while limits permit | Zero for the initial failure. If the remaining disk is then lost, all unreplicated changes are at risk, up to the configured count if set. The time limit bounds admission. Exposure lasts until catch-up. |
+| Degraded allowance exhausted or denied | Confirmed reads only. Writes wait for catch-up or renewed permission with C. | Same exposure for changes already accepted on one disk |
+| No majority or unverifiable history | No bounded recovery time. Restore a majority and a provably current copy. | No additional acknowledged changes. Existing exposure depends on the last mode. |
+
+## After a failure
+
+Restart the stopped service with the same command. You do not have to change
+any file. The current primary keeps its role and brings the other copy up to date.
+
+- If the old primary stored a change but could not send it, the client got an
+  error. The new primary hides this change, because it does not have it. When
+  the old primary returns, the change is added once. Before you repeat an
+  append, wait for `access=write` and read the file.
+- After an interruption during a promotion, the next start holds a new election.
+- **If the last primary restarts alone, its last change can be uncertain.** If
+  the witness has a proof of it, reads resume. If not, `status` shows
+  `uncertain history` until the other copy starts. The primary sends proofs every second.
+- If the copies have different histories, neither is changed or elected.
+  Keep both journals for diagnosis.
+- If a copy is `damaged`, keep its directory and start the intact copy.
+
+Limits of this version:
+
+- An election needs a proof on the witness or the other copy. Start all three
+  services the first time, and both copies after you replace the witness.
+- With both copies online, the witness can lack changes from the last second, or
+  from the time that it was offline. It cannot detect the loss of these changes if you restore an old
+  backup of a copy. **Never roll back a live voter or its ballot.**
+- You cannot run `pulsarfs reclaim` with elected roles.
+
+## Continue with one copy
+
+By default, changes need both copies. This is the strict mode. To let the
+remaining copy accept changes together with the witness, allow the degraded mode
+on the current primary. Set a time limit and, if necessary, a maximum number of changes.
+
+> **In degraded mode, new changes are on one disk only.** The witness stores no
+> files. If this disk fails before the other copy returns, all changes since the
+> loss of the other copy are lost, even after a successful `fsync`.
+
+Choose one command. Durations accept `s`, `m`, `h` or `d`.
+
+| Policy | Command |
+| --- | --- |
+| Allow four hours of changes | `pulsarfs degraded "$api" allow 4h` |
+| Also stop after 10,000 changes | `pulsarfs degraded "$api" allow 4h 10000` |
+| Restore strict mode | `pulsarfs degraded "$api" deny` |
+
+The witness stores this setting for the pair, so that it stays valid after a restart or a
+promotion. You can only change it while the primary can contact the witness.
+
+| Operation | Strict mode, or both copies online | Degraded mode with one copy |
+| --- | --- | --- |
+| `write`, create, rename, delete, `chmod` and other changes | Success means that the change is on both disks. | Success means that the change is on the disk of the primary, and its proof on the disk of the witness. |
+| `fsync`, `pulsarfs sync` | Success means that all earlier changes are on both disks. | Success means that all earlier changes are on the disk of the primary, and their proof on the witness. |
+| `pulsarfs compact` | Needs both copies. | Not available. |
+
+After an error (`EIO`), the result of the change is uncertain, as in strict mode.
+The change can appear later, but only once.
+
+The proof identifies the current copy. The other copy cannot become primary while it
+lacks the last change, not even with the vote of the witness. Its `status`
+then shows `too old`. Start the current copy.
+
+Use these fields of `pulsarfs status` to monitor the primary:
+
+- `copies` is 2 while both copies store each change, and 1 if only the primary does.
+- `unreplicated` is the number of changes that would be lost with the disk of the
+  primary. It can include up to one second of changes that both copies already have.
+- `degraded` is `off`, `allowed`, `active` (one copy has changes that the other
+  one lacks) or `expired` (a limit has been reached).
+
+Changes stop with `EIO` in these cases. Reads continue in the first two.
+
+- You run `deny`. Changes made earlier stay valid.
+- A limit is reached. Time and changes count from the first change on one copy.
+  The time uses the clock of the witness, also while the services are stopped.
+  To continue, allow a higher limit. It still counts from the same change.
+- The witness does not answer. New changes stop at once, and reads
+  within five seconds. Both resume when the witness returns.
+
+When the other copy returns, the primary sends the missing changes and requires
+both copies again. You do not need a command. The limits then start again, but the
+degraded mode stays allowed for the next failure until you run `deny`.
+
+**A copy can return with a change that nobody confirmed**, if it was the primary
+and failed during that change. If the other copy has accepted changes since
+then, the histories differ. The primary then shows `divergent` and continues with
+one copy within the limits. To restore two copies, stop the returned copy,
+rename its directory to keep it, and start the same command with an empty
+location. It receives all data from the primary. This empty-directory
+procedure applies only to the initial generation. For a reconfigured pair
+see [Move a voter](#move-a-voter-to-another-host).
+
+## Move a voter to another host
+
+A placement change is an **offline operation**. Use the same binary version
+on all voters. This version reads the previous ballot format and extends
+the voter protocol. Stop all three before upgrading. Keep a backup of
+all three directories together. Do not mix voter versions or downgrade.
+
+1. With both copies synchronized, stop clients, then stop all three voters.
+   Disable automatic restarts and fence the retired hosts from the storage
+   network. Wait at least five seconds. Never run two copies of a voter.
+2. Move each affected private directory intact to its new host, including
+   the mandate, proof and any degraded policy. Preserve the A, B and C slot
+   of each directory. Exclude stale Unix sockets. This procedure requires
+   the original state of every voter.
+3. On **each** host run the following command against its local directory.
+   Use the same unique pair and three distinct host identifiers in A, B, C
+   order. A new pair starts at generation zero. Increase the generation
+   for every change of membership.
+
+   ```sh
+   pulsarfs reconfigure "$dir" test 1 data-east data-west manager-north
+   ```
+
+4. If interrupted, repeat the same command with the same arguments on all
+   three. Never roll back a directory. Update the authenticated forwards,
+   restart the voters and verify one primary and `copies=2` before restarting
+   clients. Check host placement yourself. The labels identify the agreed
+   configuration and do not authenticate the physical machines.
+
+The generation occupies the high 32 bits of the term. The low 32 bits count
+elections and cannot wrap. A change clears the previous vote and preserves
+the journals and proofs. Different generations or host lists cannot vote,
+relay or replicate together. Empty replacement directories start at generation
+zero and cannot join a reconfigured pair. For an irrecoverable disk failure
+in such a pair, keep the surviving state for manual recovery.
+
+## Convert fixed roles
+
+Stop the clients and both services. Back up both directories. Then start the
+witness and run `pulsarfs node` with each existing directory: `a` for the primary
+and `b` for the replica. The files, sequence numbers and `format` stay the same.
+Each directory now also contains the files `mandate` and `proof`. Fixed-role
+commands and earlier versions refuse this directory, so that they cannot bypass a vote.
+Never delete or clone these files. For a planned migration, follow
+[Move a voter](#move-a-voter-to-another-host).
