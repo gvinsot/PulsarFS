@@ -54,7 +54,7 @@ pulsarfs sessions API_SOCKET [VOLUME]  (mounts with locks, and Docker nodes)
 pulsarfs fence API_SOCKET ID  (exclude a lost session or node: frees its locks and volumes)
 pulsarfs reclaim DIR PAIR REPLICA_SOCKET  (offline: ignores open files, unmount all clients first)
 pulsarfs mount API MOUNTPOINT [--allow-other]  (default as root)
-pulsarfs docker API MOUNTPOINT [PLUGIN_SOCKET]
+pulsarfs docker API MOUNTPOINT [PLUGIN_SOCKET] [--attach NAME=INO ...]
   API is API_SOCKET, --ha PAIR A_API_SOCKET B_API_SOCKET or --pool PAIR POOL_FILE
 pulsarfs (sync|history) API_SOCKET
 pulsarfs quota API_SOCKET [PATH]
@@ -1136,11 +1136,8 @@ pub fn run(args: Vec<OsString>) -> io::Result<()> {
             ("mount", [dir, flag]) if flag == "--allow-other" => {
                 return crate::mount::session(&api, Path::new(dir), true)?.run();
             }
-            ("docker", [dir] | [dir, _]) => {
-                let plugin = rest
-                    .get(1)
-                    .map_or_else(|| Path::new("/run/docker/plugins/pulsarfs.sock"), Path::new);
-                return crate::docker::serve(api, Path::new(dir), plugin);
+            ("docker", [dir, options @ ..]) => {
+                return crate::docker::serve(api, Path::new(dir), options);
             }
             _ => return Err(invalid(HELP)),
         }

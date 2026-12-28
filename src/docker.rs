@@ -19,7 +19,8 @@ use local::Local;
 use rustix::fs::{AtFlags, Mode, OFlags, mkdirat, openat, statat};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io;
 use std::os::linux::net::SocketAddrExt;
@@ -57,6 +58,49 @@ fn valid_name(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
 }
 
+/// A client can attach an existing selection without managing its lifecycle.
+/// Pin the inodes the launcher saw before Docker could issue any requests.
+enum Volumes {
+    All,
+    Attached(BTreeMap<String, u64>),
+}
+
+impl Volumes {
+    fn includes(&self, name: &str) -> bool {
+        match self {
+            Self::All => true,
+            Self::Attached(pins) => pins.contains_key(name),
+        }
+    }
+}
+
+fn configuration(args: &[OsString]) -> io::Result<(&Path, Volumes)> {
+    let (plugin, rest) = match args {
+        [path, rest @ ..] if path != "--attach" => (Path::new(path), rest),
+        _ => (Path::new("/run/docker/plugins/pulsarfs.sock"), args),
+    };
+    let bindings = match rest {
+        [] => return Ok((plugin, Volumes::All)),
+        [flag, bindings @ ..] if flag == "--attach" && !bindings.is_empty() => bindings,
+        _ => return Err(invalid("expected --attach NAME=INO ...")),
+    };
+    let mut pins = BTreeMap::new();
+    for binding in bindings {
+        let (name, ino) = binding
+            .to_str()
+            .and_then(|s| s.split_once('='))
+            .ok_or_else(|| invalid("expected NAME=INO"))?;
+        let ino = ino.parse::<u64>().map_err(invalid)?;
+        if !valid_name(name) || ino == 0 {
+            return Err(invalid("invalid volume name or inode"));
+        }
+        if pins.insert(name.to_string(), ino).is_some() {
+            return Err(invalid(format!("duplicate volume {name}")));
+        }
+    }
+    Ok((plugin, Volumes::Attached(pins)))
+}
+
 // Repeat the list of containers for a new primary, which otherwise refuses
 // to remove volumes. After a failure, do not wait that long.
 const REPORT: Duration = Duration::from_secs(10);
@@ -68,7 +112,7 @@ const MISSING: u32 = 3;
 
 /// Resolve relative to the mounted descriptor even if a concurrent unmount
 /// exposes a local directory. Existing namespaces require no write access.
-fn namespace(mount: &File) -> io::Result<File> {
+fn namespace(mount: &File, volumes: &Volumes) -> io::Result<File> {
     let open = || {
         openat(
             mount,
@@ -78,7 +122,7 @@ fn namespace(mount: &File) -> io::Result<File> {
         )
     };
     let fd = match open() {
-        Err(rustix::io::Errno::NOENT) => {
+        Err(rustix::io::Errno::NOENT) if matches!(volumes, Volumes::All) => {
             match mkdirat(mount, NAMESPACE, Mode::RWXU) {
                 Ok(()) | Err(rustix::io::Errno::EXIST) => (),
                 Err(e) => return Err(e.into()),
@@ -139,6 +183,7 @@ struct Driver {
     root: PathBuf,
     // Pin the mount and detect a detached/replaced namespace before using a path.
     handle: File,
+    volumes: Volumes,
     local: Local,
     enrolled: bool,
     serial: u64,
@@ -164,10 +209,17 @@ fn explain(e: io::Error) -> io::Error {
 }
 
 impl Driver {
-    fn open(api: Client, mountpoint: &Path, mount: &File, local: Local) -> io::Result<Self> {
+    fn open(
+        api: Client,
+        mountpoint: &Path,
+        mount: &File,
+        local: Local,
+        volumes: Volumes,
+    ) -> io::Result<Self> {
         let driver = Self {
             api,
-            handle: namespace(mount)?,
+            handle: namespace(mount, &volumes)?,
+            volumes,
             root: mountpoint.join(NAMESPACE),
             local,
             enrolled: false,
@@ -177,6 +229,12 @@ impl Driver {
             failing: false,
         };
         driver.check_mount()?;
+        // Validate the entire selection before publishing the plugin socket.
+        if let Volumes::Attached(pins) = &driver.volumes {
+            for name in pins.keys() {
+                driver.lookup(name, &driver.root.join(name))?;
+            }
+        }
         Ok(driver)
     }
 
@@ -376,11 +434,20 @@ impl Driver {
         {
             return Err(invalid("missing or replaced PulsarFS volume directory"));
         }
+        if let Volumes::Attached(pins) = &self.volumes
+            && pins.get(name) != Some(&current.ino())
+        {
+            return Err(invalid(format!(
+                "PulsarFS volume {name} changed, reconnect"
+            )));
+        }
         Ok(current)
     }
 
     fn create(&self, name: &str, path: &Path, options: &Options) -> io::Result<()> {
-        if matches!(path.symlink_metadata(), Err(e) if e.kind() == io::ErrorKind::NotFound) {
+        if matches!(self.volumes, Volumes::All)
+            && matches!(path.symlink_metadata(), Err(e) if e.kind() == io::ErrorKind::NotFound)
+        {
             let volume = Change::Make {
                 entry: Entry {
                     parent: self.handle.metadata()?.ino(),
@@ -433,6 +500,7 @@ impl Driver {
             let entry = entry?;
             let name = entry.file_name();
             if let Some(name) = name.to_str().filter(|n| valid_name(n))
+                && self.volumes.includes(name)
                 && entry.file_type()?.is_dir()
             {
                 self.directory(name, &entry.path())?;
@@ -464,6 +532,11 @@ impl Driver {
         if !valid_name(&name) {
             return Err(invalid("invalid volume name"));
         }
+        // A previous driver may have recorded other containers on this node.
+        // Allow Docker to release them even after the selection has changed.
+        if method != "/VolumeDriver.Unmount" && !self.volumes.includes(&name) {
+            return Err(invalid(format!("volume {name} is not attached")));
+        }
         let path = self.root.join(&name);
         match method {
             "/VolumeDriver.Create" => {
@@ -481,6 +554,9 @@ impl Driver {
                 return Ok(json!({"Mountpoint": path, "Err": ""}));
             }
             "/VolumeDriver.Unmount" => self.unmount(&name, &id)?,
+            "/VolumeDriver.Remove" if matches!(self.volumes, Volumes::Attached(_)) => {
+                return Err(invalid("cannot remove a volume in attach mode"));
+            }
             "/VolumeDriver.Remove" => self.remove(&name)?,
             _ => return Err(invalid("unknown Docker plugin method")),
         }
@@ -543,7 +619,8 @@ async fn guard(dir: PathBuf, device: u64) {
 }
 
 #[tokio::main(flavor = "current_thread")]
-pub async fn serve(api: Client, dir: &Path, plugin: &Path) -> io::Result<()> {
+pub async fn serve(api: Client, dir: &Path, args: &[OsString]) -> io::Result<()> {
+    let (plugin, volumes) = configuration(args)?;
     let dir = stale::resolve(dir)?;
     if dir.to_str().is_none() {
         return Err(invalid("Docker requires a UTF-8 mount path"));
@@ -560,7 +637,7 @@ pub async fn serve(api: Client, dir: &Path, plugin: &Path) -> io::Result<()> {
         return Err(invalid("PulsarFS mount unavailable"));
     }
     let device = mount.metadata()?.dev();
-    let mut driver = Driver::open(api, &dir, &mount, local)?;
+    let mut driver = Driver::open(api, &dir, &mount, local, volumes)?;
     drop(mount);
     // During an outage, the driver can still show the volumes.
     driver.tick();

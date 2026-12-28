@@ -9,14 +9,16 @@ fail() {
 
 mount=/srv/pulsarfs-local
 if [ "$#" -ne 0 ]; then
-    [ "$#" -eq 3 ] && [ "$1" = --connect ] ||
-        fail "Usage: sh scripts/docker-local.sh [--connect USER@HOST VOLUME]"
+    [ "$#" -ge 3 ] && [ "$1" = --connect ] ||
+        fail "Usage: sh scripts/docker-local.sh [--connect USER@HOST VOLUME ...]"
     host=$2
-    volume=$3
+    shift 2
     case "$host" in ''|-*) fail "Expected an SSH destination" ;; esac
-    case "$volume" in
-        ''|[!a-zA-Z0-9]*|*[!a-zA-Z0-9_.-]*) fail "Invalid Docker volume name" ;;
-    esac
+    for volume do
+        case "$volume" in
+            ''|[!a-zA-Z0-9]*|*[!a-zA-Z0-9_.-]*) fail "Invalid Docker volume name" ;;
+        esac
+    done
     command -v ssh >/dev/null || fail "Install the OpenSSH client"
     mount=/srv/pulsarfs-client
 fi
@@ -59,9 +61,15 @@ if [ "$#" -ne 0 ]; then
         *) fail "Expected an absolute remote socket path" ;;
     esac
     ssh -S "$control" -O forward -L "$api:$remote" -- "$host"
-    "$bin" stat "$api" "/.pulsarfs-docker/$volume" >/dev/null ||
-        fail "Cannot reach volume $volume on $host. Check the name and the local launcher there."
-    sudo sh scripts/docker-attach.sh "$bin" "$api" "$mount" "$plugin" "$volume"
+    # Replace each name in the argument list with the identity seen through
+    # the tunnel. Resolve them all before starting the privileged driver.
+    for volume do
+        ino=$("$bin" stat "$api" "/.pulsarfs-docker/$volume" ino) ||
+            fail "Cannot reach volume $volume on $host. Check the name and the local launcher there."
+        shift
+        set -- "$@" "$volume=$ino"
+    done
+    sudo sh scripts/docker-attach.sh "$bin" "$api" "$mount" "$plugin" "$@"
     exit 0
 fi
 

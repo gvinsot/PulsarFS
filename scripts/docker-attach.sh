@@ -6,10 +6,10 @@ bin=$1
 api=$2
 mount=$3
 plugin=$4
-volume=$5
+shift 4
 
 mkdir -p "$mount"
-"$bin" docker "$api" "$mount" "$plugin" &
+"$bin" docker "$api" "$mount" "$plugin" --attach "$@" &
 driver=$!
 stop_driver() {
     kill "$driver" 2>/dev/null || true
@@ -28,7 +28,11 @@ until [ -S "$plugin" ]; do
     sleep 0.1
 done
 
-# The socket is published only once the shared tree is mounted.
-docker volume create --driver pulsarfs "$volume" >/dev/null
-echo "PulsarFS ready: $volume"
+# Only announce success once Docker has accepted the whole selection.
+for binding do
+    docker volume create --driver pulsarfs "${binding%=*}" >/dev/null
+done
+for binding do
+    echo "PulsarFS ready: ${binding%=*}"
+done
 wait "$driver"

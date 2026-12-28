@@ -1,4 +1,4 @@
-use super::{Driver, Local};
+use super::{Driver, Local, Volumes, configuration};
 use crate::fs::{Attr, Change, Entry, Ids, Kind, Limits, NAMESPACE, ROOT, Reply, Request};
 use crate::journal::Volume;
 use crate::rpc;
@@ -95,10 +95,14 @@ impl Cluster {
 
     /// Start the driver of a node, on the same or a later boot.
     fn boot(&self, node: &str, boot: &str) -> Driver {
+        self.open(node, boot, Volumes::All).unwrap()
+    }
+
+    fn open(&self, node: &str, boot: &str, volumes: Volumes) -> std::io::Result<Driver> {
         let dir = self.path();
         let state = Local::open(&dir.join(node), "machine".into(), boot.into()).unwrap();
         let api = rpc::Client::fixed(&self.api).unwrap();
-        Driver::open(api, dir, &fs::File::open(dir).unwrap(), state).unwrap()
+        Driver::open(api, dir, &fs::File::open(dir).unwrap(), state, volumes)
     }
 
     fn driver(&self, node: &str) -> Driver {
@@ -212,6 +216,150 @@ fn send(driver: &mut Driver, method: &str, name: &str, id: &str) -> std::io::Res
     driver
         .request(&format!("/VolumeDriver.{method}"), body.as_bytes())
         .map(|_| ())
+}
+
+#[test]
+fn attachment_requires_an_explicit_unambiguous_selection() {
+    let default = Path::new("/run/docker/plugins/pulsarfs.sock");
+    let (plugin, volumes) = configuration(&[]).unwrap();
+    assert_eq!(plugin, default);
+    assert!(matches!(volumes, Volumes::All));
+    let args = ["custom.sock".into()];
+    let (plugin, volumes) = configuration(&args).unwrap();
+    assert_eq!(plugin, Path::new("custom.sock"));
+    assert!(matches!(volumes, Volumes::All));
+    let args = ["--attach", "one=15", "two=16"].map(Into::into);
+    let (plugin, volumes) = configuration(&args).unwrap();
+    assert_eq!(plugin, default);
+    assert!(matches!(volumes, Volumes::Attached(pins) if pins["one"] == 15 && pins["two"] == 16));
+    let args = ["custom.sock", "--attach", "v=9"].map(Into::into);
+    assert_eq!(configuration(&args).unwrap().0, Path::new("custom.sock"));
+
+    for args in [
+        "--attach",
+        "plugin --attach",
+        "plugin v=9",
+        "--attach v",
+        "--attach ../v=5",
+        "--attach v=0",
+        "--attach v=bad",
+        "--attach v=7 v=8",
+    ] {
+        let args: Vec<_> = args.split_whitespace().map(Into::into).collect();
+        assert!(configuration(&args).is_err(), "{args:?}");
+    }
+}
+
+#[test]
+fn attached_driver_only_serves_the_selected_volumes_and_never_removes_them() {
+    let cluster = Cluster::new();
+    let mut a = cluster.driver("node-a");
+    for name in ["notes", "photos-2", "other"] {
+        send(&mut a, "Create", name, "").unwrap();
+    }
+    let binding = |name: &str| {
+        let ino = a.root.join(name).metadata().unwrap().ino();
+        format!("{name}={ino}").into()
+    };
+    let args = ["--attach".into(), binding("notes"), binding("photos-2")];
+    let mut b = cluster
+        .open("node-b", "boot", configuration(&args).unwrap().1)
+        .unwrap();
+    let mut names: Vec<_> = b.request("/VolumeDriver.List", b"").unwrap()["Volumes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["Name"].as_str().unwrap().to_string())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["notes", "photos-2"]);
+    for name in ["other", "new"] {
+        for method in ["Create", "Mount", "Get", "Path", "Remove"] {
+            assert!(send(&mut b, method, name, "id").is_err(), "{method}");
+        }
+    }
+    assert!(a.root.join("other").is_dir());
+    assert!(!a.root.join("new").exists());
+    let conflict = br#"{"Name":"notes","Opts":{"size":"10G"}}"#;
+    assert!(b.request("/VolumeDriver.Create", conflict).is_err());
+    for name in ["notes", "photos-2"] {
+        for method in ["Create", "Get", "Path", "Mount"] {
+            send(&mut b, method, name, "id").unwrap();
+        }
+        assert!(send(&mut a, "Remove", name, "").is_err());
+        send(&mut b, "Unmount", name, "id").unwrap();
+        assert!(send(&mut b, "Remove", name, "").is_err());
+        send(&mut a, "Remove", name, "").unwrap();
+    }
+    assert_eq!(cluster.asked.lock().unwrap().len(), 3);
+}
+
+#[test]
+fn a_new_selection_can_release_containers_from_the_previous_driver() {
+    let cluster = Cluster::new();
+    let mut a = cluster.driver("node-a");
+    for name in ["notes", "photos"] {
+        send(&mut a, "Create", name, "").unwrap();
+    }
+    let mut b = cluster.driver("node-b");
+    send(&mut b, "Mount", "notes", "old").unwrap();
+    drop(b);
+
+    let ino = a.root.join("photos").metadata().unwrap().ino();
+    let pins = [("photos".to_string(), ino)].into();
+    let mut b = cluster
+        .open("node-b", "boot", Volumes::Attached(pins))
+        .unwrap();
+    b.tick();
+    assert!(send(&mut b, "Mount", "notes", "new").is_err());
+    assert!(send(&mut a, "Remove", "notes", "").is_err());
+    cluster.online(false);
+    send(&mut b, "Unmount", "notes", "old").unwrap();
+    cluster.online(true);
+    b.tick();
+    send(&mut a, "Remove", "notes", "").unwrap();
+    send(&mut b, "Mount", "photos", "new").unwrap();
+}
+
+#[test]
+fn attaching_never_recreates_a_missing_volume_or_follows_its_replacement() {
+    let cluster = Cluster::new();
+    let mut a = cluster.driver("node-a");
+    send(&mut a, "Create", "notes", "").unwrap();
+    // Keep the old directory open so the test file system cannot reuse its inode.
+    let old = fs::File::open(a.root.join("notes")).unwrap();
+    let ino = old.metadata().unwrap().ino();
+    let attach = |node| {
+        let pins = [("notes".to_string(), ino)].into();
+        cluster.open(node, "boot", Volumes::Attached(pins))
+    };
+    let mut b = attach("node-b").unwrap();
+    send(&mut a, "Remove", "notes", "").unwrap();
+    assert!(attach("node-c").is_err());
+    assert!(send(&mut b, "Create", "notes", "").is_err());
+    assert!(!a.root.join("notes").exists());
+    send(&mut a, "Create", "notes", "").unwrap();
+    assert!(attach("node-c").is_err());
+    for method in ["Create", "Get", "Path", "Mount", "Remove", "List"] {
+        assert!(send(&mut b, method, "notes", "id").is_err(), "{method}");
+    }
+    assert!(b.local.is_empty());
+    send(&mut a, "Get", "notes", "").unwrap();
+    assert_eq!(cluster.asked.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn attaching_does_not_create_the_docker_namespace() {
+    let cluster = Cluster::new();
+    let path = cluster.path().join(NAMESPACE);
+    fs::remove_dir(&path).unwrap();
+    let pins = [("notes".to_string(), 3)].into();
+    assert!(
+        cluster
+            .open("node", "boot", Volumes::Attached(pins))
+            .is_err()
+    );
+    assert!(!path.exists());
 }
 
 #[test]
@@ -580,7 +728,8 @@ fn redeploy_uses_the_named_volume_in_read_only_mode_or_refuses() {
     let b = dir.join("b.sock");
     let api = rpc::Client::elected("pair", &dir.join("absent"), &b).unwrap();
     let local = Local::open(&dir.join("state"), "machine".into(), "boot".into()).unwrap();
-    let mut driver = Driver::open(api, dir, &fs::File::open(dir).unwrap(), local).unwrap();
+    let mut driver =
+        Driver::open(api, dir, &fs::File::open(dir).unwrap(), local, Volumes::All).unwrap();
     let serve = |reply| {
         let mut hello = identity(Id::B, 8);
         if let Reply::Identity { status, .. } = &mut hello {

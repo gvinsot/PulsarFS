@@ -64,8 +64,10 @@ ci-dessus sur A.
 **Sur B**, utilisez la même version du projet et les mêmes prérequis que
 sur A. Le client OpenSSH de B doit pouvoir se connecter au compte qui a
 lancé PulsarFS sur A. Le serveur SSH sur A doit autoriser le transfert de
-sockets Unix. Réservez cet accès à une machine de confiance, car le pilote
-peut accéder à tous les volumes de la machine A.
+sockets Unix. **Réservez cet accès à une machine de confiance.** La sélection
+des volumes limite les opérations du pilote Docker. Le montage et le socket
+restent accessibles aux administrateurs de B et donnent accès à tous les
+volumes de la machine A.
 
 Dans le dossier du projet sur B, remplacez `alice@machine-a` par votre
 destination SSH et `pfs-demo` par le nom du volume existant.
@@ -74,9 +76,9 @@ destination SSH et `pfs-demo` par le nom du volume existant.
 sh scripts/docker-local.sh --connect alice@machine-a pfs-demo
 ```
 
-Le script ouvre le tunnel SSH, vérifie le nom du volume sur A et démarre
-le pilote sur B. Il rattache le volume à Docker et affiche
-`PulsarFS ready: pfs-demo`. **Gardez ce terminal ouvert.** Utilisez toujours
+Le script ouvre le tunnel SSH, vérifie le volume sur A et démarre le pilote
+sur B. Il rattache le volume à Docker et affiche `PulsarFS ready: pfs-demo`.
+**Gardez ce terminal ouvert.** Utilisez toujours
 `--connect` sur B. Sans cette option, le script démarre un stockage indépendant.
 
 Dans un autre terminal sur B, relisez le fichier écrit sur A.
@@ -93,9 +95,30 @@ Si A ou la connexion SSH s’arrête, B perd l’accès aux fichiers.
 Pour répartir les copies dès la création, consultez le
 [guide de réplication sur deux machines](two-hosts.md).
 
+### Rattacher plusieurs volumes avec un seul tunnel
+
+Créez les volumes sur A. Par exemple, si `pfs-demo` et `photos` existent
+déjà, lancez sur B la commande suivante à la place de celle à un seul volume.
+Pour modifier une sélection en cours, arrêtez d’abord les conteneurs concernés
+puis le script sur B.
+
+```sh
+sh scripts/docker-local.sh --connect alice@machine-a pfs-demo photos
+```
+
+Le script vérifie tous les noms avant de lancer le pilote. Attendez une
+ligne `PulsarFS ready` par volume. Sur B, le pilote ne propose à Docker
+que les volumes indiqués. Les conteneurs peuvent modifier leurs fichiers.
+La création et la suppression de volumes se font sur A.
+
 Si le script affiche `Cannot reach volume`, vérifiez le compte SSH, le nom
-du volume et le terminal sur A. Si un pilote PulsarFS est déjà actif sur B,
-arrêtez ses conteneurs puis ce pilote avant de changer de stockage.
+indiqué et le terminal sur A. Si Docker refuse l’un des volumes, le script
+arrête le pilote et ferme le tunnel. Les noms déjà enregistrés dans Docker
+sur B peuvent rester en place. Corrigez la cause et relancez la commande.
+
+Si un volume est supprimé puis recréé sur A sous le même nom, le pilote
+sur B refuse de monter son remplaçant. Vérifiez le contenu sur A avant de
+relancer `--connect` sur B pour accepter le nouveau volume.
 
 ## Arrêter et reprendre
 

@@ -61,6 +61,26 @@ For automatic startup, start the driver after the storage services and
 tunnel are ready and before Docker starts the containers. With `NOTIFY_SOCKET`, it tells
 systemd when it is ready (`Type=notify`).
 
+### Attach existing volumes on a client
+
+The [local launcher](docker-local.md#rattacher-plusieurs-volumes-avec-un-seul-tunnel)
+uses `--attach NAME=INO ...` on the second host. To start the driver manually
+in this mode, obtain each directory's inode from the primary. For example,
+on B with the driver stopped, the forwarded socket in `$api` and an existing
+volume named `notes` on A, run
+
+```sh
+ino=$(target/release/pulsarfs stat "$api" /.pulsarfs-docker/notes ino) &&
+sudo target/release/pulsarfs docker "$api" /srv/pulsarfs --attach "notes=$ino"
+```
+
+The driver checks every name and inode before opening the plugin socket.
+Docker can list and mount only the selected volumes. A create request can reuse
+one, but cannot create a missing directory. Removal is disabled. Containers
+can still write files. If a volume is replaced, verify the replacement and
+restart with its new inode. This selection applies to Docker requests only.
+Keep the API socket and host mount private.
+
 ## Deploy the example
 
 On each node, run `docker info --format '{{.Plugins.Volume}}'` and check for

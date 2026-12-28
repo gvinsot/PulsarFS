@@ -119,6 +119,7 @@ fn docker_client_attaches_only_an_existing_remote_volume_and_closes_the_tunnel()
     let _a = primary(root);
     ok(root, &["mkdir", "/.pulsarfs-docker"]);
     ok(root, &["volume", "/.pulsarfs-docker/notes"]);
+    ok(root, &["volume", "/.pulsarfs-docker/photos-2"]);
     ok(root, &["create", "/.pulsarfs-docker/notes/check"]);
     ok(
         root,
@@ -136,7 +137,17 @@ fn docker_client_attaches_only_an_existing_remote_volume_and_closes_the_tunnel()
 set -eu
 test "$1" = docker
 test "$("$HOME/release/pulsarfs" cat "$2" /.pulsarfs-docker/notes/check)" = shared
-mv "$HOME/ready" "$4"
+test "$5" = --attach
+api=$2
+plugin=$4
+shift 5
+test "$#" = "$COUNT"
+for binding do
+    name=${binding%=*}
+    ino=$("$HOME/release/pulsarfs" stat "$api" "/.pulsarfs-docker/$name" ino)
+    test "$binding" = "$name=$ino"
+done
+mv "$HOME/ready" "$plugin"
 attempts=0
 while [ ! -f "$HOME/attached" ]; do
     attempts=$((attempts + 1))
@@ -147,7 +158,7 @@ done
     )
     .unwrap();
     fs::set_permissions(driver, fs::Permissions::from_mode(0o700)).unwrap();
-    let run_client = |volume: &str, result: &str| {
+    let run_client = |volumes: &[&str], refused: &str| {
         let _socket = UnixListener::bind(root.join("ready")).unwrap();
         let out = Command::new("sh")
             .arg("-c")
@@ -164,9 +175,10 @@ ssh() {
     esac
 }
 docker() {
-    test "$*" = "volume create --driver pulsarfs notes"
-    touch "$HOME/attached"
-    return "$RESULT"
+    test "$1 $2 $3 $4" = "volume create --driver pulsarfs"
+    echo "$5" >> "$HOME/requests"
+    if [ "$5" = "$REFUSED" ]; then return 42; fi
+    if [ "$5" = "$LAST" ]; then touch "$HOME/attached"; fi
 }
 sudo() {
     case "$1" in
@@ -174,7 +186,9 @@ sudo() {
         docker) echo "linux []" ;;
         sh) (
             test "$5" = /srv/pulsarfs-client
-            set -- "$HOME/driver" "$4" "$HOME/mount" "$HOME/plugin" "$7"
+            api=$4
+            shift 6
+            set -- "$HOME/driver" "$api" "$HOME/mount" "$HOME/plugin" "$@"
             . scripts/docker-attach.sh
         ) ;;
         *) return 1 ;;
@@ -183,27 +197,45 @@ sudo() {
 . scripts/docker-local.sh
 "#,
             )
-            .args(["sh", "--connect", "alice@machine-a", volume])
+            .args(["sh", "--connect", "alice@machine-a"])
+            .args(volumes)
             .env("HOME", root)
             .env("CARGO_TARGET_DIR", root)
-            .env("RESULT", result)
+            .env("REFUSED", refused)
+            .env("COUNT", volumes.len().to_string())
+            .env("LAST", volumes.last().unwrap())
             .output()
             .unwrap();
-        let closed = fs::read_to_string(root.join("closed")).unwrap();
+        let closed = fs::read_to_string(root.join("closed")).unwrap_or_else(|_| panic!("{out:?}"));
         assert!(!Path::new(closed.trim()).parent().unwrap().exists());
         assert!(!root.join(".pulsarfs-local").exists());
-        for name in ["ready", "plugin", "closed", "attached"] {
+        if volumes.contains(&"missing") {
+            assert!(root.join("ready").exists());
+            assert!(!root.join("requests").exists());
+        } else {
+            let requests = fs::read_to_string(root.join("requests")).unwrap();
+            assert_eq!(requests.lines().collect::<Vec<_>>(), volumes);
+        }
+        for name in ["ready", "plugin", "closed", "attached", "requests"] {
             let _ = fs::remove_file(root.join(name));
         }
         out
     };
-    let missing = run_client("missing", "0");
-    assert!(String::from_utf8_lossy(&missing.stderr).contains("Cannot reach volume"));
-    let refused = run_client("notes", "42");
+    let missing = run_client(&["notes", "missing"], "");
+    assert!(!missing.status.success());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("Cannot reach volume missing"));
+    let refused = run_client(&["notes", "photos-2"], "photos-2");
     assert_eq!(refused.status.code(), Some(42), "{refused:?}");
-    let connected = run_client("notes", "0");
+    assert!(refused.stdout.is_empty());
+    let connected = run_client(&["notes"], "");
     assert!(connected.status.success(), "{connected:?}");
     assert_eq!(connected.stdout, b"PulsarFS ready: notes\n");
+    let both = run_client(&["notes", "photos-2"], "");
+    assert!(both.status.success(), "{both:?}");
+    assert_eq!(
+        both.stdout,
+        b"PulsarFS ready: notes\nPulsarFS ready: photos-2\n"
+    );
 }
 
 #[test]
