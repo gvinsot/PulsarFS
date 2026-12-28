@@ -35,6 +35,9 @@ stay in place, and you can use [manual replacement](replace-host.md) and
 
 **All hosts listed with `data` must be trustworthy**, because each of them can become primary.
 Other machines can use all files, but cannot vote, replicate or evacuate a host.
+Clients never send a request to a host that may only be arbiter, even if it claims to be primary.
+The arbiter must still be a machine that you control: as in every elected pair, a voter that lies can help
+to elect a second primary.
 
 `preload` sends data at full speed, and a [compaction](storage.md#compact-the-journals)
 makes the next transfer complete again. The reserve never confirms changes.
@@ -74,7 +77,8 @@ old copy in `copy.kept-TIME` in its storage directory (`member` for an instance)
 
 Without a suitable reserve, `pulsarfs cluster` shows the missing role and
 the reason. Add a line for a new host on all machines and start its instance.
-A list without a current holder does not take its role away. Evacuate the host first.
+A list without a current holder, or without the right to its role, does not take the role away. Evacuate
+the host first. Until then, instances keep the last complete list for their services and mounts.
 
 A host that lost its directory gets a new identity and is an empty reserve,
 also if it returns before `lost`. You do not need to authorize this identity, unless the
@@ -165,7 +169,8 @@ set lost 30s
 ```
 
 `PATH` contains the forwarded sockets `peer.sock`, `witness.sock` and `api.sock` of that host. Relative
-paths start at the directory of the file. The settings are the same as above. To try this on one computer, run
+paths start at the directory of the file. The settings are the same as above. Mounts use
+this file directly, so evacuate a host before you remove its line or its role `data`. To try this on one computer, run
 
 ```sh
 lab=$(mktemp -d)

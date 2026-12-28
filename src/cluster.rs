@@ -244,6 +244,28 @@ impl State {
             .collect()
     }
 
+    /// A new list does not take away the rights that a current holder needs.
+    /// Return the holders to which it does not give them. The first roles do
+    /// not count here, because their holders can have been replaced.
+    fn keep_roles(&self, hosts: &mut [Host]) -> Vec<String> {
+        let mut limited = Vec::new();
+        for slot in SLOTS {
+            let name = self.host_of(slot);
+            let host = hosts.iter_mut().find(|h| Some(h.name.as_str()) == name);
+            let Some(host) = host.filter(|host| !host.may(slot)) else {
+                continue;
+            };
+            limited.push(host.name.clone());
+            if self.composition.is_some() {
+                match slot {
+                    Slot::A | Slot::B => host.data = true,
+                    Slot::C => host.witness = true,
+                }
+            }
+        }
+        limited
+    }
+
     /// Whether a host reports that the service of this role is active.
     fn runs(&self, report: &Report, slot: Slot) -> bool {
         let Some(roles) = &report.roles else {
@@ -260,13 +282,15 @@ impl State {
             }
     }
 
-    /// Follow the composition that the voters have stored.
+    /// Follow the composition that the voters have stored. Routes to the
+    /// copies depend on it, so another host only counts if it may be primary.
     fn follow(&mut self, report: &Report, who: &Member) {
         let Some(config) = report.roles.as_ref().and_then(|r| r.config.as_ref()) else {
             return;
         };
-        let stores = self.host(&who.name).is_some_and(Host::stores);
-        if !stores || self.authorized(&who.name) != Some(who.id) {
+        let data = self.host(&who.name).is_some_and(|host| host.data);
+        let own = who.id == self.record.id();
+        if !(data || own) || self.authorized(&who.name) != Some(who.id) {
             return;
         }
         let founder = self.record.charter().map(|c| c.members[0].id);
@@ -288,6 +312,7 @@ impl State {
                 .values()
                 .flatten()
                 .filter(|report| self.authorized(&report.name) == Some(report.id))
+                .filter(|report| self.host(&report.name).is_some_and(|host| host.data))
                 .filter_map(|report| {
                     let status = report.status.as_ref()?;
                     let slot = match status.primary? {
@@ -553,14 +578,29 @@ impl Instance {
                         missing.iter().cloned().collect::<Vec<_>>().join(", ")
                     );
                 }
+                // Clients still need the way to a holder that is not listed.
+                let mut complete = missing.is_empty();
+                hosts.extend(missing.into_iter().map(Host::new));
+                if state.is_automatic() {
+                    let limited = state.keep_roles(&mut hosts);
+                    if !limited.is_empty() {
+                        // The services keep the last list until the holders
+                        // are evacuated.
+                        complete = false;
+                        if state.list_problem.is_empty() {
+                            state.list_problem = format!(
+                                "the host list no longer allows the current role of {}, \
+                                 evacuate it first",
+                                limited.join(", ")
+                            );
+                        }
+                    }
+                }
                 let charter = state.record.charter();
                 if charter.is_some_and(|c| c.is_automatic() != recovery.is_some()) {
                     state.list_problem = "`recovery` only applies to a new cluster".into();
                 }
                 state.recovery = recovery;
-                // Clients still need the way to a holder that is not listed.
-                let complete = missing.is_empty();
-                hosts.extend(missing.into_iter().map(Host::new));
                 if state.is_automatic()
                     && complete
                     && let Err(e) = self.publish(&state, &hosts)

@@ -132,6 +132,16 @@ pub struct Host {
     free: u64,
 }
 
+impl Host {
+    /// Whether the operator allows this host to run such a service with a seat.
+    pub fn may_hold(&self, kind: Kind) -> bool {
+        match kind {
+            Kind::Copy => self.data,
+            Kind::Arbiter => self.arbiter,
+        }
+    }
+}
+
 /// The hosts that the operator authorizes to hold a seat.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Pool {
@@ -349,13 +359,8 @@ impl Situation<'_> {
     /// holder, including those that have not been stable for long enough.
     fn suitable(&self, slot: usize) -> impl Iterator<Item = (&Host, &Health)> {
         let hosts = self.pool.hosts.iter().filter(move |host| {
-            let suitable = if slot == ARBITER {
-                host.arbiter
-            } else {
-                host.data
-            };
             let copy = (0..ARBITER).any(|copy| copy != slot && self.holds(copy, &host.name));
-            suitable && !copy && !self.config.drained.contains(&host.name)
+            host.may_hold(Kind::of(slot)) && !copy && !self.config.drained.contains(&host.name)
         });
         hosts
             .filter_map(move |host| Some((host, self.health(&host.name, slot)?)))

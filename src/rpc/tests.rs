@@ -218,3 +218,61 @@ fn a_session_request_contains_no_other_one() {
     deep = head.repeat(2_000_000);
     assert!(decode::<Request>(&deep).is_err());
 }
+
+#[test]
+fn only_a_host_that_may_store_data_can_be_primary() {
+    let tmp = tempdir().unwrap();
+    let [h1, h3] = ["h1", "h3"].map(|name| tmp.path().join(name));
+    for dir in [&h1, &h3] {
+        std::fs::create_dir(dir).unwrap();
+    }
+    let file = tmp.path().join("pool");
+    let list = |role: &str| {
+        let text = format!("h1 h1 data,arbiter h1\nh2 h2 data h2\nh3 h3 {role} h3\n");
+        std::fs::write(&file, text).unwrap();
+    };
+    let write = || {
+        Request::Change(Change::Write {
+            ino: 2,
+            offset: None,
+            data: vec![1],
+        })
+    };
+    list("arbiter");
+    let api = Client::pooled("pair", &file).unwrap();
+    let socket = h3.join("api.sock");
+    let rogue = UnixListener::bind(&socket).unwrap();
+    rogue.set_nonblocking(true).unwrap();
+    let untouched = |rogue: &UnixListener| {
+        let error = rogue.accept().unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+    };
+    // Nobody else answers, and the arbiter is not even asked.
+    let unreachable = || {
+        let election = api.election.as_ref().unwrap();
+        [false, true].into_iter().all(|scan| {
+            let route = election.route(Instant::now() + BUDGET, scan);
+            route.unwrap().is_none()
+        })
+    };
+    assert!(unreachable());
+    untouched(&rogue);
+    // Its higher term does not hide the real primary either.
+    let real = endpoint(&h1.join("api.sock"), identity(Id::A, 1), Some(Reply::Done));
+    api.call(write()).unwrap();
+    assert!(real.join().unwrap().is_some());
+    untouched(&rogue);
+
+    // A change of the list also counts for a client that already runs.
+    drop(rogue);
+    list("data,arbiter");
+    let promoted = endpoint(&socket, identity(Id::B, 2), Some(Reply::Done));
+    api.call(write()).unwrap();
+    assert!(promoted.join().unwrap().is_some());
+    list("arbiter");
+    std::fs::remove_file(&socket).unwrap();
+    let rogue = UnixListener::bind(&socket).unwrap();
+    rogue.set_nonblocking(true).unwrap();
+    assert!(unreachable());
+    untouched(&rogue);
+}

@@ -273,6 +273,11 @@ impl Instance {
     fn reach(&self, slot: Slot, port: Port) -> io::Result<UnixStream> {
         let state = self.state.lock().unwrap();
         if state.is_automatic() {
+            // No replacement is managed through the arbiter here. Clients
+            // would take any service on this route for a copy.
+            if matches!(port, Port::ReplacementA | Port::ReplacementB) {
+                return Err(invalid("this route only exists with fixed roles"));
+            }
             let host = state.host_of(slot).map(String::from);
             drop(state);
             let host = host.ok_or_else(|| invalid(format!("nobody has role {slot}")))?;
@@ -293,7 +298,7 @@ impl Instance {
         self.connect(&name, call)
     }
 
-    fn open(&self, target: &Target) -> io::Result<UnixStream> {
+    pub(super) fn open(&self, target: &Target) -> io::Result<UnixStream> {
         match *target {
             Target::Role(slot, port) => self.reach(slot, port),
             Target::Member(ref host, port) => self.reach_member(host, port),

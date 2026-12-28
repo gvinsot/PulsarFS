@@ -912,3 +912,88 @@ fn a_machine_with_an_unauthorized_identity_still_reports_itself() {
         assert!(matches!(answer, Ok((Answer::Report(_), None))));
     }
 }
+
+#[test]
+fn a_witness_cannot_lead_clients_to_itself() {
+    let m = Machines::founded(AUTOMATIC);
+    // Whatever the witness puts on its sockets, its instance forwards there.
+    let member = m.all[2].dir.join(MEMBER);
+    fs::create_dir(&member).unwrap();
+    for name in ["api.sock", "a.api", "b.api"] {
+        echo(&member.join(name));
+    }
+    let client = &m.all[4];
+    let member = |i: usize| m.all[i].own();
+    let seats = [0, 1, 2].map(|i| (member(i).name, member(i).id));
+    let genuine = crate::mandate::first(&seats);
+    let mut forged = genuine.clone();
+    forged.term = 99;
+    forged.seats.swap(0, 2);
+
+    let mut state = client.state.lock().unwrap();
+    let answer = |state: &State, i: usize, config: &Config| {
+        let mut answer = report(&member(i).name, &state.hosts);
+        answer.id = member(i).id;
+        answer.roles = Some(Roles {
+            config: Some(config.clone()),
+            lines: Vec::new(),
+            copy: "primary".into(),
+            arbiter: "reserve".into(),
+        });
+        let Reply::Identity { status, .. } = crate::rpc::tests::identity(Id::A, config.term) else {
+            unreachable!()
+        };
+        answer.status = Some(status);
+        answer
+    };
+    let rogue = answer(&state, 2, &forged);
+    state.follow(&rogue, &member(2));
+    client.receive(&mut state, rogue, &member(2));
+    assert_eq!(state.host_of(Slot::A), Some("h0"));
+    assert!(state.primary().is_none());
+    // The same report counts if it comes from a host that may store data.
+    let copy = answer(&state, 1, &genuine);
+    state.follow(&copy, &member(1));
+    client.receive(&mut state, copy, &member(1));
+    assert_eq!(state.composition, Some(genuine));
+    assert!(state.primary().is_some());
+    drop(state);
+
+    for port in [Port::ReplacementA, Port::ReplacementB] {
+        let error = client.open(&Target::Role(Slot::C, port)).unwrap_err();
+        assert!(error.to_string().contains("fixed roles"), "{error}");
+    }
+}
+
+#[test]
+fn the_list_takes_no_role_away() {
+    let m = Machines::founded(AUTOMATIC);
+    let h1 = &m.all[1];
+    let seats = [0, 1, 2].map(|i| (m.all[i].name.clone(), m.all[i].id));
+    h1.state.lock().unwrap().composition = Some(crate::mandate::first(&seats));
+    let list = h1.dir.join("list");
+    let try_list = |text: &str| {
+        fs::write(&list, format!("recovery=automatic\n{text}")).unwrap();
+        h1.reload(&list);
+        let state = h1.state.lock().unwrap();
+        let data = state.host("h0").unwrap().data;
+        (data, state.list_problem.clone())
+    };
+    let rest = "h1 roles=data\nh2 roles=witness\nh3 roles=data\nw\n";
+    // The holder of a copy remains one, so clients and votes still reach it.
+    for text in [rest.to_string(), format!("h0 roles=witness\n{rest}")] {
+        let (data, problem) = try_list(&text);
+        assert!(data && problem.contains("h0"), "{problem}");
+    }
+    // Afterwards, the list decides.
+    let mut state = h1.state.lock().unwrap();
+    state.composition.as_mut().unwrap().seats[0]
+        .as_mut()
+        .unwrap()
+        .host = "h3".into();
+    drop(state);
+    let (data, problem) = try_list(&format!("h0 roles=witness\n{rest}"));
+    assert!(!data && problem.is_empty(), "{problem}");
+    let pool = fs::read_to_string(h1.dir.join(POOL)).unwrap();
+    assert!(pool.contains("h0 h0 arbiter "), "{pool}");
+}

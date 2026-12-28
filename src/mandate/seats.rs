@@ -57,14 +57,20 @@ impl Watch {
     /// The operator can add hosts at any time. Never lose the way to a holder.
     fn reload(&mut self, config: Option<&Config>) {
         let result = Pool::load(&self.file).and_then(|pool| {
-            let seats = config
-                .into_iter()
-                .flat_map(|config| config.seats.iter().flatten());
-            let mut hosts = seats.map(|seat| &seat.host).chain([&self.host]);
-            match hosts.find(|host| pool.host(host).is_none()) {
-                Some(host) => Err(invalid(format!("{host} holds a seat, evacuate it first"))),
-                None => Ok(pool),
+            if pool.host(&self.host).is_none() {
+                return Err(invalid(format!("{} is not in the list", self.host)));
             }
+            let seats = config.into_iter().flat_map(|config| &config.seats);
+            for (slot, seat) in seats.enumerate() {
+                let Some(Seat { host, .. }) = seat else {
+                    continue;
+                };
+                let allowed = pool.host(host).is_some_and(|h| h.may_hold(Kind::of(slot)));
+                if !allowed {
+                    return Err(invalid(format!("{host} holds a seat, evacuate it first")));
+                }
+            }
+            Ok(pool)
         });
         match result {
             Ok(pool) => {

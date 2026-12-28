@@ -3,6 +3,7 @@
 use crate::fs::{self, Change, Reply, Request};
 use crate::lease::Action;
 use crate::mandate::{Access, Id, Status};
+use crate::pool::{Kind, Pool};
 use rustix::net::{self, AddressFamily, SocketAddrUnix, SocketFlags, SocketType};
 use serde::{Serialize, de::DeserializeOwned};
 use std::io::{self, Read, Write};
@@ -436,20 +437,23 @@ impl Client {
     }
 }
 
-/// The API sockets of all hosts in a pool file.
+/// The API sockets of the hosts that can be primary. An arbiter never can, so
+/// clients do not even ask it, whatever it claims.
 fn pool_sockets(file: &Path) -> io::Result<Vec<PathBuf>> {
-    let pool = crate::pool::Pool::load(file)?;
-    Ok(pool.hosts.iter().map(|h| h.path.join("api.sock")).collect())
+    let pool = Pool::load(file)?;
+    let hosts = pool.hosts.iter().filter(|host| host.may_hold(Kind::Copy));
+    Ok(hosts.map(|host| host.path.join("api.sock")).collect())
 }
 
 impl Election {
     /// The sockets to try, with the expected copy if its place is fixed.
-    fn targets(&self, scan: bool) -> Vec<(Option<Id>, PathBuf)> {
+    fn targets(&self) -> Vec<(Option<Id>, PathBuf)> {
         match &self.places {
             Places::Pair([a, b]) => vec![(Some(Id::A), a.clone()), (Some(Id::B), b.clone())],
             Places::Pool(file, hosts) => {
                 let mut hosts = hosts.lock().unwrap();
-                if scan && let Ok(current) = pool_sockets(file) {
+                // Read it each time: a host can lose the right to store data.
+                if let Ok(current) = pool_sockets(file) {
                     *hosts = current;
                 }
                 hosts.iter().map(|path| (None, path.clone())).collect()
@@ -488,7 +492,7 @@ impl Election {
 
     fn route(&self, deadline: Instant, scan: bool) -> io::Result<Option<(Connection, Access)>> {
         let previous = self.known.lock().unwrap().clone();
-        let mut order = self.targets(scan);
+        let mut order = self.targets();
         order.sort_by_key(|(_, path)| previous.primary.as_ref() != Some(path));
         let mut candidate = None;
         let mut highest = previous.term;
