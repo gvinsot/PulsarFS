@@ -429,17 +429,22 @@ fn inspect(
     send(&stream, &encode(&reply)?)
 }
 
-fn serve_member(dir: &Path, cfg: &Config, slot: Id) -> io::Result<()> {
+pub(crate) fn assigned_member(dir: &Path) -> io::Result<PathBuf> {
     let member = dir.join("member");
-    if !member.join(crate::journal::MANDATE).try_exists()?
+    if load::<Id>(dir, "assigned")?.is_none()
+        || !member.join(crate::journal::MANDATE).try_exists()?
         || !member.join("reserved").try_exists()?
     {
         return Err(invalid(
             "assigned disk is missing its original ballot or reservation",
         ));
     }
+    Ok(member)
+}
+
+fn serve_member(dir: &Path, cfg: &Config, slot: Id) -> io::Result<()> {
     crate::node::serve_at(
-        &member,
+        &assigned_member(dir)?,
         dir,
         &cfg.pair,
         slot,

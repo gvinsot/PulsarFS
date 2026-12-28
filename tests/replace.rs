@@ -36,6 +36,7 @@ fn hosts(c: &Cluster, survivor: &str) -> Hosts {
         case "$HOST" in
             C) echo cccccccccccccccccccccccccccccccc;;
             D) echo dddddddddddddddddddddddddddddddd;;
+            E) echo eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee;;
             *) echo aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa;;
         esac
     else exec /bin/cat "$@"; fi"#,
@@ -389,4 +390,77 @@ fn managed_reserve_survives_loss_of_the_preparing_host() {
     c.stop(survivor);
     c.wait("fresh/node", "role=primary");
     assert_eq!(c.ok("fresh/node", &["cat", "f"]), "before!");
+    replace_from_promoted_reserve(&mut c, survivor, cfg);
+}
+
+// D is now the primary. Bring its peer back for preparation, then
+// replace that peer from D without moving any sockets or data.
+fn replace_from_promoted_reserve(c: &mut Cluster, survivor: &str, mut cfg: serde_json::Value) {
+    c.start(survivor);
+    c.wait("fresh/node", "copies=2");
+    let root = c.path("");
+    let lab = root.join("second");
+    fs::create_dir(&lab).unwrap();
+    fs::copy(c.path("forward.py"), lab.join("forward.py")).unwrap();
+    let _next_hosts = Hosts(lab.clone());
+    cfg["source"] = serde_json::json!(c.path("fresh/node"));
+    cfg["targets"][0] = serde_json::json!({
+        "host":"E", "dir":c.path("unused"), "machine":"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee", "uuid":"e"
+    });
+    fs::write(c.path("plan"), cfg.to_string()).unwrap();
+    let on_d = |args: &[&str]| {
+        let out = Command::new(BIN)
+            .current_dir(&root)
+            .arg("node")
+            .args(args)
+            .args(["--config", "plan"])
+            .env("LAB", &lab)
+            .env("HOST", "D")
+            .env("HOME", lab.join("home-D"))
+            .env(
+                "PATH",
+                format!("{}:/usr/bin:/bin", root.join("bin").display()),
+            )
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?} {out:?} {:?}",
+            fs::read_to_string(lab.join("units.log"))
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    on_d(&["prepare", "E"]);
+    on_d(&["check", "E"]);
+    on_d(&["remove", "E"]);
+    assert!(!lab.join("preload.pid").exists());
+    cfg["targets"][0]["dir"] = serde_json::json!(c.path("next"));
+    fs::write(c.path("plan"), cfg.to_string()).unwrap();
+    on_d(&["prepare", "E", "--preload", "8M"]);
+    let deadline = std::time::Instant::now() + PATIENCE;
+    while !on_d(&["check", "E"]).contains("preparation=ready") {
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    c.ok("fresh/node", &["append", "f", "again"]);
+    c.stop(survivor);
+    c.wait("fresh/node", "copies=1");
+    let replace_peer = ["replace", survivor, "E"];
+    assert!(on_d(&replace_peer).contains("copies=2 synchronous"));
+    assert!(on_d(&replace_peer).contains("copies=2 synchronous"));
+    assert!(c.path("fresh/node/member/.ha/current").is_file());
+    assert!(!c.path("fresh/node/.ha").exists());
+    c.ok("fresh/node", &["append", "f", "!"]);
+    assert_eq!(c.ok("fresh/node", &["cat", "f"]), "before!again!");
+    let pid = fs::read_to_string(c.path("node.pid")).unwrap();
+    assert!(
+        Command::new("kill")
+            .arg(pid.trim())
+            .status()
+            .unwrap()
+            .success()
+    );
+    fs::remove_file(c.path("node.pid")).unwrap();
+    c.wait("next/node", "role=primary");
+    assert_eq!(c.ok("next/node", &["cat", "f"]), "before!again!");
 }

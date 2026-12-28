@@ -228,8 +228,8 @@ pub fn standby(action: &str, args: &[OsString]) -> io::Result<()> {
     }
     let cfg: host::Config = serde_json::from_slice(&fs::read(file)?).map_err(invalid)?;
     let target = cfg.select(host)?;
-    let dir = Path::new(&cfg.source);
-    let api = dir.join("api.sock");
+    let dir = Path::new(&cfg.source.volume);
+    let api = Path::new(&cfg.source.sockets).join("api.sock");
     let lock = File::open(dir.join(".ha"))?;
     lock.try_lock()
         .map_err(|_| invalid("management operation already in progress"))?;
@@ -286,8 +286,8 @@ pub fn run(args: &[OsString]) -> io::Result<()> {
     }
     let cfg: host::Config = serde_json::from_slice(&fs::read(file)?).map_err(invalid)?;
     let target = cfg.select(host)?;
-    let dir = Path::new(&cfg.source);
-    let api = dir.join("api.sock");
+    let dir = Path::new(&cfg.source.volume);
+    let api = Path::new(&cfg.source.sockets).join("api.sock");
     let private = dir.join(".ha");
     let lock = File::open(&private)?;
     let job = private.join("job");

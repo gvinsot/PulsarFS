@@ -102,7 +102,10 @@ nodes with simulated SSH, systemd and host inventory. They exercise both
 lost slots, two simultaneous requests, disk checks, an interrupted target,
 a returning old voter and promotion of the new one. They also prepare a
 reserve twice and replace the preparing host after losing its preload
-tunnel. Use four isolated hosts to verify real SSH and user services.
+tunnel. The promoted reserve then prepares, checks and retires a spare,
+preloads a new one and replaces its peer. The test repeats the command
+and reads the data after the second replacement becomes primary.
+Use isolated hosts to verify real SSH and user services.
 
 The tests in `tests/rebuild.rs` replace the disk of each copy, as primary and as
 replica, after a compaction with a limited history. They compare contents, links,

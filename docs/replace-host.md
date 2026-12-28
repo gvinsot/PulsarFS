@@ -66,7 +66,9 @@ directory on /srv). For example, with distinct local disks on three hosts,
 }
 ```
 
-Use short absolute paths without symlinks (60 bytes maximum), simple SSH
+Use short absolute paths without symlinks (60 bytes maximum for witness
+and target directories, **53 bytes for a standby** that may later manage
+a replacement). This leaves space for private Unix sockets. Use simple SSH
 aliases and one entry per alias. Names use ASCII letters, digits, dot,
 underscore and hyphen. The command checks three distinct machine IDs and
 filesystem UUIDs. Check hypervisors, physical storage and power domains
@@ -113,6 +115,24 @@ missing records. An empty or outdated standby reports `full rebuild
 required`. Reserve room for that rebuild in addition to the sealed
 image. A damaged or foreign image stops replacement. Preserve the
 entire target directory, including `node/member` after activation.
+
+### Manage the next replacement from D
+
+Once D is primary, use its own inventory with `source` set to the
+directory containing `api.sock`. For the example above this is
+`/srv/recovery/node`. For a reserve admitted by the instance supervisor,
+use the instance's `data` directory. The CLI locates the assigned volume
+under `member` for the journal, management lock and private routes.
+Leave both directories in place. No links or copies are needed.
+
+Give D the same SSH access and user service setup as the original data
+hosts. Add the next target E to D's inventory and use the current
+witness. With both copies synchronized, D can run `node prepare E`,
+`node check E` and `node remove E`. If the other copy later fails,
+use `node replace B E` when D holds A, or `node replace A E` when D
+holds B. Keep D's inventory and routes available across restarts.
+
+### Retire a standby
 
 To retire an unused standby, run `pulsarfs node remove D` on the
 preparing primary. This revokes registration and disables the services

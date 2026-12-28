@@ -144,6 +144,8 @@ case "$action" in
         cat disk;;
     forward)
         disk=$1 dest=$2 remote=$3 kind=$4
+        # A promoted standby keeps its public sockets above the volume.
+        sockets=${5:-$root}
         dir=$root/.ha/$disk
         [ ! -L "$root/.ha" ] && [ ! -L "$dir" ] || fail "ambiguous route directory"
         mkdir -p "$dir"
@@ -155,13 +157,13 @@ case "$action" in
         if [ "$kind" = preload ]; then
             # This route is disposable. During replacement the survivor
             # provides a separate, independently verified peer connection.
-            unit "preload-$disk" "$ssh -R $remote/$5-peer.sock:$root/peer.sock -R $remote/$6-peer.sock:$root/.ha/peer $dest"
+            unit "preload-$disk" "$ssh -R $remote/$6-peer.sock:$sockets/peer.sock -R $remote/$7-peer.sock:$root/.ha/peer $dest"
             exit
         fi
         if [ "$kind" = peer ]; then
             ssh="$ssh -L $dir/peer:$remote/node/peer.sock"
         fi
-        unit "$kind-$disk" "$ssh -L $dir/api:$remote/node/api.sock -R $remote/$kind:$root/$kind.sock $dest";;
+        unit "$kind-$disk" "$ssh -L $dir/api:$remote/node/api.sock -R $remote/$kind:$sockets/$kind.sock $dest";;
     register)
         cd "$root"
         [ "$(cat disk)" = "$1" ] || fail "standby disk changed"

@@ -6,9 +6,42 @@ use std::process::{Command, Stdio};
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Config {
-    pub source: String,
+    pub source: Source,
     pub witness: Witness,
     pub targets: Vec<Target>,
+}
+
+// Inventory always names the public node directory. A former standby
+// keeps its ballot, journal and private routes in the assigned member.
+#[derive(Deserialize)]
+#[serde(try_from = "String")]
+pub(super) struct Source {
+    pub sockets: String,
+    pub volume: String,
+}
+
+impl TryFrom<String> for Source {
+    type Error = io::Error;
+
+    fn try_from(sockets: String) -> io::Result<Self> {
+        if !path(&sockets) {
+            return Err(invalid("invalid source directory"));
+        }
+        let dir = Path::new(&sockets);
+        let volume = if dir.join("standby").try_exists()? {
+            let member = crate::standby::assigned_member(dir)?;
+            if member.canonicalize()? != member {
+                return Err(invalid("ambiguous standby member directory"));
+            }
+            member.to_string_lossy().into_owned()
+        } else {
+            sockets.clone()
+        };
+        if !path(&volume) {
+            return Err(invalid("source path too long for a private peer socket"));
+        }
+        Ok(Self { sockets, volume })
+    }
 }
 
 #[derive(Deserialize)]
@@ -46,8 +79,10 @@ fn word(value: &str) -> bool {
 }
 
 fn path(value: &str) -> bool {
+    // Leave room for /.ha/<32 hex digits>/peer in Linux's 107-byte
+    // pathname limit, including when a standby adds /node/member.
     value.starts_with('/')
-        && value.len() <= 60
+        && value.len() <= 65
         && value[1..]
             .split('/')
             .all(|s| word(s) && s != "." && s != "..")
@@ -64,9 +99,9 @@ impl Config {
             || ![host, &self.witness.host, &target.machine, &target.uuid]
                 .into_iter()
                 .all(word)
-            || ![&self.source, &self.witness.dir, &target.dir]
+            || ![&self.witness.dir, &target.dir]
                 .into_iter()
-                .all(|p| path(p))
+                .all(|p| p.len() <= 60 && path(p))
         {
             return Err(invalid(
                 "ambiguous target or invalid host, identity or absolute path",
@@ -164,7 +199,7 @@ impl Target {
     }
 
     pub fn inspect(&self, cfg: &Config, plan: &Plan, slot: Id, witness: u128) -> io::Result<Host> {
-        let source = inspect(None, &cfg.source, "inspect", &[])?;
+        let source = inspect(None, &cfg.source.volume, "inspect", &[])?;
         let witness = inspect(
             Some(&cfg.witness.host),
             &cfg.witness.dir,
@@ -224,12 +259,13 @@ impl Target {
         script(
             None,
             "forward",
-            &cfg.source,
+            &cfg.source.volume,
             &[
                 &disk,
                 &self.host,
                 &self.dir,
                 "preload",
+                &cfg.source.sockets,
                 &plan.member.to_string(),
                 &plan.member.other().to_string(),
             ],
@@ -252,7 +288,7 @@ impl Target {
         for (host, dir, unit) in [
             (Some(self.host.as_str()), &self.dir, "node"),
             (Some(c.host.as_str()), &c.dir, "witness"),
-            (None, &cfg.source, "preload"),
+            (None, &cfg.source.volume, "preload"),
         ] {
             script(host, "retire", dir, &[unit, &disk])?;
         }
@@ -313,8 +349,8 @@ impl Target {
         script(
             None,
             "forward",
-            &cfg.source,
-            &[&disk, &self.host, &self.dir, "peer"],
+            &cfg.source.volume,
+            &[&disk, &self.host, &self.dir, "peer", &cfg.source.sockets],
         )?;
         script(
             Some(&self.host),
@@ -347,6 +383,29 @@ impl Witness {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_standby_source_requires_a_durable_assignment_and_its_own_volume() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let source = || Source::try_from(dir.to_str().unwrap().to_owned());
+        assert_eq!(Path::new(&source().unwrap().volume), dir);
+
+        File::create(dir.join("standby")).unwrap();
+        let member = dir.join("member");
+        fs::create_dir(&member).unwrap();
+        File::create(member.join("reserved")).unwrap();
+        File::create(member.join(crate::journal::MANDATE)).unwrap();
+        assert!(source().is_err());
+        crate::mandate::store(dir, "assigned", &Id::A).unwrap();
+        let assigned = source().unwrap();
+        assert_eq!(Path::new(&assigned.sockets), dir);
+        assert_eq!(Path::new(&assigned.volume), member);
+
+        fs::rename(&member, dir.join("elsewhere")).unwrap();
+        symlink("elsewhere", &member).unwrap();
+        assert!(source().is_err());
+    }
 
     #[test]
     fn only_a_single_authorized_ssh_alias_and_canonical_paths_are_accepted() {
