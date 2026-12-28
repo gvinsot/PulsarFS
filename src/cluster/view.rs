@@ -35,6 +35,7 @@ struct Line {
     id: Option<u128>,
     disk: Option<u128>,
     machine: String,
+    standby: Option<String>,
     dir: String,
     reason: String,
 }
@@ -44,6 +45,30 @@ fn dash() -> String {
 }
 
 impl View {
+    pub(super) fn reserve(&self, name: &str, id: u128) -> std::io::Result<()> {
+        let local = self
+            .hosts
+            .iter()
+            .find(|h| h.name == name && h.id == Some(id))
+            .ok_or_else(|| crate::rpc::invalid("wrong local instance"))?;
+        if self.generation == 0 || local.role != "reserve" || local.data != "yes" {
+            return Err(crate::rpc::invalid("expected an eligible data reserve"));
+        }
+        for member in &self.members {
+            if !self.hosts.iter().any(|h| {
+                h.name == *member
+                    && h.online
+                    && h.domain != local.domain
+                    && h.machine != local.machine
+            }) {
+                return Err(crate::rpc::invalid(
+                    "all three roles must be online and independent of the reserve",
+                ));
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn new(state: &State) -> Self {
         let charter = state.record.charter.as_ref();
         let primary = state.primary();
@@ -199,6 +224,7 @@ impl Line {
             free: report.map(|report| report.free),
             id: report.map(|report| report.id),
             disk: status.and_then(|status| status.disk),
+            standby: report.and_then(|r| r.standby.clone()),
             machine: report.map_or_else(dash, |report| report.machine.clone()),
             dir: report.map_or_else(dash, |report| report.dir.display().to_string()),
             reason: reasons.join("; "),
@@ -229,7 +255,7 @@ impl fmt::Display for View {
             self.reason
         )?;
         for host in &self.hosts {
-            writeln!(
+            write!(
                 f,
                 "host={} online={} role={} service={} copy={} seq={} domain={} data={} witness={} free={} id={} disk={} machine={} dir={:?} reason={:?}",
                 host.name,
@@ -248,6 +274,10 @@ impl fmt::Display for View {
                 host.dir,
                 host.reason
             )?;
+            if let Some(standby) = &host.standby {
+                write!(f, " standby={standby}")?;
+            }
+            writeln!(f)?;
         }
         Ok(())
     }

@@ -56,7 +56,9 @@ pub enum Target {
     Submit,
 }
 
-pub const ROUTES: [(&str, Target); 7] = [
+pub const ROUTES: [(&str, Target); 9] = [
+    ("a-peer.sock", Target::Role(Slot::A, Port::Peer)),
+    ("b-peer.sock", Target::Role(Slot::B, Port::Peer)),
     ("a.sock", Target::Role(Slot::A, Port::Api)),
     ("b.sock", Target::Role(Slot::B, Port::Api)),
     ("a.sock.via-c", Target::Role(Slot::C, Port::ReplacementA)),

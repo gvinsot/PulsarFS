@@ -340,6 +340,9 @@ pub enum Reply {
     Reported(bool),
     Sessions(Vec<Info>),
     ReplacementPlan(crate::replace::Plan),
+    StandbyReplacement {
+        full: bool,
+    },
 }
 
 // Postcard encodes the first two tags as 0 and 1, exactly like the old

@@ -15,6 +15,13 @@ including the Docker drivers. The socket protocol (`PF13`) rejects
 earlier versions before the primary records a change that an older
 replica cannot process.
 
+[Standbys](ha-recovery.md#keep-a-standby-for-either-copy) use an additional
+versioned exchange on private peer and witness sockets. Upgrade all voters
+together before using `standby` or `replace`. Older services lack the disk
+inspection message. The separate witness registry is independent of the
+existing ballot, proof and journal encodings. Upgrade all instances
+together as well. Their internal reports now include standby health.
+
 This version can read existing journals and checkpoints without conversion.
 While a Docker node is registered, checkpoints use `PulsarFS/9`. Earlier
 versions cannot read them, or replay the records of nodes and exclusions.

@@ -27,13 +27,14 @@ pub(super) struct Target {
     pub uuid: String,
 }
 
-struct Host {
+pub(super) struct Host {
     machine: String,
     uuid: String,
     arch: String,
-    free: u64,
-    credit: u64,
-    disk: Option<u128>,
+    pub free: u64,
+    pub credit: u64,
+    pub disk: Option<u128>,
+    pub standby: bool,
 }
 
 fn word(value: &str) -> bool {
@@ -115,7 +116,7 @@ fn script(host: Option<&str>, action: &str, root: &str, args: &[&str]) -> io::Re
         shell.args(["-c", SCRIPT, "sh", action, root]).args(args);
         shell
     };
-    if action == "prepare" {
+    if matches!(action, "prepare" | "reserve") {
         command.stdin(Stdio::from(File::open("/proc/self/exe")?));
     }
     output(&mut command)
@@ -125,7 +126,7 @@ fn script(host: Option<&str>, action: &str, root: &str, args: &[&str]) -> io::Re
 fn inspect(host: Option<&str>, root: &str, action: &str, args: &[&str]) -> io::Result<Host> {
     let text = script(host, action, root, args)?;
     let fields = text.split_whitespace().collect::<Vec<_>>();
-    let [machine, uuid, arch, disk, credit, free] = fields.as_slice() else {
+    let [machine, uuid, arch, disk, credit, kind, free] = fields.as_slice() else {
         return Err(invalid("missing or ambiguous host or filesystem identity"));
     };
     if machine.len() != 32
@@ -139,6 +140,7 @@ fn inspect(host: Option<&str>, root: &str, action: &str, args: &[&str]) -> io::R
         machine: machine.to_ascii_lowercase(),
         uuid: uuid.to_ascii_lowercase(),
         arch: arch.to_string(),
+        standby: *kind == "standby",
         free: free.parse().map_err(invalid)?,
         credit: credit.parse().map_err(invalid)?,
         disk: if *disk == "none" {
@@ -157,13 +159,11 @@ impl Target {
         )
     }
 
-    pub fn inspect(
-        &self,
-        cfg: &Config,
-        plan: &Plan,
-        slot: Id,
-        witness: u128,
-    ) -> io::Result<(u64, u64, Option<u128>)> {
+    fn reserve_owner(&self, plan: &Plan) -> String {
+        format!("{}-{}-{}-standby", self.machine, self.uuid, plan.pair)
+    }
+
+    pub fn inspect(&self, cfg: &Config, plan: &Plan, slot: Id, witness: u128) -> io::Result<Host> {
         let source = inspect(None, &cfg.source, "inspect", &[])?;
         let witness = inspect(
             Some(&cfg.witness.host),
@@ -175,7 +175,7 @@ impl Target {
             Some(&self.host),
             &self.dir,
             "target",
-            &[&self.owner(plan, slot)],
+            &[&self.owner(plan, slot), &self.reserve_owner(plan)],
         )?;
         if target.machine != self.machine || target.uuid != self.uuid || source.arch != target.arch
         {
@@ -188,7 +188,75 @@ impl Target {
                 ));
             }
         }
-        Ok((target.free, target.credit, target.disk))
+        Ok(target)
+    }
+
+    pub fn reserve(&self, cfg: &Config, plan: &Plan, rate: u64) -> io::Result<String> {
+        let checksum = output(Command::new("sha256sum").arg(std::env::current_exe()?))?;
+        let disk = script(
+            Some(&self.host),
+            "reserve",
+            &self.dir,
+            &[
+                &self.reserve_owner(plan),
+                &plan.pair,
+                "standby",
+                checksum
+                    .split_whitespace()
+                    .next()
+                    .ok_or_else(|| invalid("missing checksum"))?,
+                &self.machine,
+                &self.uuid,
+                &rate.to_string(),
+            ],
+        )?;
+        let id = u128::from_str_radix(&disk, 16).map_err(invalid)?;
+        if disk != format!("{id:032x}") || plan.old == Some(id) || id == plan.disk {
+            return Err(invalid("invalid standby disk"));
+        }
+        let c = &cfg.witness;
+        script(
+            Some(&c.host),
+            "forward",
+            &c.dir,
+            &[&disk, &self.host, &self.dir, "witness"],
+        )?;
+        script(
+            None,
+            "forward",
+            &cfg.source,
+            &[
+                &disk,
+                &self.host,
+                &self.dir,
+                "preload",
+                &plan.member.to_string(),
+                &plan.member.other().to_string(),
+            ],
+        )?;
+        self.check("register", id)
+    }
+
+    pub fn check(&self, action: &str, disk: u128) -> io::Result<String> {
+        script(
+            Some(&self.host),
+            action,
+            &self.dir,
+            &[&format!("{disk:032x}")],
+        )
+    }
+
+    pub fn retire(&self, cfg: &Config, disk: u128) -> io::Result<()> {
+        let disk = format!("{disk:032x}");
+        let c = &cfg.witness;
+        for (host, dir, unit) in [
+            (Some(self.host.as_str()), &self.dir, "node"),
+            (Some(c.host.as_str()), &c.dir, "witness"),
+            (None, &cfg.source, "preload"),
+        ] {
+            script(host, "retire", dir, &[unit, &disk])?;
+        }
+        Ok(())
     }
 
     pub fn provision(
@@ -197,14 +265,22 @@ impl Target {
         plan: &Plan,
         slot: Id,
         witness: u128,
-        prepared: Option<u128>,
+        inspection: &Host,
     ) -> io::Result<u128> {
         let checksum = output(Command::new("sha256sum").arg(std::env::current_exe()?))?;
         let checksum = checksum
             .split_whitespace()
             .next()
             .ok_or_else(|| invalid("missing checksum"))?;
-        let name = slot.to_string();
+        let prepared = inspection.disk;
+        if inspection.standby && prepared.is_none() {
+            return Err(invalid("finish standby preparation first"));
+        }
+        let (owner, name) = if inspection.standby {
+            (self.reserve_owner(plan), "standby".into())
+        } else {
+            (self.owner(plan, slot), slot.to_string())
+        };
         let disk = script(
             Some(&self.host),
             if prepared.is_some() {
@@ -214,7 +290,7 @@ impl Target {
             },
             &self.dir,
             &[
-                &self.owner(plan, slot),
+                &owner,
                 &plan.pair,
                 &name,
                 checksum,

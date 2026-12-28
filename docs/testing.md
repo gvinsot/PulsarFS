@@ -53,6 +53,7 @@ checkout of the default branch before retrying. Keep existing tags immutable.
 | Replacement of a host and managed routes | `cargo test --locked --test replace` |
 | Replacement of a disk, transfers and diagnosis | `cargo test --locked --test rebuild` |
 | Instances, assignment of roles and routes | `cargo test --locked --test instance` |
+| Standby registration, admission and bytes transferred | `cargo test --locked --test standby -- --nocapture` |
 | Journal checkpoints | `cargo test --locked --bin pulsarfs tests::checkpoint::` |
 | FUSE clients during promotion | `cargo test --locked --bin pulsarfs tests::mount::ha::` |
 | Docker driver without a daemon | `cargo test --locked --bin pulsarfs docker::tests::` |
@@ -63,6 +64,14 @@ check that at least one test ran. To see the output from one process test, run
 ```sh
 cargo test --locked --test cluster primary_serves_confirmed_data_until_the_replica_returns -- --exact --nocapture
 ```
+
+The standby suite sends an 8 MiB file through a pair, changes four bytes
+and measures elapsed time and bytes sent from the survivor through a
+Unix socket proxy from `replace` to `copies=2`. The proxy simulates
+4 MiB/s for bulk writes of at least 1 KiB. It checks cold, preloaded
+and compacted histories and reads the file again after promotion. Times
+depend on local storage and heartbeat scheduling. Only the traffic and
+data checks are assertions. Run one instance at a time on a 64 MiB tmpfs.
 
 ## What the Rust suites cover
 
@@ -91,8 +100,9 @@ The [host replacement](replace-host.md) tests in `tests/replace.rs` need
 Python 3, GNU coreutils and flock. They run the deployment script and real
 nodes with simulated SSH, systemd and host inventory. They exercise both
 lost slots, two simultaneous requests, disk checks, an interrupted target,
-a returning old voter and promotion of the new one. Use an isolated
-three-host installation to additionally verify real SSH and user services.
+a returning old voter and promotion of the new one. They also prepare a
+reserve twice and replace the preparing host after losing its preload
+tunnel. Use four isolated hosts to verify real SSH and user services.
 
 The tests in `tests/rebuild.rs` replace the disk of each copy, as primary and as
 replica, after a compaction with a limited history. They compare contents, links,

@@ -255,6 +255,11 @@ impl Instance {
             .and_then(Slot::copy)
             .and_then(|_| query(&self.dir.join("data/api.sock")).ok());
         let space = rustix::fs::statvfs(&self.dir);
+        let standby = if running.is_none() {
+            crate::standby::summary(&self.dir.join("standby"))
+        } else {
+            None
+        };
         let mut state = self.state.lock().unwrap();
         let mut problems = vec![state.list_problem.clone(), state.conflict.clone()];
         if state.record.charter.is_some() {
@@ -272,6 +277,7 @@ impl Instance {
             running,
             status,
             copy: self.dir.join("data").exists(),
+            standby,
             problem: problems.join("; "),
         };
         state.seen.insert(self.name.clone(), Ok(report));
@@ -622,6 +628,21 @@ impl Supervisor {
             )?;
             let mut state = instance.state.lock().unwrap();
             state.record.update(&instance.dir, |r| r.installed = true)?;
+        } else if let Some(id) = slot.copy()
+            && dir.join("standby").try_exists()?
+        {
+            // A fenced, re-enrolled slot can use the disk of a reserve.
+            // Keep it under the same supervisor through final admission.
+            return Command::new(std::env::current_exe()?)
+                .arg("role")
+                .arg(std::process::id().to_string())
+                .arg("standby")
+                .arg("member")
+                .arg(dir)
+                .arg(&instance.cluster)
+                .arg(id.to_string())
+                .stdin(Stdio::null())
+                .spawn();
         } else if !dir.join(crate::journal::MANDATE).try_exists()? {
             // An empty directory has forgotten its votes. Only an explicit
             // replacement may continue without them.
@@ -741,6 +762,16 @@ pub fn serve(dir: &Path, cluster: &str, name: &str, list: &Path, routes: &Path) 
         supervisor.step(&instance);
         thread::sleep(TICK);
     }
+}
+
+/// Only the local, authorized reserve can prepare its private directory.
+pub(crate) fn reserve(dir: &Path) -> io::Result<String> {
+    let record = Record::load(dir)?.ok_or_else(|| invalid("missing instance identity"))?;
+    let Answer::View(view) = ask(&dir.join(SOCKET), &Call::View)?.0 else {
+        return Err(invalid("no instance view"));
+    };
+    view.reserve(&record.name, record.id)?;
+    Ok(record.cluster)
 }
 
 /// Ask any instance what it knows about the cluster.

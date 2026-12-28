@@ -93,8 +93,9 @@ const PARTIAL: &str = ".transfer";
 
 /// Present once votes decide the role of a volume.
 pub const MANDATE: &str = "mandate";
-const MEMBER_FILES: [&str; 7] = [
+const MEMBER_FILES: [&str; 8] = [
     ".ha",
+    "reserved",
     MANDATE,
     "mandate.new",
     "proof",

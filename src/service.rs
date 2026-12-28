@@ -29,12 +29,19 @@ const TICK: Duration = Duration::from_secs(1);
 const HELP: &str = "pulsarfs replica DIR PAIR
 pulsarfs primary DIR PAIR REPLICA_SOCKET
 pulsarfs node DIR PAIR (a|b) PEER_SOCKET WITNESS_SOCKET  (votes decide which copy is primary)
+pulsarfs node prepare HOST [--preload BYTES_PER_SECOND] [--config FILE]
+pulsarfs node (check|remove) HOST [--config FILE]
 pulsarfs node replace (a|b) HOST [--dry-run] [--config FILE]
 pulsarfs witness DIR PAIR  (third vote, stores no files)
 pulsarfs instance DIR CLUSTER HOST HOST_LIST ROUTES_DIR  (one per machine: takes a role if assigned)
 pulsarfs enroll DIR CLUSTER HOST [LOST_ID]  (optional: create the directory of an instance, prints ID)
 pulsarfs cluster CLUSTER_SOCKET  (roles, eligibility and state of all machines)
 pulsarfs reconfigure DIR PAIR GENERATION HOST_A HOST_B HOST_C  (offline, all three voters stopped)
+pulsarfs standby prepare INSTANCE_DIR [BYTES_PER_SECOND]
+pulsarfs standby prepare DIR PAIR A_PEER B_PEER WITNESS_SOCKET [BYTES_PER_SECOND]
+pulsarfs standby (run|check|stop) DIR
+pulsarfs standby status WITNESS_SOCKET PAIR
+pulsarfs standby remove WITNESS_SOCKET PAIR DISK
 pulsarfs prepare DIR PAIR (a|b) [CHECKPOINT_FILE]  (new directory for a lost copy, prints DISK)
 pulsarfs replace API_SOCKET (a|b) DISK  (on the primary: rebuild this copy on the new disk)
 pulsarfs diagnose DIR PAIR [OTHER_DIR]  (offline and read-only: compare journals)
@@ -1007,7 +1014,15 @@ pub fn run(args: Vec<OsString>) -> io::Result<()> {
         return Err(invalid(HELP));
     };
     let cmd = text(cmd)?;
+    if cmd == "standby" {
+        return crate::standby::cli(text(socket)?, rest);
+    }
     let socket = Path::new(socket);
+    if cmd == "node"
+        && let Some(action @ ("prepare" | "check" | "remove")) = socket.to_str()
+    {
+        return crate::replace::standby(action, rest);
+    }
     if cmd == "node" && socket == Path::new("replace") {
         return crate::replace::run(rest);
     }
@@ -1109,6 +1124,17 @@ pub fn run(args: Vec<OsString>) -> io::Result<()> {
             let disk = u128::from_str_radix(text(disk)?, 16).map_err(invalid)?;
             let request = Request::Replace(text(name)?.parse()?, disk);
             return match call(socket, request) {
+                Ok(Reply::StandbyReplacement { full }) => {
+                    println!(
+                        "{}",
+                        if full {
+                            "standby: full rebuild required"
+                        } else {
+                            "standby: incremental catch-up"
+                        }
+                    );
+                    Ok(())
+                }
                 Err(e) if e.raw_os_error() == Some(libc::ENODEV) => Err(invalid(
                     "the other copy does not answer with this new disk, check its status",
                 )),

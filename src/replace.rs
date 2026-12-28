@@ -202,6 +202,65 @@ fn monitor(api: &Path, remote: &Path, plan: &mut Plan, disk: u128) -> io::Result
     }
 }
 
+/// Install a reserve through the same inventory and private routes as
+/// replacement. Registration never changes the roster or a peer link.
+pub fn standby(action: &str, args: &[OsString]) -> io::Result<()> {
+    let usage = || invalid("node (prepare|check|remove) HOST [--config FILE] [--preload RATE]");
+    let [host, rest @ ..] = args else {
+        return Err(usage());
+    };
+    let host = host.to_str().ok_or_else(usage)?;
+    let mut file = Path::new("/etc/pulsarfs/replace.json");
+    let mut rate = 0;
+    let mut flags = rest.iter();
+    while let Some(flag) = flags.next() {
+        let value = flags.next().ok_or_else(usage)?;
+        if flag == "--config" {
+            file = Path::new(value);
+        } else if action == "prepare" && flag == "--preload" {
+            rate = crate::service::size(value.to_str().ok_or_else(usage)?)?;
+            if rate == 0 {
+                return Err(usage());
+            }
+        } else {
+            return Err(usage());
+        }
+    }
+    let cfg: host::Config = serde_json::from_slice(&fs::read(file)?).map_err(invalid)?;
+    let target = cfg.select(host)?;
+    let dir = Path::new(&cfg.source);
+    let api = dir.join("api.sock");
+    let lock = File::open(dir.join(".ha"))?;
+    lock.try_lock()
+        .map_err(|_| invalid("management operation already in progress"))?;
+    let Reply::ReplacementPlan(plan) = call(&api, Request::ReplacementPlan)? else {
+        return Err(invalid("run on the elected primary"));
+    };
+    let inspected = target.inspect(&cfg, &plan, plan.member.other(), probe(&plan.witness)?)?;
+    if inspected.disk.is_some() && !inspected.standby {
+        return Err(invalid("target already holds a data node"));
+    }
+    if action == "prepare" {
+        if status(&api)?.copies != 2 || inspected.free < required(dir, &plan)? {
+            return Err(invalid(
+                "preparation needs both copies and sufficient target space",
+            ));
+        }
+        println!("{}", target.reserve(&cfg, &plan, rate)?);
+    } else {
+        let disk = inspected
+            .disk
+            .ok_or_else(|| invalid("standby not prepared"))?;
+        if action == "check" {
+            println!("{}", target.check("check", disk)?);
+        } else {
+            crate::standby::revoke(&plan.witness, &plan.pair, disk)?;
+            target.retire(&cfg, disk)?;
+        }
+    }
+    Ok(())
+}
+
 pub fn run(args: &[OsString]) -> io::Result<()> {
     let usage = || invalid("node replace (a|b) HOST [--config FILE] [--dry-run]");
     let [slot, host, rest @ ..] = args else {
@@ -248,7 +307,8 @@ pub fn run(args: &[OsString]) -> io::Result<()> {
     }
     let mut plan = elected(&api, slot)?;
     let witness = probe(&plan.witness)?;
-    let (free, credit, prepared) = target.inspect(&cfg, &plan, slot, witness)?;
+    let inspected = target.inspect(&cfg, &plan, slot, witness)?;
+    let (free, credit, prepared) = (inspected.free, inspected.credit, inspected.disk);
     let required = required(dir, &plan)?.saturating_sub(credit);
     let volumes = plan
         .volumes
@@ -294,29 +354,31 @@ pub fn run(args: &[OsString]) -> io::Result<()> {
         return Ok(());
     }
 
-    let disk = target.provision(&cfg, &plan, slot, witness, prepared)?;
+    let disk = target.provision(&cfg, &plan, slot, witness, &inspected)?;
     let remote = route(dir, disk).with_file_name("api");
-    let deadline = Instant::now() + Duration::from_secs(30);
-    let copy = loop {
-        if let Ok(Reply::Identity {
-            pair,
-            member,
-            status,
-        }) = call(&remote, Request::Discover)
-        {
-            if pair != plan.pair || member != slot || status.disk != Some(disk) {
-                return Err(invalid("wrong pair, slot or disk on the target API"));
+    if !inspected.standby {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let copy = loop {
+            if let Ok(Reply::Identity {
+                pair,
+                member,
+                status,
+            }) = call(&remote, Request::Discover)
+            {
+                if pair != plan.pair || member != slot || status.disk != Some(disk) {
+                    return Err(invalid("wrong pair, slot or disk on the target API"));
+                }
+                break status;
             }
-            break status;
+            if Instant::now() >= deadline {
+                return Err(invalid("new node did not start"));
+            }
+            thread::sleep(Duration::from_millis(250));
+        };
+        println!("disk={disk:032x} stage={}", copy.role);
+        if plan.old != Some(disk) && copy.role != "new" {
+            return Err(invalid("target is not a new disk"));
         }
-        if Instant::now() >= deadline {
-            return Err(invalid("new node did not start"));
-        }
-        thread::sleep(Duration::from_millis(250));
-    };
-    println!("disk={disk:032x} stage={}", copy.role);
-    if plan.old != Some(disk) && copy.role != "new" {
-        return Err(invalid("target is not a new disk"));
     }
     if !pending {
         let tmp = private.join("job.tmp");
@@ -326,8 +388,8 @@ pub fn run(args: &[OsString]) -> io::Result<()> {
         fs::rename(tmp, &job)?;
         lock.sync_all()?;
     }
-    if plan.old != Some(disk)
-        && let Err(e) = call(
+    if plan.old != Some(disk) {
+        match call(
             &api,
             Request::Install(Install {
                 term: plan.term,
@@ -335,13 +397,32 @@ pub fn run(args: &[OsString]) -> io::Result<()> {
                 disk,
                 name: slot,
             }),
-        )
-    {
-        refresh(&api, &mut plan, disk).map_err(|check| {
-            io::Error::other(format!(
-                "authorization failed ({e}): {check}, check quorum and repeat the same command"
-            ))
-        })?;
+        ) {
+            Ok(Reply::StandbyReplacement { full }) => println!(
+                "{}",
+                if full {
+                    "standby: full rebuild required"
+                } else {
+                    "standby: incremental catch-up"
+                }
+            ),
+            Ok(_) => (),
+            Err(e) => refresh(&api, &mut plan, disk).map_err(|check| {
+                io::Error::other(format!(
+                    "authorization failed ({e}): {check}, check quorum and repeat the same command"
+                ))
+            })?,
+        }
+    }
+    if inspected.standby {
+        // A reserve has no client API until the witness assigns its slot.
+        let deadline = Instant::now() + Duration::from_secs(120);
+        while !status(&remote).is_ok_and(|s| s.disk == Some(disk)) {
+            if Instant::now() >= deadline {
+                return Err(invalid("standby unavailable, repeat the same command"));
+            }
+            thread::sleep(Duration::from_millis(250));
+        }
     }
     monitor(&api, &remote, &mut plan, disk)?;
     cfg.witness.publish(slot, disk)?;

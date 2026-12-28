@@ -133,6 +133,7 @@ pub struct Report {
     pub status: Option<Status>,
     /// A directory of a copy exists, with or without a role.
     pub copy: bool,
+    pub standby: Option<String>,
     pub problem: String,
 }
 

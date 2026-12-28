@@ -86,11 +86,11 @@ impl FromStr for Id {
 }
 
 impl Id {
-    fn slot(self) -> usize {
+    pub(crate) fn slot(self) -> usize {
         self as usize
     }
 
-    fn other(self) -> Self {
+    pub(crate) fn other(self) -> Self {
         match self {
             Id::A => Id::B,
             Id::B => Id::A,
@@ -108,6 +108,8 @@ pub enum Stage {
     /// Rebuilt and verified, but not yet a voter.
     Verified,
     Ready,
+    /// Only returned to an explicit inspection, never a heartbeat.
+    Standby(u128),
 }
 
 /// What a copy tells about its own directory.
@@ -195,7 +197,7 @@ impl Report {
     }
 }
 
-fn unix_time() -> u64 {
+pub(crate) fn unix_time() -> u64 {
     SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
         .map_or(0, |time| time.as_secs())
@@ -276,6 +278,10 @@ pub enum Action {
     Replicate(Head),
     /// A client RPC follows in a separate frame on this connection.
     Forward,
+    /// Inspect a replacement outside the primary's request queue.
+    Inspect(u128),
+    /// Consume a reservation on this witness, then fence the old disk.
+    UseStandby(u128, u128, bool),
 }
 
 /// Where the change of a proof is stored.
@@ -359,6 +365,34 @@ fn ballot(dir: &Path) -> io::Result<Option<Stored>> {
     // These directories already hold a vote, so they are not new.
     let roster = Roster::create(vote.member, false)?;
     Ok(Some((vote, members, roster)))
+}
+
+/// A preloaded directory must never bootstrap as an existing voter, even
+/// after a crash between installing its checkpoint and starting the service.
+pub(crate) fn reserve(dir: &Path, pair: &str, name: Id, disk: u128) -> io::Result<()> {
+    if let Some((vote, _, roster)) = ballot(dir)? {
+        if vote.pair != pair
+            || vote.member != Some(name)
+            || roster.disks[name.slot()] != Some(disk)
+            || !roster.new
+        {
+            return Err(invalid("unexpected existing ballot on reserve"));
+        }
+        return Ok(());
+    }
+    let vote = Ballot {
+        pair: pair.into(),
+        member: Some(name),
+        term: 0,
+        primary: None,
+        authored: false,
+    };
+    let mut roster = Roster {
+        disks: [None; 2],
+        new: true,
+    };
+    roster.disks[name.slot()] = Some(disk);
+    store(dir, MANDATE, &(vote, None::<Membership>, roster))
 }
 
 /// Create a random identifier.
@@ -513,6 +547,7 @@ struct State {
     roster: Roster,
     // This new copy has the same contents as the primary, and verified them.
     verified: bool,
+    reserved: bool,
     // The primary has authorized the disk of this new copy.
     authorized: bool,
     // Why the last replication session failed on this copy.
@@ -596,7 +631,7 @@ impl State {
         let empty = head.seq == 0 && self.head.as_ref().is_some_and(|own| own.seq == 0);
         if self.roster.new {
             let named = message.disks[node.other().slot()] == self.disk();
-            if !empty || !(message.new || named) {
+            if self.reserved || !empty || !(message.new || named) {
                 return Err("this copy is new and has no vote yet".into());
             }
         } else if message.new {
@@ -649,6 +684,7 @@ pub struct Authority {
     state: Mutex<State>,
     // Lock `state` first if both are necessary.
     evidence: Mutex<Evidence>,
+    registry: Mutex<crate::standby::Registry>,
 }
 
 struct Evidence {
@@ -738,6 +774,9 @@ impl Authority {
                 store(dir, MANDATE, &stored)?;
                 stored
             }
+            None if dir.join("reserved").try_exists()? => {
+                return Err(invalid("standby scratch space is not a voter"));
+            }
             None => {
                 let ballot = Ballot {
                     pair: pair.into(),
@@ -767,6 +806,7 @@ impl Authority {
                 membership,
                 roster,
                 verified: false,
+                reserved: dir.join("reserved").try_exists()?,
                 authorized: false,
                 problem: String::new(),
                 peer_problem: String::new(),
@@ -785,6 +825,7 @@ impl Authority {
                 fault: None,
             }),
             evidence: Mutex::new(Evidence::load(dir)?),
+            registry: Mutex::default(),
         })
     }
 
@@ -908,6 +949,7 @@ impl Authority {
             Action::Renew(_)
             | Action::Prove(..)
             | Action::Allow(_)
+            | Action::UseStandby(..)
             | Action::Replace(_)
             | Action::Replicate(_) => {
                 if term < current || (term == current && state.ballot.primary != Some(node)) {
@@ -945,6 +987,7 @@ impl Authority {
                     return Err(fault.clone());
                 }
             }
+            Action::Inspect(_) => return Err("inspection is not a vote".into()),
             Action::Forward => {
                 // Relaying a request is never a vote or renewal.
                 if term != current
@@ -1058,7 +1101,7 @@ impl Authority {
                     }
                     self.set_allowance(*allowance)
                 }
-                Action::Replace(disk) => {
+                Action::Replace(disk) | Action::UseStandby(disk, ..) => {
                     if state.ballot.member.is_some() {
                         return Err("only the witness records a replacement".into());
                     }
@@ -1067,6 +1110,13 @@ impl Authority {
                         .is_some_and(|known| known != *disk && Some(known) != message.disks[slot])
                     {
                         return Err("the disk has already changed".into());
+                    }
+                    if let Action::UseStandby(_, ticket, full) = message.action {
+                        self.registry
+                            .lock()
+                            .unwrap()
+                            .claim(&self.dir, *disk, ticket, message.node.other(), full)
+                            .map_err(|e| e.to_string())?;
                     }
                     self.set_disk(&mut state, message.node.other(), *disk)
                         .map_err(|e| format!("cannot store the replacement: {e}"))
@@ -1308,7 +1358,7 @@ impl Authority {
         self.evidence.lock().unwrap().proof.clone()
     }
 
-    fn message(&self, term: u64, action: Action) -> Message {
+    pub(crate) fn message(&self, term: u64, action: Action) -> Message {
         let state = self.state.lock().unwrap();
         Message {
             membership: state.membership.clone(),
@@ -1360,7 +1410,8 @@ impl Authority {
     /// The term for the next election, if this copy may start one now.
     pub fn next_term(&self) -> Option<u64> {
         let state = self.state.lock().unwrap();
-        let idle = !state.lead.as_ref().is_some_and(Lead::renewed)
+        let idle = !(state.reserved && state.roster.new)
+            && !state.lead.as_ref().is_some_and(Lead::renewed)
             && state.expires <= now()
             && state.fault.is_none();
         let next = state.seen.max(state.ballot.term).checked_add(1)?;
@@ -1905,6 +1956,19 @@ pub fn witness(dir: &Path, pair: &str) -> io::Result<()> {
                 let bytes = receive(&stream)?;
                 if bytes == crate::replace::PROBE {
                     return send(&stream, &encode(&authority.instance)?);
+                }
+                if bytes == crate::standby::MAGIC {
+                    let (pair, disks) = {
+                        let state = authority.state.lock().unwrap();
+                        (state.ballot.pair.clone(), state.roster.disks)
+                    };
+                    return crate::standby::registry(
+                        &stream,
+                        &authority.registry,
+                        &authority.dir,
+                        &pair,
+                        disks,
+                    );
                 }
                 let message = decode(&bytes)?;
                 send(&stream, &encode(&authority.answer(&message))?)

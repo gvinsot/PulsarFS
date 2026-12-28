@@ -73,6 +73,53 @@ filesystem UUIDs. Check hypervisors, physical storage and power domains
 separately. Different UUIDs cannot establish physical isolation on shared
 storage. Keep the disk mounted across reboots.
 
+## Prepare a standby
+
+Put each candidate in the inventory on **both** data hosts. Use the same
+alias, target directory, machine ID and filesystem UUID on both, with
+`source` pointing to each local node. Use the current witness in both
+inventories. Check that D is independent of **both** data hosts. The
+placement check compares D with the invoking host and the witness.
+
+On the elected primary with two synchronized copies, run the following
+commands. Each accepts the same optional `--config FILE` as `node replace`.
+
+```sh
+pulsarfs node prepare D --preload 16M
+pulsarfs node check D
+```
+
+Omit `--preload 16M` to register an empty standby. Repeat the same
+preparation on the same host to resume setup. It checks capacity,
+installs the matching binary and persistent user services, tests the
+private routes and registers one disk with the witness. Repeat with
+other aliases for more standbys. No standby votes, serves clients or
+acknowledges writes.
+
+Here D pulls confirmed changes in the background at up to 16 MiB/s.
+The preparing host forwards both peer paths. Losing that host stops
+refreshes. The last verified image remains usable. `node check` contacts
+the service, checks registration and reads back the sealed image, if any.
+Inspect `preparation` and `reason` for connectivity or refresh failures.
+For all candidates, run `pulsarfs standby status /srv/pfs/c/witness.sock prod`
+on the witness, substituting the witness socket and pair name. See
+[monitoring fields](ha-recovery.md#monitor-or-retire-a-standby).
+
+After a failure, follow the same replacement procedure above on the
+survivor. Use `node replace B D` on A or `node replace A D` on B.
+The survivor establishes its own route and checks D before revoking
+the failed disk. A matching image with retained history needs only the
+missing records. An empty or outdated standby reports `full rebuild
+required`. Reserve room for that rebuild in addition to the sealed
+image. A damaged or foreign image stops replacement. Preserve the
+entire target directory, including `node/member` after activation.
+
+To retire an unused standby, run `pulsarfs node remove D` on the
+preparing primary. This revokes registration and disables the services
+on D, the witness and the preparing host. Files remain on disk. If D
+is unreachable, [revoke it at the witness](ha-recovery.md#monitor-or-retire-a-standby)
+and repeat `node remove D` once reachable to finish disabling the units.
+
 ## Keep client paths stable
 
 With [one instance per machine](cluster.md), set `source` to the surviving

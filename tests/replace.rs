@@ -11,7 +11,7 @@ use tempfile::tempdir;
 struct Hosts(PathBuf);
 impl Drop for Hosts {
     fn drop(&mut self) {
-        for unit in ["node", "peer", "witness"] {
+        for unit in ["node", "peer", "witness", "preload"] {
             let pid = self.0.join(format!("{unit}.pid"));
             if let Ok(id) = fs::read_to_string(pid) {
                 let _ = Command::new("kill").arg(id.trim()).status();
@@ -51,11 +51,18 @@ fn hosts(c: &Cluster, survivor: &str) -> Hosts {
     script(
         "systemctl",
         r#"
-        [ "$2" = enable ] || exit 0
+        case "$2" in enable|disable) ;; *) exit 0;; esac
         unit=$4
         kind=${unit#pulsarfs-}
         kind=${kind%%-*}
         pid="$LAB/$kind.pid"
+        if [ "$2" = disable ]; then
+            if [ -f "$pid" ]; then
+                kill "$(cat "$pid")" 2>/dev/null || true
+                rm "$pid"
+            fi
+            exit 0
+        fi
         if [ -f "$pid" ] && kill -0 "$(cat "$pid")" 2>/dev/null; then exit 0; fi
         args=$(sed -n 's/^ExecStart=//p' "$HOME/.config/systemd/user/$unit")
         set -- $args
@@ -304,4 +311,82 @@ fn existing_instance_client_uses_its_witness_connection_after_both_original_host
             .unwrap();
         assert_eq!(result(&c, out), "new");
     }
+}
+
+fn manage(c: &Cluster, action: &str) -> Output {
+    let mut cmd = Command::new(BIN);
+    cmd.current_dir(c.root.path())
+        .args(["node", action, "D", "--config", "plan"])
+        .env("LAB", c.path(""))
+        .env("HOST", "S")
+        .env("HOME", c.path("home-S"))
+        .env("PATH", format!("{}:/usr/bin:/bin", c.path("bin").display()))
+        .stdin(Stdio::null());
+    if action == "prepare" {
+        cmd.args(["--preload", "8M"]);
+    }
+    cmd.output().unwrap()
+}
+
+#[test]
+fn removing_a_managed_reserve_revokes_it_and_stops_its_services() {
+    let c = Cluster::at(tempdir().unwrap());
+    let primary = c.writable();
+    let _hosts = hosts(&c, primary);
+    result(&c, manage(&c, "prepare"));
+    result(&c, manage(&c, "remove"));
+    result(&c, manage(&c, "remove"));
+    for kind in ["node", "preload", "witness"] {
+        assert!(!c.path(&format!("{kind}.pid")).exists());
+    }
+    let list = Command::new(BIN)
+        .current_dir(c.root.path())
+        .args(["standby", "status", "c/witness.sock", "lab"])
+        .output()
+        .unwrap();
+    assert!(result(&c, list).is_empty());
+    assert!(c.path("fresh/node/standby").is_file());
+    c.ok(primary, &["create", "still-writable"]);
+}
+
+#[test]
+fn managed_reserve_survives_loss_of_the_preparing_host() {
+    let mut c = Cluster::at(tempdir().unwrap());
+    let primary = c.writable();
+    let survivor = other(primary);
+    let _hosts = hosts(&c, primary);
+    c.ok(primary, &["create", "f"]);
+    c.ok(primary, &["append", "f", "before"]);
+    c.ok(primary, &["compact"]);
+    result(&c, manage(&c, "prepare"));
+    let disk = fs::read(c.path("fresh/disk")).unwrap();
+    result(&c, manage(&c, "prepare"));
+    assert_eq!(disk, fs::read(c.path("fresh/disk")).unwrap());
+    assert!(!c.path("fresh/node/api.sock").exists());
+    let deadline = std::time::Instant::now() + PATIENCE;
+    while !result(&c, manage(&c, "check")).contains("preparation=ready") {
+        assert!(std::time::Instant::now() < deadline, "{}", c.logs());
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    // Stop only the preload route, as if its originating machine failed.
+    let pid = fs::read_to_string(c.path("preload.pid")).unwrap();
+    Command::new("kill").arg(pid.trim()).status().unwrap();
+    fs::remove_file(c.path("preload.pid")).unwrap();
+    c.ok(primary, &["append", "f", "!"]);
+    c.proven_after_compaction();
+    c.stop(primary);
+    c.wait(survivor, "role=primary");
+    let mut cfg: serde_json::Value =
+        serde_json::from_slice(&fs::read(c.path("plan")).unwrap()).unwrap();
+    cfg["source"] = serde_json::json!(c.path(survivor));
+    fs::write(c.path("plan"), cfg.to_string()).unwrap();
+    let output = result(&c, replace(&c, primary).output().unwrap());
+    assert!(
+        output.contains("incremental catch-up") && output.contains("copies=2 synchronous"),
+        "{output}"
+    );
+    result(&c, replace(&c, primary).output().unwrap());
+    c.stop(survivor);
+    c.wait("fresh/node", "role=primary");
+    assert_eq!(c.ok("fresh/node", &["cat", "f"]), "before!");
 }

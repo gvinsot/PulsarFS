@@ -11,6 +11,7 @@ mod rebuild;
 mod replace;
 mod rpc;
 mod service;
+mod standby;
 
 #[cfg(test)]
 mod tests;

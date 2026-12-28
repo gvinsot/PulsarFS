@@ -149,6 +149,112 @@ and failed during that change. If the other copy has accepted changes since
 then, the histories differ. The primary then shows `divergent` and continues with
 one copy within the limits. See [Examine a different history](#examine-a-different-history).
 
+## Keep a standby for either copy
+
+A standby is an optional destination for [disk replacement](#replace-a-lost-disk).
+It has no vote, client endpoint or write acknowledgment. Its availability
+does not enter the calculation of `copies`, a mandate or degraded limits.
+Keep the witness independent. A standby can take either data slot, never
+the witness slot. Each additional candidate needs a different private disk.
+
+For managed SSH destinations use [node prepare](replace-host.md#prepare-a-standby).
+For an existing instance use [its private routes](cluster.md#prepare-a-reserve).
+The following procedure is for independently managed forwards.
+
+Use the same build everywhere. Follow the [upgrade precautions](storage.md#upgrade-an-existing-volume)
+before upgrading the voters. On the standby host, install the binary and
+set `dir` to a new directory on a dedicated Linux filesystem. Provide three
+[private forwards](two-hosts.md#test-on-two-computers) at stable paths.
+Set `a_peer` and `b_peer` to the two `peer.sock` forwards and `witness` to
+the current `witness.sock` forward. Paths are saved as absolute paths.
+Do not place these sockets inside the new directory.
+
+With both data nodes online, register a standby for pair `test` and start
+its background service. Save the printed disk identifier.
+
+```sh
+disk=$(pulsarfs standby prepare "$dir" test "$a_peer" "$b_peer" "$witness" 16M)
+pulsarfs standby check "$dir"
+pulsarfs standby status "$witness" test
+```
+
+Omit `16M` to keep an empty reserve. With a rate, the standby pulls
+confirmed data from the elected primary when both copies are synchronized.
+The rate bounds snapshot payload in bytes per second per candidate.
+Here it is 16 MiB/s. The initial transfer uses the last checkpoint and
+later records, or all records if there is no checkpoint. Subsequent
+refreshes use missing records when available. Each refresh builds and
+verifies a new local checkpoint before replacing the old one. Compaction
+during a transfer can force a retry. Allow disk space for both images,
+temporary records and changed blocks. Preparation checks write access,
+free space (at least 1 MiB), protocol and package version, pair, slot
+and disk identities. It does not allocate the future volume in advance.
+
+Repeat the same command to recover a lost reply or restart the service.
+The configuration is in `$dir/standby` and diagnostics in `$dir/service.log`.
+To supervise it across reboots, run `pulsarfs standby run "$dir"` in
+the foreground under your service manager. Stop the background instance
+first with `pulsarfs standby stop "$dir"`. Keep using the foreground
+command after assignment. It restarts the member with its existing ballot
+and files in `$dir/member`.
+
+### Monitor or retire a standby
+
+`standby check` contacts the local service, checks registration and disk
+space and reads back the sealed checkpoint if present. For monitoring,
+`standby status` queries the witness and prints one line per disk.
+
+| Field | Meaning |
+| --- | --- |
+| `state` | `online`, `offline` after five seconds without a report, `claimed` during replacement or `assigned-a` / `assigned-b` |
+| `preparation` | `empty`, `copying`, `behind`, `ready` or `error` with `reason` |
+| `verified_at`, `seq` | Unix seconds and sequence of the last verified image, zero before the first copy |
+| `lag` | Changes between this image and the most recent head observed by the standby |
+| `free_bytes`, `received_bytes` | Available storage and preload payload received since service start |
+
+Offline measurements are the last report. After a witness restart,
+measurements return with the next report. Move the entire witness
+directory including `standbys` when [moving a voter](#move-a-voter-to-another-host).
+Update the forwards to follow the current roles.
+
+To revoke a reserve, even if it is offline, run the following command.
+The standby exits on its next successful contact. Its files remain for
+inspection. A claimed disk follows the replacement procedure and cannot
+be removed as an unused standby.
+
+```sh
+pulsarfs standby remove "$witness" test "$disk"
+```
+
+### Replace a failed slot with the standby
+
+**Fence the failed host first.** On the survivor, redirect the failed
+slot's peer forward to `$dir/peer.sock` on the selected standby. Ensure
+the standby can still reach the survivor and the witness. Wait for the
+survivor to be primary. Set `primary_api` to its API socket. To replace A,
+use the same command as for a new disk (use `b` to replace B).
+
+```sh
+pulsarfs replace "$primary_api" a "$disk"
+pulsarfs status "$primary_api"
+```
+
+The standby verifies its registration, image checksum and sealed head.
+The survivor compares that head with its retained history. A foreign,
+damaged, divergent or newer image fails inspection. If the records since
+the image still exist, `incremental catch-up` sends just the suffix.
+An empty standby or an image older than the survivor's checkpoint gives
+`full rebuild required`. The rebuild uses a fresh member directory and
+keeps the previous image. This fallback applies only to a sealed reserve.
+An arbitrary offline backup still requires a provable prefix.
+
+The witness records the assignment before the new member starts.
+If interrupted, repeat `replace` with the same disk. Wait for
+`copies=2` and `role=replica` on the replacement before redirecting the
+failed slot's client forwards to its new `api.sock` and `submit.sock`.
+Only final verification, synchronization and admission give the disk
+a vote. Treat `$dir` as a live voter directory from then on.
+
 ## Replace a lost disk
 
 For a fresh host, [replace the lost node in one command](replace-host.md).

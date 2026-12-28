@@ -17,6 +17,7 @@ systemctl --user show-environment >/dev/null
 case "$action" in
     inspect|target)
         disk=none
+        kind=fresh
         credit=0
         if [ "$action" = inspect ] && [ "$#" -gt 0 ]; then
             [ "$(pulsarfs check-voter "$root/witness.sock")" = "$1" ] || fail "wrong witness"
@@ -25,19 +26,28 @@ case "$action" in
             if [ -e "$root" ]; then
                 [ "$(stat -c %u:%a "$root")" = "$(id -u):700" ] || fail "target must be private"
                 if [ -n "$(ls -A "$root")" ]; then
-                    [ -f "$root/owner" ] && [ "$(cat "$root/owner")" = "$1" ] ||
+                    [ -f "$root/owner" ] && [ ! -L "$root/owner" ] || fail "foreign contents on target $root"
+                    owner=$(cat "$root/owner")
+                    if [ "$owner" = "$2" ]; then
+                        kind=standby
+                    elif [ "$owner" != "$1" ]; then
                         fail "foreign contents on target $root"
+                    fi
                     if [ -f "$root/disk" ]; then
                         disk=$(cat "$root/disk")
-                        [ -f "$root/node/mandate" ] || fail "missing target ballot"
-                        credit=$(du -sB1 "$root/node" | awk '{print $1}')
+                        if [ "$kind" = standby ]; then
+                            [ -f "$root/node/standby" ] || fail "missing registration"
+                        else
+                            [ -f "$root/node/mandate" ] || fail "missing target ballot"
+                            credit=$(du -sB1 "$root/node" | awk '{print $1}')
+                        fi
                     fi
                 fi
             fi
             command -v sha256sum >/dev/null
             command -v flock >/dev/null
         fi
-        printf '%s %s %s %s %s ' "$machine" "$uuid" "$(uname -m)" "$disk" "$credit"
+        printf '%s %s %s %s %s %s ' "$machine" "$uuid" "$(uname -m)" "$disk" "$credit" "$kind"
         df -PB1 "$base" | awk 'END {print $4}'
         exit;;
 esac
@@ -70,7 +80,7 @@ UNIT
 }
 
 case "$action" in
-    prepare|resume)
+    prepare|resume|reserve)
         owner=$1 pair=$2 slot=$3 checksum=$4
         [ "$machine" = "$5" ] && [ "$uuid" = "$6" ] || fail "target changed"
         if [ ! -d "$root" ]; then mkdir "$root"; fi
@@ -87,7 +97,7 @@ case "$action" in
             [ ! -L "$entry" ] || fail "unexpected symlink"
             [ -e "$entry" ] || continue
             case "$entry" in
-                peer|witness) [ -S "$entry" ] || fail "foreign socket path $entry";;
+                peer|witness|a-peer.sock|b-peer.sock) [ -S "$entry" ] || fail "foreign socket path $entry";;
                 node) [ -d node ] && [ "$(stat -c %d node)" = "$(stat -c %d .)" ] ||
                     fail "unexpected target filesystem";;
                 owner|pulsarfs|binary.tmp|disk|disk.tmp)
@@ -97,7 +107,12 @@ case "$action" in
             esac
         done
         if [ "$action" = resume ]; then
-            [ "$(cat disk)" = "$7" ] && [ -f node/mandate ] || fail "target disk changed"
+            [ "$(cat disk)" = "$7" ] || fail "target disk changed"
+            if [ "$slot" = standby ]; then
+                [ -f node/standby ] || fail "missing registration"
+            else
+                [ -f node/mandate ] || fail "missing target ballot"
+            fi
             printf '%s  pulsarfs\n' "$checksum" | sha256sum -c - >&2
             cat disk
             exit
@@ -111,6 +126,14 @@ case "$action" in
             rm binary.tmp
         else
             mv binary.tmp pulsarfs
+        fi
+        if [ "$action" = reserve ]; then
+            ./pulsarfs standby init node "$pair" "$7" >disk.tmp
+            if [ -e disk ]; then cmp -s disk.tmp disk || fail "standby disk changed"; fi
+            mv disk.tmp disk
+            sync disk pulsarfs .
+            cat disk
+            exit
         fi
         if [ ! -e disk ]; then
             ./pulsarfs prepare node "$pair" "$slot" >disk.tmp
@@ -129,10 +152,39 @@ case "$action" in
                 fail "foreign forward path $path"
         done
         ssh="ssh -NT -oBatchMode=yes -oStrictHostKeyChecking=yes -oExitOnForwardFailure=yes -oStreamLocalBindUnlink=yes -oServerAliveInterval=3 -oServerAliveCountMax=2"
+        if [ "$kind" = preload ]; then
+            # This route is disposable. During replacement the survivor
+            # provides a separate, independently verified peer connection.
+            unit "preload-$disk" "$ssh -R $remote/$5-peer.sock:$root/peer.sock -R $remote/$6-peer.sock:$root/.ha/peer $dest"
+            exit
+        fi
         if [ "$kind" = peer ]; then
             ssh="$ssh -L $dir/peer:$remote/node/peer.sock"
         fi
         unit "$kind-$disk" "$ssh -L $dir/api:$remote/node/api.sock -R $remote/$kind:$root/$kind.sock $dest";;
+    register)
+        cd "$root"
+        [ "$(cat disk)" = "$1" ] || fail "standby disk changed"
+        tries=20
+        until [ -S a-peer.sock ] && [ -S b-peer.sock ] && [ -S witness ]; do
+            tries=$((tries - 1))
+            [ "$tries" -gt 0 ] || fail "missing standby route"
+            sleep 1
+        done
+        [ "$(./pulsarfs standby register node)" = "$1" ] || fail "registration failed"
+        unit "node-$1" "$root/pulsarfs standby run $root/node"
+        tries=20
+        until ./pulsarfs standby check node; do
+            tries=$((tries - 1))
+            [ "$tries" -gt 0 ] || fail "standby unavailable"
+            sleep 1
+        done;;
+    check)
+        cd "$root"
+        [ "$(cat disk)" = "$1" ] || fail "standby disk changed"
+        ./pulsarfs standby check node;;
+    retire)
+        systemctl --user disable --now "pulsarfs-$1-$2.service" >&2;;
     start)
         disk=$1 pair=$2 slot=$3 source=$4 witness=$5
         cd "$root"
@@ -148,7 +200,12 @@ case "$action" in
                 sleep 1
             done
         done
-        unit "node-$disk" "$root/pulsarfs node $root/node $pair $slot $root/peer $root/witness";;
+        if [ "$slot" = standby ]; then
+            unit "node-$disk" "$root/pulsarfs standby run $root/node"
+            if [ ! -e node/assigned ]; then ./pulsarfs standby check node >&2; fi
+        else
+            unit "node-$disk" "$root/pulsarfs node $root/node $pair $slot $root/peer $root/witness"
+        fi;;
     publish)
         disk=$1 slot=$2
         cd "$root/.ha"

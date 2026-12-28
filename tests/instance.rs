@@ -456,3 +456,37 @@ fn ha_clients_use_the_local_routes() {
         }
     }
 }
+
+#[test]
+fn an_independent_reserve_follows_the_current_roles_and_replaces_a_disk() {
+    let list = format!("{THREE}h4 roles=data\nh5\n");
+    let mut s = Swarm::ready(&list, &["h1", "h2", "h3", "h4", "h5"]);
+    assert!(!s.run(&["standby", "prepare", "h1"]).status.success());
+    assert!(!s.run(&["standby", "prepare", "h5"]).status.success());
+    s.ok(&["create", "h3/submit.sock", "file"]);
+    s.ok(&["append", "h3/submit.sock", "file", "hello"]);
+    let disk = s.ok(&["standby", "prepare", "h4", "8M"]);
+    s.wait("h3", "preparation=ready");
+    assert!(s.line("h3", "h4").contains("standby=online"));
+    let line = s.line("h3", "h1");
+    let id = lab::field(&line, "id");
+    s.ok(&["standby", "stop", "h4/standby"]);
+    s.wait("h3", "standby=offline");
+    s.ok(&["append", "h3/submit.sock", "file", "!"]);
+    s.stop("h4");
+    s.stop("h1");
+    s.wait("h3", " primary=h2 ");
+    fs::rename(s.path("h1"), s.path("fenced")).unwrap();
+    s.ok(&["enroll", "h1", "lab", "h1", id]);
+    fs::rename(s.path("h4/standby"), s.path("h1/data")).unwrap();
+    s.start("h1");
+    s.until("standby inspection", || {
+        s.path("h1/data/peer.sock").exists()
+            && s.run(&["replace", "h2/b.sock", "a", disk.trim()])
+                .status
+                .success()
+    });
+    s.wait("h3", " state=ready ");
+    assert_eq!(s.ok(&["cat", "h1/submit.sock", "file"]), "hello!");
+    assert_eq!(lab::field(&s.line("h3", "h1"), "disk"), disk.trim());
+}

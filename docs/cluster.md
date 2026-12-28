@@ -11,7 +11,8 @@ The instances choose the first three machines together and store the result. Aft
 [the usual votes](high-availability.md) decide which copy is the primary. Docker managers,
 their number and their leader have no influence on the roles.
 
-This version assigns the roles once. It does not move a role to a reserve yet.
+The initial charter stays in place. An operator can [prepare a reserve](#prepare-a-reserve)
+and authorize its disk for either copy after a loss.
 
 ## List the machines
 
@@ -64,7 +65,7 @@ when another copy becomes primary.
 | `cluster.sock` | Status of the cluster, and the only socket that other machines need |
 | `a.sock`, `b.sock` | API of copy A and copy B, on whichever machine they are |
 | `submit.sock` | File commands such as `create` and `append`, sent to the primary if it is known |
-| `peer.sock`, `witness.sock` | Internal |
+| `peer.sock`, `a-peer.sock`, `b-peer.sock`, `witness.sock` | Internal |
 
 To mount the files on any machine, or to start the Docker driver, use the two API sockets:
 
@@ -147,6 +148,36 @@ during this step gets no vote from the hosts that know its former identity.
 
 A host starts a role only if its name and identity match. If somebody moves a directory so that two
 roles are on one machine, only the first role in the order A, B, witness runs.
+
+## Prepare a reserve
+
+On a running instance with `role=reserve data=yes` in a different
+failure domain and on a different machine from all three active roles,
+use its existing routes while all three are online. Save the disk ID.
+
+```sh
+disk=$(pulsarfs standby prepare /srv/pulsarfs 16M)
+pulsarfs standby check /srv/pulsarfs/standby
+pulsarfs cluster /srv/pulsarfs/cluster.sock
+```
+
+Omit the rate for an empty standby. The service runs separately from
+the instance. Repeat preparation after restart or supervise
+[`standby run`](ha-recovery.md#keep-a-standby-for-either-copy).
+The reserve's line shows `standby=online` or `standby=offline`.
+When online, `standby_disk`, `standby_seq`, `standby_reason` and the
+[preparation fields](ha-recovery.md#monitor-or-retire-a-standby) describe
+the extra disk. Its state has no effect on cluster readiness.
+
+For manual replacement below, first fence the lost host. Stop the
+standby with `pulsarfs standby stop /srv/pulsarfs/standby` and stop
+its instance. Keep the reserve's original directory. Enroll the failed
+slot in a fresh directory on this machine on the same filesystem.
+In place of `pulsarfs prepare`, rename only the stopped `standby`
+subdirectory to `data` inside the new instance directory. Use the saved
+disk ID for `new_disk`. Update the private routes and host list paths
+for this instance. Its supervisor starts the reserve and waits for
+authorization. Never transfer an instance identity or an active ballot.
 
 ## Replace a lost machine
 

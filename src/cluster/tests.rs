@@ -24,6 +24,7 @@ fn report(name: &str, hosts: &[Host]) -> Report {
         running: None,
         status: None,
         copy: false,
+        standby: None,
         problem: String::new(),
     }
 }
