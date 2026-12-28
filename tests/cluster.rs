@@ -109,6 +109,104 @@ fn logs(root: &Path, name: &str) -> Vec<Vec<u8>> {
 }
 
 #[test]
+fn docker_client_attaches_only_an_existing_remote_volume_and_closes_the_tunnel() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::os::unix::net::UnixListener;
+
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let _b = replica(root);
+    let _a = primary(root);
+    ok(root, &["mkdir", "/.pulsarfs-docker"]);
+    ok(root, &["volume", "/.pulsarfs-docker/notes"]);
+    ok(root, &["create", "/.pulsarfs-docker/notes/check"]);
+    ok(
+        root,
+        &["write", "/.pulsarfs-docker/notes/check", "0", "shared"],
+    );
+
+    // Replace the SSH forward with a symlink to the real primary. Simulate
+    // the privileged driver publishing its socket after reading through it.
+    fs::create_dir(root.join("release")).unwrap();
+    symlink(BIN, root.join("release/pulsarfs")).unwrap();
+    let driver = root.join("driver");
+    fs::write(
+        &driver,
+        r#"#!/bin/sh
+set -eu
+test "$1" = docker
+test "$("$HOME/release/pulsarfs" cat "$2" /.pulsarfs-docker/notes/check)" = shared
+mv "$HOME/ready" "$4"
+attempts=0
+while [ ! -f "$HOME/attached" ]; do
+    attempts=$((attempts + 1))
+    test "$attempts" -lt 100
+    sleep 0.05
+done
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(driver, fs::Permissions::from_mode(0o700)).unwrap();
+    let run_client = |volume: &str, result: &str| {
+        let _socket = UnixListener::bind(root.join("ready")).unwrap();
+        let out = Command::new("sh")
+            .arg("-c")
+            .arg(
+                r#"
+cargo() { test "$*" = "build --locked --release"; }
+ssh() {
+    case "$1" in
+        -T) echo "$HOME/a/api.sock" ;;
+        -S) case "$4" in
+            forward) ln -s "${6#*:}" "${6%%:*}" ;;
+            exit) echo "$2" > "$HOME/closed" ;;
+        esac ;;
+    esac
+}
+docker() {
+    test "$*" = "volume create --driver pulsarfs notes"
+    touch "$HOME/attached"
+    return "$RESULT"
+}
+sudo() {
+    case "$1" in
+        test|mkdir) return 0 ;;
+        docker) echo "linux []" ;;
+        sh) (
+            test "$5" = /srv/pulsarfs-client
+            set -- "$HOME/driver" "$4" "$HOME/mount" "$HOME/plugin" "$7"
+            . scripts/docker-attach.sh
+        ) ;;
+        *) return 1 ;;
+    esac
+}
+. scripts/docker-local.sh
+"#,
+            )
+            .args(["sh", "--connect", "alice@machine-a", volume])
+            .env("HOME", root)
+            .env("CARGO_TARGET_DIR", root)
+            .env("RESULT", result)
+            .output()
+            .unwrap();
+        let closed = fs::read_to_string(root.join("closed")).unwrap();
+        assert!(!Path::new(closed.trim()).parent().unwrap().exists());
+        assert!(!root.join(".pulsarfs-local").exists());
+        for name in ["ready", "plugin", "closed", "attached"] {
+            let _ = fs::remove_file(root.join(name));
+        }
+        out
+    };
+    let missing = run_client("missing", "0");
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("Cannot reach volume"));
+    let refused = run_client("notes", "42");
+    assert_eq!(refused.status.code(), Some(42), "{refused:?}");
+    let connected = run_client("notes", "0");
+    assert!(connected.status.success(), "{connected:?}");
+    assert_eq!(connected.stdout, b"PulsarFS ready: notes\n");
+}
+
+#[test]
 fn exclusive_create_has_one_winner_and_concurrent_appends_are_preserved() {
     let tmp = tempdir().unwrap();
     let root = tmp.path();

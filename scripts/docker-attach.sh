@@ -1,0 +1,34 @@
+#!/bin/sh
+# Privileged part of docker-local.sh --connect. Keep the driver and its
+# supervisor under the same account so a failed attachment stops the driver.
+set -eu
+bin=$1
+api=$2
+mount=$3
+plugin=$4
+volume=$5
+
+mkdir -p "$mount"
+"$bin" docker "$api" "$mount" "$plugin" &
+driver=$!
+stop_driver() {
+    kill "$driver" 2>/dev/null || true
+    wait "$driver" 2>/dev/null || true
+}
+trap stop_driver EXIT
+trap 'exit 1' HUP INT TERM
+
+attempts=0
+until [ -S "$plugin" ]; do
+    if ! kill -0 "$driver" 2>/dev/null || [ "$attempts" -ge 300 ]; then
+        echo "PulsarFS driver did not start" >&2
+        exit 1
+    fi
+    attempts=$((attempts + 1))
+    sleep 0.1
+done
+
+# The socket is published only once the shared tree is mounted.
+docker volume create --driver pulsarfs "$volume" >/dev/null
+echo "PulsarFS ready: $volume"
+wait "$driver"

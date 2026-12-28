@@ -2,6 +2,10 @@
 
 [Documentation](README.md) / [Project](../README.md)
 
+To keep both copies on A and use an existing Docker volume on B, follow
+[the Docker client instructions](docker-local.md#partager-le-volume-avec-une-seconde-machine) (in French).
+The procedure below stores one copy on each computer.
+
 Follow the [build and FUSE prerequisites](getting-started.md) on Linux.
 Put the same `pulsarfs` executable on the PATH of both computers. This example
 uses [fixed roles](replication.md). For elections, see [Automatic promotion](high-availability.md#automatic-promotion).

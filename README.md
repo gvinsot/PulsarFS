@@ -33,7 +33,7 @@ To keep the services running and try two mounts, follow the
 
 | Goal | Start here |
 | --- | --- |
-| Try one Docker volume on Linux | [Créer un volume Docker en deux étapes (français)](docs/docker-local.md) |
+| Use a Docker volume on one or two Linux hosts | [Créer un volume Docker](docs/docker-local.md) et [le partager avec une seconde machine](docs/docker-local.md#partager-le-volume-avec-une-seconde-machine) (français) |
 | Share a tree over SSH with fixed roles | [Two computers](docs/two-hosts.md) and [outage behavior](docs/replication.md) |
 | Let either copy take over | [Automatic promotion with a witness](docs/high-availability.md) |
 | Serve many machines and assign the roles automatically | [One instance per machine](docs/cluster.md) |

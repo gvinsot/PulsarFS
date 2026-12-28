@@ -4,7 +4,9 @@
 
 Sur une seule machine Linux, deux commandes suffisent depuis le dossier
 du projet. Si le pilote `pulsarfs` fonctionne déjà, passez directement
-à l’étape 2. Pour plusieurs machines, suivez le [guide Swarm](deployment.md).
+à l’étape 2. Pour accéder au même volume depuis une autre machine,
+suivez [la procédure sur B](#partager-le-volume-avec-une-seconde-machine).
+Pour installer un cluster avec systemd, consultez le [guide Swarm](deployment.md).
 
 > **Utilisez des données de test.** PulsarFS est expérimental. Les deux
 > copies locales ne protègent pas contre la panne de la machine.
@@ -53,10 +55,55 @@ sudo docker run --rm --mount "$volume" busybox:1.37 sh -c 'echo "PulsarFS OK" >>
 sudo docker run --rm --mount "$volume" busybox:1.37 tail -n 1 /data/check
 ```
 
+## Partager le volume avec une seconde machine
+
+**Sur A**, laissez le script de l’étape 1 actif avec le volume créé à
+l’étape 2. Pour vérifier le partage, exécutez le [test d’écriture](#vérifier-que-les-fichiers-restent)
+ci-dessus sur A.
+
+**Sur B**, utilisez la même version du projet et les mêmes prérequis que
+sur A. Le client OpenSSH de B doit pouvoir se connecter au compte qui a
+lancé PulsarFS sur A. Le serveur SSH sur A doit autoriser le transfert de
+sockets Unix. Réservez cet accès à une machine de confiance, car le pilote
+peut accéder à tous les volumes de la machine A.
+
+Dans le dossier du projet sur B, remplacez `alice@machine-a` par votre
+destination SSH et `pfs-demo` par le nom du volume existant.
+
+```sh
+sh scripts/docker-local.sh --connect alice@machine-a pfs-demo
+```
+
+Le script ouvre le tunnel SSH, vérifie le nom du volume sur A et démarre
+le pilote sur B. Il rattache le volume à Docker et affiche
+`PulsarFS ready: pfs-demo`. **Gardez ce terminal ouvert.** Utilisez toujours
+`--connect` sur B. Sans cette option, le script démarre un stockage indépendant.
+
+Dans un autre terminal sur B, relisez le fichier écrit sur A.
+
+```sh
+sudo docker run --rm \
+  --mount type=volume,source=pfs-demo,target=/data,volume-driver=pulsarfs,volume-nocopy,readonly \
+  busybox:1.37 tail -n 1 /data/check
+```
+
+Vous devez voir **PulsarFS OK**. Vos applications peuvent lire et écrire
+dans ce même volume sur les deux machines. Les deux copies restent sur A.
+Si A ou la connexion SSH s’arrête, B perd l’accès aux fichiers.
+Pour répartir les copies dès la création, consultez le
+[guide de réplication sur deux machines](two-hosts.md).
+
+Si le script affiche `Cannot reach volume`, vérifiez le compte SSH, le nom
+du volume et le terminal sur A. Si un pilote PulsarFS est déjà actif sur B,
+arrêtez ses conteneurs puis ce pilote avant de changer de stockage.
+
 ## Arrêter et reprendre
 
 Arrêtez les conteneurs qui utilisent le volume, puis appuyez sur **Ctrl+C**
-dans le premier terminal. Le script conserve les données dans
-`~/.pulsarfs-local` et le pilote garde son état dans `/srv/pulsarfs-local.state`.
-Gardez ces dossiers sur la machine. Après un redémarrage, relancez uniquement
-l’étape 1 avec le même compte avant de démarrer vos conteneurs.
+dans le terminal du script sur B, puis sur A. Sur B, le script ferme aussi
+le tunnel SSH. Conservez `~/.pulsarfs-local` et `/srv/pulsarfs-local.state`
+sur A et `/srv/pulsarfs-client.state` sur B.
+
+Pour reprendre, relancez l’étape 1 avec le même compte sur A, puis la
+commande `--connect` sur B avant de redémarrer vos conteneurs. Après une
+coupure SSH, arrêtez et relancez seulement le script de B si A fonctionne encore.
