@@ -30,6 +30,9 @@ Docker leadership, manager availability or scheduling as a grant or fence.
 A running pair can keep writing during a Docker election. A healthy Docker
 quorum cannot authorize a write to an isolated copy.
 
+To start these services automatically on three machines of a larger cluster and reach
+them from all others, use [one instance per machine](cluster.md).
+
 ## Start a local pair and witness
 
 In a fresh shell, [build the executable and set PATH](getting-started.md#build-the-binary).

@@ -1,3 +1,4 @@
+mod cluster;
 mod docker;
 mod fs;
 mod journal;

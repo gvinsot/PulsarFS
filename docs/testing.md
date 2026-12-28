@@ -51,6 +51,7 @@ checkout of the default branch before retrying. Keep existing tags immutable.
 | Fixed-role processes and CLI | `cargo test --locked --test cluster` |
 | Elections, partitions and degraded writes | `cargo test --locked --test failover` |
 | Replacement of a disk, transfers and diagnosis | `cargo test --locked --test rebuild` |
+| Instances, assignment of roles and routes | `cargo test --locked --test instance` |
 | Journal checkpoints | `cargo test --locked --bin pulsarfs tests::checkpoint::` |
 | FUSE clients during promotion | `cargo test --locked --bin pulsarfs tests::mount::ha::` |
 | Docker driver without a daemon | `cargo test --locked --bin pulsarfs docker::tests::` |

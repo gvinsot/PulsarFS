@@ -11,7 +11,7 @@ directory for each named volume. The driver reports `global` scope.
 A task that moves to another node can read the same files there.
 
 For elected roles, [start the driver with both API sockets](high-availability.md#follow-the-primary-from-a-mount-or-docker)
-on each eligible node. The driver follows promotions without remounting.
+on each eligible node, or [the routes of the local instance](cluster.md#start-an-instance). The driver follows promotions without remounting.
 It can attach an existing named volume during a read-only outage. A missing
 namespace or volume then requires a write and is refused. The same applies to
 a driver that started during the outage and could not

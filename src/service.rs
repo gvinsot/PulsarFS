@@ -30,6 +30,9 @@ const HELP: &str = "pulsarfs replica DIR PAIR
 pulsarfs primary DIR PAIR REPLICA_SOCKET
 pulsarfs node DIR PAIR (a|b) PEER_SOCKET WITNESS_SOCKET  (votes decide which copy is primary)
 pulsarfs witness DIR PAIR  (third vote, stores no files)
+pulsarfs instance DIR CLUSTER HOST HOST_LIST ROUTES_DIR  (one per machine: takes a role if assigned)
+pulsarfs enroll DIR CLUSTER HOST [LOST_ID]  (optional: create the directory of an instance, prints ID)
+pulsarfs cluster CLUSTER_SOCKET  (roles, eligibility and state of all machines)
 pulsarfs reconfigure DIR PAIR GENERATION HOST_A HOST_B HOST_C  (offline, all three voters stopped)
 pulsarfs prepare DIR PAIR (a|b) [CHECKPOINT_FILE]  (new directory for a lost copy, prints DISK)
 pulsarfs replace API_SOCKET (a|b) DISK  (on the primary: rebuild this copy on the new disk)
@@ -1057,6 +1060,36 @@ pub fn run(args: Vec<OsString>) -> io::Result<()> {
                 text(generation)?.parse().map_err(invalid)?,
                 [text(a)?.into(), text(b)?.into(), text(c)?.into()],
             );
+        }
+        ("instance", [cluster, host, list, routes]) => {
+            return crate::cluster::serve(
+                socket,
+                text(cluster)?,
+                text(host)?,
+                Path::new(list),
+                Path::new(routes),
+            );
+        }
+        ("enroll", [cluster, host] | [cluster, host, _]) => {
+            let lost = rest
+                .get(2)
+                .map(|id| u128::from_str_radix(text(id)?, 16).map_err(invalid));
+            let id =
+                crate::cluster::enroll(socket, text(cluster)?, text(host)?, lost.transpose()?)?;
+            return writeln!(io::stdout(), "{id:032x}");
+        }
+        ("cluster", []) => {
+            return write!(io::stdout(), "{}", crate::cluster::view(socket)?);
+        }
+        // Internal: an instance starts the service of its role. Never let it
+        // outlive the instance, which decides whether it may run.
+        ("role", [_, ..]) => {
+            rustix::process::set_parent_process_death_signal(Some(rustix::process::Signal::TERM))?;
+            let parent: u32 = text(socket.as_os_str())?.parse().map_err(invalid)?;
+            if std::os::unix::process::parent_id() != parent {
+                return Err(invalid("the instance has stopped"));
+            }
+            return run(rest.to_vec());
         }
         ("prepare", [pair, name] | [pair, name, _]) => {
             let source = rest.get(2).map(Path::new);

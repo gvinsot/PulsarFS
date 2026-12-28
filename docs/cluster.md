@@ -1,0 +1,175 @@
+# One instance per machine
+
+[Documentation](README.md) / [Project](../README.md)
+
+`pulsarfs instance` runs on every machine of a cluster, for example on each
+manager and worker of a Swarm. Three machines get a role: two store the files and one
+is the witness. The other machines forward the requests of their
+clients. Some of them can be in reserve.
+
+The instances choose the first three machines together and store the result. After that,
+[the usual votes](high-availability.md) decide which copy is the primary. Docker managers,
+their number and their leader have no influence on the roles.
+
+This version assigns the roles once. It does not move a role to a reserve yet.
+
+## List the machines
+
+Use the same list on all machines. Each line has a unique host name and options.
+
+```text
+# hosts
+m1  roles=data,witness  domain=rack-1  dir=/srv/pulsarfs  free=20G
+m2  roles=data,witness  domain=rack-2  dir=/srv/pulsarfs  free=20G
+m3  roles=witness       domain=rack-3
+w1  roles=data          domain=rack-4  dir=/srv/pulsarfs  free=20G
+w2
+```
+
+| Option | Meaning |
+| --- | --- |
+| `roles` | What the machine may do: `data`, `witness` or both. Without it, the machine only serves clients. |
+| `domain` | Machines with the same value can fail together, for example because of a shared switch. By default, each machine has its own domain. |
+| `dir` | The only directory that may hold a role on this machine. Use the path that the instance sees. |
+| `free` | Free space necessary before the machine can get a copy. |
+| `id` | The authorized identity of the machine. By default, the others keep the first one that they see. |
+
+The three roles go to different machines and different domains. The first hosts in the
+list have priority. For the witness, a host that may not store data has priority.
+Two instances on the same running kernel count as one machine, also in containers.
+
+**Before the first start, give all machines the same list.** A majority of the hosts with
+`roles` must agree on the first roles. After that, you can add hosts at any time. The instances
+read the file again when it changes, so replace it with an atomic rename. Removing a
+host that has a role does not stop it, but `pulsarfs cluster` shows a warning.
+
+## Start an instance
+
+```text
+pulsarfs instance DIR CLUSTER HOST HOST_LIST ROUTES_DIR
+```
+
+`DIR` is private and permanent. It holds the identity of the machine and, if it has
+a role, its copy or its votes. **Never copy it to another machine and never delete it to
+solve a problem.** `ROUTES_DIR` contains one socket for each other machine:
+`m2.sock` leads to `cluster.sock` in the `DIR` of `m2`. Use authenticated
+SSH forwards, [as between two computers](two-hosts.md#test-on-two-computers).
+Each machine needs a route to all the others. These sockets give full control over the files.
+
+Each instance creates these sockets in `DIR`. Their paths stay valid
+when another copy becomes primary.
+
+| Socket | Use |
+| --- | --- |
+| `cluster.sock` | Status of the cluster, and the only socket that other machines need |
+| `a.sock`, `b.sock` | API of copy A and copy B, on whichever machine they are |
+| `submit.sock` | File commands such as `create` and `append`, sent to the primary if it is known |
+| `peer.sock`, `witness.sock` | Internal |
+
+To mount the files on any machine, or to start the Docker driver, use the two API sockets:
+
+```sh
+pulsarfs mount --ha prod /srv/pulsarfs/a.sock /srv/pulsarfs/b.sock /mnt/files
+```
+
+## Try it on one machine
+
+[Build the executable and set PATH](getting-started.md#build-the-binary). `PULSARFS_MACHINE`
+simulates different machines. Never set it on real ones.
+
+```sh
+lab=$(mktemp -d)
+mkdir "$lab/routes"
+printf '%s\n' 'm1 roles=data,witness' 'm2 roles=data,witness' \
+    'm3 roles=data,witness' 'w1' > "$lab/hosts"
+for host in m1 m2 m3 w1; do
+    ln -s "$lab/$host/cluster.sock" "$lab/routes/$host.sock"
+    PULSARFS_MACHINE=$host pulsarfs instance "$lab/$host" test "$host" \
+        "$lab/hosts" "$lab/routes" &
+done
+until pulsarfs cluster "$lab/w1/cluster.sock" | grep "state=ready"; do sleep 1; done
+pulsarfs cluster "$lab/w1/cluster.sock"
+pulsarfs create "$lab/w1/submit.sock" notes
+pulsarfs append "$lab/m1/submit.sock" notes first
+pulsarfs append "$lab/m2/submit.sock" notes second
+pulsarfs cat "$lab/w1/submit.sock" notes
+```
+
+The last command prints `firstsecond`. To stop the lab, run `kill` with the process
+IDs from `jobs -p`. The service of a role stops together with its instance.
+
+## Monitor the cluster
+
+`pulsarfs cluster SOCKET` works on every machine, also without a primary. It prints one line
+for the cluster and one for each host, with `key=value` fields. Texts are in quotes.
+Each instance shows what it can reach itself, so query more than one.
+
+```text
+cluster=test state=ready generation=1 term=4294967297 primary=m1 copies=2 a=m1 b=m2 witness=m3 reason=""
+host=m1 online=true role=a service=primary copy=current seq=3 domain=m1 data=yes witness=yes free=…
+host=w1 online=true role=client service=- copy=none seq=- domain=w1 data=no witness=no free=…
+```
+
+| `state` | Meaning |
+| --- | --- |
+| `waiting` | No roles yet. `reason` lists each storage host with the cause. |
+| `ready` | Both copies store each change, and all three roles run. |
+| `degraded` | Changes are possible, but a role is missing. With `copies=1`, they are [on one disk only](ha-recovery.md#continue-with-one-copy). |
+| `read-only` | Confirmed files are readable. Changes wait for the other copy. |
+| `unavailable` | This machine reaches no primary that serves files. |
+
+| Field of a host | Values |
+| --- | --- |
+| `role` | `a`, `b`, `witness`, `reserve` (authorized, but without a role), `client` or `unlisted` |
+| `service` | What runs now: `primary`, `replica`, `candidate`, `witness`, `starting` or `-` |
+| `copy` | `current`, `behind`, `new`, `rebuilding`, `damaged`, `unused` (without a role), `none` or `unknown` |
+| `data`, `witness` | `yes`, `no` (not authorized) or `blocked` (authorized, but see `reason`) |
+| `free`, `dir`, `disk` | Free bytes, directory, and [identifier of the disk](ha-recovery.md#replace-a-lost-disk) that holds the copy |
+| `id`, `machine`, `domain` | Identity of the directory, running kernel and failure domain |
+
+Administrative commands such as `pulsarfs degraded` need the primary: use `a.sock` if
+`primary` is the host after `a=`, or `b.sock`.
+
+## How the first roles are chosen
+
+1. Each instance creates a random identity and asks the others for theirs.
+2. Three suitable hosts must be online. The instances wait up to a few seconds for the
+   other hosts of the list. If three hosts are missing, nothing is created.
+3. One host proposes the roles. Each storage host stores its vote on disk before it answers.
+   The choice needs the three future holders and a majority of all storage hosts.
+4. Each holder creates its directory with the identities of all three. A
+   voter refuses messages from any other group.
+
+Two majorities always share a host. So the choice is unique if instances start
+at the same time, restart or lose their connection. If a proposed host stops during step 3, start
+it again: the others cannot know whether the choice was already complete. An instance whose directory was deleted
+during this step gets no vote from the hosts that know its former identity.
+
+A host starts a role only if its name and identity match. If somebody moves a directory so that two
+roles are on one machine, only the first role in the order A, B, witness runs.
+
+## Replace a lost machine
+
+The machine keeps its name and its role. This applies to a machine with a copy. The other copy and
+the witness must be online. The example replaces copy `a` on `m1`.
+
+1. Make sure that the old machine or disk can never start again. Read the lost identity from
+   `reason` in the line of `m1`, or from an earlier `id`.
+2. Create the directory with this identity, then an empty copy. The last command prints the new disk:
+
+   ```sh
+   pulsarfs enroll /srv/pulsarfs prod m1 "$lost_id"
+   pulsarfs prepare /srv/pulsarfs/data prod a
+   ```
+
+3. Start the instance. Authorize the disk on the primary, here copy `b`:
+
+   ```sh
+   pulsarfs replace /srv/pulsarfs/b.sock a "$new_disk"
+   ```
+
+4. Wait for `state=ready`.
+
+If only the directory `data` is lost, skip `enroll`. Never replace the directory `witness` with an
+empty one: it could help to elect an outdated copy. Both copies continue without the
+witness in strict mode. This version cannot give the role of a lost witness to another machine.

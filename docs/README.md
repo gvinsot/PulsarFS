@@ -14,6 +14,7 @@ a different host or directory.
 | One Linux machine | [Build, try the CLI, mount twice and stop](getting-started.md) |
 | Two machines, fixed primary | [Forward private sockets over SSH](two-hosts.md) |
 | Two copies and a witness | [Elect a primary and configure HA clients](high-availability.md) |
+| Any number of machines | [Run one instance per machine and assign the roles](cluster.md) |
 | Test Swarm | [Install the driver and run the example stack](docker-swarm.md) |
 
 ## Use the file system
@@ -30,6 +31,7 @@ a different host or directory.
 
 | Situation | Where to look |
 | --- | --- |
+| The cluster has no roles, or a machine is missing | [Read the cluster state](cluster.md#monitor-the-cluster) |
 | A write failed or its reply was lost | [Fixed roles](replication.md#if-the-computers-cannot-communicate) or [HA clients](high-availability.md#follow-the-primary-from-a-mount-or-docker) |
 | A voter stopped or the primary is read-only | [Interpret status](high-availability.md#what-each-copy-can-do) and [recover an elected pair](ha-recovery.md#after-a-failure) |
 | The disk of a copy is lost or damaged | [Rebuild it from the other copy](ha-recovery.md#replace-a-lost-disk) |

@@ -368,15 +368,7 @@ pub fn random() -> io::Result<u128> {
     Ok(u128::from_ne_bytes(id))
 }
 
-/// Offline change of placement. The operator fences all previous hosts and
-/// moves the original directories. No empty directory can join this way.
-/// Each generation owns a disjoint range of terms, including for HA clients.
-pub fn reconfigure(dir: &Path, pair: &str, generation: u32, hosts: [String; 3]) -> io::Result<()> {
-    let lock = lock_directory(dir)?;
-    let (mut vote, old, roster) = ballot(dir)?.ok_or_else(|| invalid("no existing mandate"))?;
-    if vote.pair != pair || vote.member.is_some() != dir.join("format").try_exists()? {
-        return Err(invalid("wrong storage pair or voter directory"));
-    }
+fn check_hosts(hosts: &[String; 3]) -> io::Result<()> {
     for (i, host) in hosts.iter().enumerate() {
         if host.is_empty()
             || host.len() > 255
@@ -388,6 +380,66 @@ pub fn reconfigure(dir: &Path, pair: &str, generation: u32, hosts: [String; 3]) 
             return Err(invalid("expected three distinct host identifiers"));
         }
     }
+    Ok(())
+}
+
+/// Create the empty directory of a voter that belongs to this placement from
+/// the start. After an interruption, the same call completes the directory.
+pub fn install(
+    dir: &Path,
+    pair: &str,
+    member: Option<Id>,
+    generation: u32,
+    hosts: [String; 3],
+) -> io::Result<()> {
+    check_hosts(&hosts)?;
+    let _lock = if member.is_some() {
+        // This also creates the directory and its journal header.
+        drop(Volume::open_member(dir, pair)?);
+        if !dir.join(MANDATE).try_exists()? && !is_blank(dir)? {
+            return Err(invalid("this directory already contains files"));
+        }
+        lock_directory(dir)?
+    } else {
+        match fs::DirBuilder::new().mode(0o700).create(dir) {
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (),
+            result => result?,
+        }
+        lock_directory(dir)?
+    };
+    let members = Some(Membership { generation, hosts });
+    match ballot(dir)? {
+        Some((vote, old, _)) => {
+            if vote.pair != pair || vote.member != member || old != members {
+                return Err(invalid("this directory belongs to another placement"));
+            }
+        }
+        None => {
+            let vote = Ballot {
+                pair: pair.into(),
+                member,
+                term: u64::from(generation) << 32,
+                primary: None,
+                authored: false,
+            };
+            let roster = Roster::create(member, member.is_some())?;
+            store(dir, MANDATE, &(vote, members, roster))?;
+        }
+    }
+    let path = dir.canonicalize()?;
+    File::open(path.parent().ok_or_else(|| invalid("no parent"))?)?.sync_all()
+}
+
+/// Offline change of placement. The operator fences all previous hosts and
+/// moves the original directories. No empty directory can join this way.
+/// Each generation owns a disjoint range of terms, including for HA clients.
+pub fn reconfigure(dir: &Path, pair: &str, generation: u32, hosts: [String; 3]) -> io::Result<()> {
+    let lock = lock_directory(dir)?;
+    let (mut vote, old, roster) = ballot(dir)?.ok_or_else(|| invalid("no existing mandate"))?;
+    if vote.pair != pair || vote.member.is_some() != dir.join("format").try_exists()? {
+        return Err(invalid("wrong storage pair or voter directory"));
+    }
+    check_hosts(&hosts)?;
     let members = Membership { generation, hosts };
     if old.as_ref() == Some(&members) {
         return lock.sync_all();
@@ -616,7 +668,7 @@ fn now() -> Duration {
     Duration::new(time.tv_sec as u64, time.tv_nsec as u32)
 }
 
-fn load<T: DeserializeOwned>(dir: &Path, name: &str) -> io::Result<Option<T>> {
+pub(crate) fn load<T: DeserializeOwned>(dir: &Path, name: &str) -> io::Result<Option<T>> {
     let bytes = match fs::read(dir.join(name)) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         result => result?,
@@ -630,7 +682,7 @@ fn load<T: DeserializeOwned>(dir: &Path, name: &str) -> io::Result<Option<T>> {
     decode(body).map(Some)
 }
 
-fn store(dir: &Path, name: &str, value: &impl Serialize) -> io::Result<()> {
+pub(crate) fn store(dir: &Path, name: &str, value: &impl Serialize) -> io::Result<()> {
     let body = encode(value)?;
     let temp = dir.join(format!("{name}.new"));
     let mut file = File::create(&temp)?;
@@ -1752,7 +1804,7 @@ pub fn ask_all(
     })
 }
 
-fn lock_directory(dir: &Path) -> io::Result<File> {
+pub(crate) fn lock_directory(dir: &Path) -> io::Result<File> {
     let lock = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)

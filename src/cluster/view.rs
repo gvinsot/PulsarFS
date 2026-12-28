@@ -1,0 +1,254 @@
+//! The state of the cluster for operators and monitoring, as one instance
+//! sees it. One line for the cluster, then one for each host.
+use super::hosts::refusal;
+use super::{SLOTS, Slot, State};
+use crate::mandate::Access;
+use serde::{Deserialize, Serialize};
+use std::fmt;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct View {
+    cluster: String,
+    state: String,
+    generation: u32,
+    term: u64,
+    primary: String,
+    copies: u8,
+    /// Hosts of copy A, copy B and the witness.
+    members: [String; 3],
+    reason: String,
+    hosts: Vec<Line>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Line {
+    name: String,
+    online: bool,
+    role: String,
+    service: String,
+    copy: String,
+    seq: Option<u64>,
+    domain: String,
+    data: String,
+    witness: String,
+    free: Option<u64>,
+    id: Option<u128>,
+    disk: Option<u128>,
+    machine: String,
+    dir: String,
+    reason: String,
+}
+
+fn dash() -> String {
+    "-".into()
+}
+
+impl View {
+    pub(super) fn new(state: &State) -> Self {
+        let charter = state.record.charter.as_ref();
+        let primary = state.primary();
+        let mut names: Vec<_> = state.hosts.iter().map(|host| host.name.clone()).collect();
+        for member in charter.iter().flat_map(|c| &c.members) {
+            if !names.contains(&member.name) {
+                names.push(member.name.clone());
+            }
+        }
+        if !names.contains(&state.record.name) {
+            names.push(state.record.name.clone());
+        }
+        let hosts: Vec<_> = names.iter().map(|name| Line::new(state, name)).collect();
+
+        // The primary knows best why changes or reads are not possible.
+        let mut reasons = Vec::new();
+        for slot in SLOTS {
+            let Some(name) = charter.map(|c| &c.member(slot).name) else {
+                break;
+            };
+            match state.online(name) {
+                None => reasons.push(format!("host {name} with role {slot} is offline")),
+                Some(report) if report.running != Some(slot) => reasons.push(format!(
+                    "role {slot} does not run on host {name}: {}",
+                    report.problem
+                )),
+                _ => (),
+            }
+        }
+        if let Some((_, status)) = primary
+            && !status.reason.is_empty()
+        {
+            reasons.push(status.reason.clone());
+        }
+        let label = match (charter, primary.map(|(_, status)| status)) {
+            (None, _) => {
+                reasons.push(state.problem.clone());
+                "waiting"
+            }
+            (_, None) => {
+                reasons.push("no primary answers this host".into());
+                "unavailable"
+            }
+            (_, Some(status)) => match status.access {
+                Access::None => "unavailable",
+                Access::Read => "read-only",
+                Access::Write if status.copies == 2 && reasons.is_empty() => "ready",
+                Access::Write => "degraded",
+            },
+        };
+        reasons.push(state.conflict.clone());
+        reasons.push(state.list_problem.clone());
+        reasons.retain(|reason| !reason.is_empty());
+        Self {
+            cluster: state.record.cluster.clone(),
+            state: label.into(),
+            generation: charter.map_or(0, |c| c.generation),
+            term: primary.map_or(0, |(_, status)| status.term),
+            primary: match (charter, primary) {
+                (Some(charter), Some((slot, _))) => charter.member(slot).name.clone(),
+                _ => dash(),
+            },
+            copies: primary.map_or(0, |(_, status)| status.copies),
+            members: SLOTS.map(|slot| charter.map_or_else(dash, |c| c.member(slot).name.clone())),
+            reason: reasons.join("; "),
+            hosts,
+        }
+    }
+}
+
+impl Line {
+    fn new(state: &State, name: &str) -> Self {
+        let host = state.host(name);
+        let seen = state.seen.get(name);
+        let report = seen.and_then(|seen| seen.as_ref().ok());
+        let charter = state.record.charter.as_ref();
+        let slot = charter.and_then(|c| c.slot(name));
+        let status = report.and_then(|report| report.status.as_ref());
+        let known = &state.record.known;
+        let refused = |slot| host.and_then(|host| refusal(host, seen, known, slot));
+        let eligible = |slot| {
+            match host {
+                Some(host) if host.may(slot) => match refused(slot) {
+                    None => "yes",
+                    Some(_) => "blocked",
+                },
+                _ => "no",
+            }
+            .to_string()
+        };
+        let service = match (report, status) {
+            (None, _) => dash(),
+            (Some(_), Some(status)) => status.role.clone(),
+            (Some(report), None) => match report.running {
+                Some(Slot::C) => "witness".into(),
+                Some(_) => "starting".into(),
+                None => dash(),
+            },
+        };
+        let copy = match (report, slot, status) {
+            (None, ..) => "unknown",
+            (_, Some(Slot::A | Slot::B), Some(status)) => match status.role.as_str() {
+                "new" => "new",
+                "rebuilding" => "rebuilding",
+                "damaged" => "damaged",
+                "primary" => "current",
+                _ if state.primary().is_some_and(|(_, s)| s.copies == 2) => "current",
+                _ => "behind",
+            },
+            (_, Some(Slot::A | Slot::B), None) => "unknown",
+            (Some(report), ..) if report.copy => "unused",
+            _ => "none",
+        };
+        let mut reasons = Vec::new();
+        match (host, seen) {
+            (None, _) => reasons.push("not in the list of authorized hosts".to_string()),
+            (Some(_), None) => reasons.push("no answer yet".into()),
+            (Some(_), Some(Err(e))) => reasons.push(format!("offline: {e}")),
+            (Some(host), Some(Ok(_))) => {
+                for slot in [Slot::A, Slot::C] {
+                    if host.may(slot)
+                        && let Some(reason) = refused(slot)
+                        && !reasons.contains(&reason)
+                    {
+                        reasons.push(reason);
+                    }
+                }
+            }
+        }
+        if let Some(report) = report {
+            reasons.push(report.problem.clone());
+        }
+        // The cluster line already has the reason of the primary.
+        if let Some(status) = status.filter(|status| status.role != "primary") {
+            reasons.push(status.reason.clone());
+        }
+        reasons.retain(|reason| !reason.is_empty());
+        Self {
+            name: name.into(),
+            online: report.is_some(),
+            role: match (slot, host) {
+                (Some(slot), _) => slot.to_string(),
+                (None, None) => "unlisted".into(),
+                (None, Some(host)) if host.stores() => "reserve".into(),
+                _ => "client".into(),
+            },
+            service,
+            copy: copy.into(),
+            seq: status.map(|status| status.seq),
+            domain: host.map_or_else(dash, |host| host.domain.clone()),
+            data: eligible(Slot::A),
+            witness: eligible(Slot::C),
+            free: report.map(|report| report.free),
+            id: report.map(|report| report.id),
+            disk: status.and_then(|status| status.disk),
+            machine: report.map_or_else(dash, |report| report.machine.clone()),
+            dir: report.map_or_else(dash, |report| report.dir.display().to_string()),
+            reason: reasons.join("; "),
+        }
+    }
+}
+
+fn number(value: Option<u64>) -> String {
+    value.map_or_else(dash, |value| value.to_string())
+}
+
+fn hex(value: Option<u128>) -> String {
+    value.map_or_else(dash, |value| format!("{value:032x}"))
+}
+
+impl fmt::Display for View {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        let [a, b, witness] = &self.members;
+        writeln!(
+            f,
+            "cluster={} state={} generation={} term={} primary={} copies={} a={a} b={b} witness={witness} reason={:?}",
+            self.cluster,
+            self.state,
+            self.generation,
+            self.term,
+            self.primary,
+            self.copies,
+            self.reason
+        )?;
+        for host in &self.hosts {
+            writeln!(
+                f,
+                "host={} online={} role={} service={} copy={} seq={} domain={} data={} witness={} free={} id={} disk={} machine={} dir={:?} reason={:?}",
+                host.name,
+                host.online,
+                host.role,
+                host.service,
+                host.copy,
+                number(host.seq),
+                host.domain,
+                host.data,
+                host.witness,
+                number(host.free),
+                hex(host.id),
+                hex(host.disk),
+                host.machine,
+                host.dir,
+                host.reason
+            )?;
+        }
+        Ok(())
+    }
+}
