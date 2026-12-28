@@ -41,8 +41,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
 use std::io;
-use std::os::unix::fs::DirBuilderExt;
-use std::os::unix::net::UnixStream;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -900,8 +900,19 @@ impl Instance {
         }
     }
 
+    /// Accept the calls of other machines on one more socket. A login for
+    /// their connections only needs access to it, not to this directory.
+    fn open_gate(self: &Arc<Self>, path: &Path) -> io::Result<()> {
+        let listener = bind(path)?;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o660))?;
+        self.accept(listener)
+    }
+
     fn listen(self: &Arc<Self>) -> io::Result<()> {
-        let listener = bind(&self.dir.join(SOCKET))?;
+        self.accept(bind(&self.dir.join(SOCKET))?)
+    }
+
+    fn accept(self: &Arc<Self>, listener: UnixListener) -> io::Result<()> {
         let instance = Arc::clone(self);
         thread::spawn(move || {
             for stream in listener.incoming() {
@@ -1239,7 +1250,14 @@ fn identify(dir: &Path, cluster: &str, name: &str) -> io::Result<Record> {
     Record::create(dir, cluster, name)
 }
 
-pub fn serve(dir: &Path, cluster: &str, name: &str, list: &Path, routes: &Path) -> io::Result<()> {
+pub fn serve(
+    dir: &Path,
+    cluster: &str,
+    name: &str,
+    list: &Path,
+    routes: &Path,
+    gate: Option<&Path>,
+) -> io::Result<()> {
     let _lock = create(dir)?;
     let dir = dir.canonicalize()?;
     let record = identify(&dir, cluster, name)?;
@@ -1259,6 +1277,9 @@ pub fn serve(dir: &Path, cluster: &str, name: &str, list: &Path, routes: &Path) 
     instance.reload(list);
     instance.observe();
     instance.listen()?;
+    if let Some(gate) = gate {
+        instance.open_gate(gate)?;
+    }
     loop {
         instance.reload(list);
         instance.observe();

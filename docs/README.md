@@ -16,6 +16,7 @@ a different host or directory.
 | Two copies and a witness | [Elect a primary and configure HA clients](high-availability.md) |
 | Any number of machines | [Run one instance per machine and assign the roles](cluster.md) |
 | Any number of machines, roles that move | [Replace lost hosts automatically](pool.md) |
+| Swarm with systemd | [Install all machines with one script](deployment.md) |
 | Test Swarm | [Install the driver and run the example stack](docker-swarm.md) |
 
 ## Use the file system
@@ -43,6 +44,7 @@ a different host or directory.
 | A mount or Docker node disappeared | [Inspect sessions](locks.md#exclude-a-lost-client) and [volumes in use](docker-swarm.md#volumes-in-use) |
 | A deletion did not free space | [Logical quota](storage.md#reclaim-deleted-files) and [disk usage](storage.md#compact-the-journals) |
 | A replica needs to catch up | [Journal replay](replication.md#when-the-services-start-again) and [retained history](storage.md#limit-the-digest-history) |
+| Upgrade an installed cluster, or go back | [Procedure and interruptions](deployment.md#upgrade) |
 | Plan an upgrade or a move | [Format compatibility](storage.md#upgrade-an-existing-volume) and [offline voter migration](ha-recovery.md#move-a-voter-to-another-host) |
 
 ## Develop and verify

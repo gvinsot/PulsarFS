@@ -356,7 +356,7 @@ contains, compare the directory that you kept with a stopped copy, or with a bac
 pulsarfs diagnose /srv/pulsarfs-kept test /srv/pulsarfs-copy
 # dir="/srv/pulsarfs-kept" seq=3 checkpoint=2 first_digest=1 head=92ab… damage="none"
 # dir="/srv/pulsarfs-copy" seq=5 checkpoint=0 first_digest=1 head=07fe… damage="none"
-# common=2 relation=divergent
+# common=2 relation=divergent files=different
 # only="/srv/pulsarfs-kept" seq=3 time=1798416000 change=Write
 ```
 
@@ -366,6 +366,8 @@ names or contents. `relation` is `identical`, `first-is-older`, `second-is-older
 `divergent`, or `unknown` if the retained digests do not overlap. An older copy
 contains nothing that the other one lacks. The result covers only intact records:
 if `damage` is not `none`, the history ends before the damaged one.
+`files=equal` means that no file, attribute or limit differs: the additional records only concern sessions, locks
+and mounts. It is `unknown` after a damage, or if a checkpoint already contains the records to compare.
 
 A `divergent` branch only contains changes that returned an error to the client or changes
 that were accepted on one disk in degraded mode. Repeat those that you need

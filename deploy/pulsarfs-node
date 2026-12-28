@@ -1,0 +1,849 @@
+#!/bin/sh
+# Install and operate PulsarFS on one machine of a cluster. Run it as root on
+# each machine. Every command can be repeated, also after an interruption.
+# Guide: docs/deployment.md
+set -eu
+umask 077
+export LC_ALL=C
+
+usage() {
+    cat <<'E'
+pulsarfs-node keys HOST ADDRESS [PORT]   Create the SSH key, print the line of this machine for `peers`
+pulsarfs-node check SITE HOST            Check the requirements, change nothing
+pulsarfs-node install SITE HOST [BINARY] Install or update the services of this machine
+pulsarfs-node status                     Show the services, versions and roles
+pulsarfs-node stop                       Stop PulsarFS here, also across restarts of the machine
+pulsarfs-node start                      Start it, with the new version if one is waiting
+pulsarfs-node backup                     Copy the stopped instance, print the new directory
+pulsarfs-node rollback [BACKUP]          Select the previous version, if no confirmed change is lost
+pulsarfs-node uninstall                  Remove the services, keep the files and the identity
+SITE is a directory with the files site.conf, hosts and peers.
+E
+}
+
+# Only tests set another root directory. DIR and MOUNT never contain it.
+root=${PULSARFS_TEST_ROOT:-}
+etc=$root/etc/pulsarfs
+lib=$root/usr/local/lib/pulsarfs
+units=$root/etc/systemd/system
+run=$root/run/pulsarfs
+state=$root/var/lib/pulsarfs
+login=$root/var/lib/pulsarfs-ssh
+stopped=$etc/stopped
+self=$0
+
+die() {
+    echo "pulsarfs-node: $*" >&2
+    exit 1
+}
+
+say() { echo "pulsarfs-node: $*"; }
+
+# Usage: setting NAME FILE. The files are never executed.
+setting() { sed -n "s/^$1=//p" "$2" | tail -n 1; }
+
+# Usage: put MODE OWNER FILE < CONTENTS. Replace the file atomically if it is
+# different. Set `changed`.
+put() {
+    changed=no
+    cat > "$3.new"
+    chown "$2" "$3.new"
+    chmod "$1" "$3.new"
+    if [ -f "$3" ] && [ ! -L "$3" ] && cmp -s "$3.new" "$3"; then
+        rm "$3.new"
+        chown "$2" "$3"
+        chmod "$1" "$3"
+    else
+        mv -fT "$3.new" "$3"
+        changed=yes
+    fi
+}
+
+# Usage: directory MODE OWNER PATH
+directory() {
+    [ ! -L "$3" ] || die "$3 is a symbolic link"
+    [ -d "$3" ] || mkdir "$3"
+    chown "$2" "$3"
+    chmod "$1" "$3"
+}
+
+# Usage: link TARGET NAME
+link() {
+    ln -sfn "$1" "$2.new"
+    mv -fT "$2.new" "$2"
+}
+
+# The version that a link names, or nothing.
+version() { readlink "$lib/$1" 2>/dev/null || true; }
+
+active() { systemctl is-active --quiet "$1"; }
+
+# Values of the installed machine.
+installed() {
+    [ -f "$etc/node.conf" ] || die "PulsarFS is not installed on this machine"
+    cluster=$(setting CLUSTER "$etc/node.conf")
+    host=$(setting HOST "$etc/node.conf")
+    dir=$(setting DIR "$etc/node.conf")
+    mount=$(setting MOUNT "$etc/node.conf")
+    docker=$(setting DOCKER "$etc/node.conf")
+}
+
+accounts() {
+    # The service account. Its key opens the connections to other machines.
+    id -u pulsarfs >/dev/null 2>&1 ||
+        useradd --system --user-group --home-dir /var/lib/pulsarfs --no-create-home \
+            --shell /usr/sbin/nologin pulsarfs
+    # The account for connections from other machines. It cannot read the
+    # files of the first one, and has no password.
+    id -u pulsarfs-ssh >/dev/null 2>&1 ||
+        useradd --system --user-group --home-dir /var/lib/pulsarfs-ssh --no-create-home \
+            --shell /usr/sbin/nologin --password '*' pulsarfs-ssh
+    directory 755 root:root "$etc"
+    directory 750 root:pulsarfs "$etc/ssh"
+    if [ ! -f "$etc/ssh/id_ed25519" ]; then
+        rm -f "$etc/ssh/id_ed25519.tmp" "$etc/ssh/id_ed25519.tmp.pub"
+        ssh-keygen -q -t ed25519 -N '' -C pulsarfs -f "$etc/ssh/id_ed25519.tmp"
+        chown pulsarfs:pulsarfs "$etc/ssh/id_ed25519.tmp"
+        mv "$etc/ssh/id_ed25519.tmp" "$etc/ssh/id_ed25519"
+        rm "$etc/ssh/id_ed25519.tmp.pub"
+    fi
+    chown pulsarfs:pulsarfs "$etc/ssh/id_ed25519"
+    chmod 600 "$etc/ssh/id_ed25519"
+}
+
+public_key() { ssh-keygen -y -f "$etc/ssh/id_ed25519" | cut -d ' ' -f 2; }
+host_key() { cut -d ' ' -f 2 "$root/etc/ssh/ssh_host_ed25519_key.pub"; }
+
+is_name() {
+    case $1 in '' | [!A-Za-z0-9]* | *[!A-Za-z0-9._-]*) return 1 ;; esac
+}
+
+is_port() {
+    case $1 in '' | *[!0-9]* | ??????*) return 1 ;; esac
+    [ "$1" -ge 1 ] && [ "$1" -le 65535 ]
+}
+
+# The names in the host list, without comments and settings.
+listed() { sed 's/#.*//' "$1/hosts" | awk 'NF && $1 !~ /=/ { print $1 }'; }
+
+# Read SITE for HOST and refuse mistakes before any change.
+read_site() {
+    site=$1
+    host=$2
+    for file in site.conf hosts peers; do
+        [ -f "$site/$file" ] || die "missing file $site/$file"
+    done
+    if grep -q -- 'PRIVATE KEY' "$site/site.conf" "$site/hosts" "$site/peers"; then
+        die "$site contains a private key. Remove it and create a new one"
+    fi
+    grep -Ev '^(#.*|(CLUSTER|DIR|MOUNT|DOCKER)=[A-Za-z0-9/._-]+)?$' "$site/site.conf" >&2 &&
+        die "unexpected line in $site/site.conf"
+    cluster=$(setting CLUSTER "$site/site.conf")
+    dir=$(setting DIR "$site/site.conf")
+    mount=$(setting MOUNT "$site/site.conf")
+    docker=$(setting DOCKER "$site/site.conf")
+    dir=${dir:-/var/lib/pulsarfs/instance}
+    mount=${mount:-/var/lib/pulsarfs/volumes}
+    docker=${docker:-yes}
+    is_name "$cluster" || die "CLUSTER in $site/site.conf is missing or invalid"
+    for path in "$dir" "$mount"; do
+        case $path in
+            *//* | */../* | */./* | */.. | */. | */) die "invalid path $path" ;;
+            /*/*) ;;
+            *) die "expected an absolute path below a directory: $path" ;;
+        esac
+    done
+    # The longest socket below it must fit into 107 bytes.
+    [ "${#dir}" -le 60 ] || die "DIR has more than 60 characters"
+    case $dir/ in "$mount"/*) die "DIR and MOUNT must be separate" ;; esac
+    case $mount/ in "$dir"/*) die "DIR and MOUNT must be separate" ;; esac
+    case $docker in yes | no) ;; *) die "DOCKER must be yes or no" ;; esac
+    hosts=$(listed "$site")
+    [ -n "$hosts" ] || die "$site/hosts is empty"
+    echo "$hosts" | grep -qxF -- "$host" || die "$host is not in $site/hosts"
+    peers=$(sed 's/#.*//' "$site/peers" | awk 'NF { $1 = $1; print }')
+    seen=" "
+    while read -r name address port hostkey key rest; do
+        [ -n "$name" ] || continue
+        is_name "$name" && is_name "${address%%:*}" && is_port "$port" && [ -z "$rest" ] ||
+            die "$site/peers: wrong line for ${name:-?}"
+        case $address in *[!A-Za-z0-9.:_-]*) die "$site/peers: wrong address of $name" ;; esac
+        for value in "$hostkey" "$key"; do
+            case $value in
+                AAAAC3NzaC1lZDI1NTE5AAAA*[!A-Za-z0-9+/=]*) die "$site/peers: wrong key of $name" ;;
+                AAAAC3NzaC1lZDI1NTE5AAAA*) ;;
+                *) die "$site/peers: $name needs two Ed25519 public keys" ;;
+            esac
+        done
+        case $seen in *" $name "* | *" $key "*) die "$site/peers: $name or its key appears twice" ;; esac
+        seen="$seen$name $key "
+    done <<E
+$peers
+E
+    for name in $hosts; do
+        case $seen in *" $name "*) ;; *) die "$name is in $site/hosts, but not in $site/peers" ;; esac
+    done
+}
+
+# Report everything that is missing, not only the first problem.
+check() {
+    problems=0
+    problem() {
+        echo "missing: $*" >&2
+        problems=$((problems + 1))
+    }
+    [ "$(id -u)" = 0 ] || die "run this command as root"
+    [ "$(uname -s)" = Linux ] || problem "Linux"
+    [ -d "$root/run/systemd/system" ] || problem "systemd as the first process"
+    for tool in systemctl ssh ssh-keygen useradd runuser sha256sum cmp awk timeout pkill; do
+        command -v "$tool" >/dev/null || problem "the command $tool"
+    done
+    [ -f "$root/etc/ssh/ssh_host_ed25519_key.pub" ] ||
+        problem "an SSH server with an Ed25519 host key (ssh-keygen -A)"
+    if sshd=$(command -v sshd || command -v /usr/sbin/sshd); then
+        rules=$("$sshd" -T -C user=pulsarfs-ssh,host=localhost,addr=127.0.0.1 2>/dev/null || true)
+        case $(echo "$rules" | awk '$1 == "allowstreamlocalforwarding" { print $2 }') in
+            yes | all | local) ;;
+            *) problem "AllowStreamLocalForwarding yes in sshd_config" ;;
+        esac
+        echo "$rules" | awk '$1 == "allowusers" { n++; for (i = 2; i <= NF; i++) ok += $i == "pulsarfs-ssh" }
+            END { exit n && !ok }' || problem "pulsarfs-ssh in AllowUsers of sshd_config"
+    else
+        problem "an SSH server"
+    fi
+    parent=$root$dir
+    while [ ! -d "$parent" ]; do parent=$(dirname "$parent"); done
+    case $(stat -f -c %T "$parent") in
+        tmpfs | ramfs | nfs* | cifs | smb* | fuse* | overlayfs)
+            problem "a local disk for $dir, which is on $(stat -f -c %T "$parent")" ;;
+    esac
+    if [ "$docker" = yes ]; then
+        if [ ! -c "$root/dev/fuse" ]; then
+            modprobe fuse 2>/dev/null || true
+            [ -c "$root/dev/fuse" ] || problem "the device /dev/fuse (kernel module fuse)"
+        fi
+        if ! command -v docker >/dev/null; then
+            problem "Docker Engine (or DOCKER=no in site.conf)"
+        elif options=$(timeout 20 docker info --format '{{.OSType}} {{.SecurityOptions}}' 2>/dev/null); then
+            case $options in
+                *rootless*) problem "Docker as root, not the rootless mode" ;;
+                *name=userns*) problem "Docker without user namespace remapping" ;;
+                linux*) ;;
+                *) problem "Docker for Linux containers" ;;
+            esac
+        else
+            echo "note: Docker does not run, so its settings were not checked" >&2
+        fi
+    fi
+    [ "$problems" = 0 ] || die "$problems requirements are missing, nothing was changed"
+}
+
+# The host key and the login of each machine. One file for each, so that a
+# change only restarts the affected connection.
+connections() {
+    keys=""
+    wanted=" "
+    while read -r name address port hostkey key; do
+        echo "$hosts" | grep -qxF -- "$name" || continue
+        if [ "$name" = "$host" ]; then
+            [ "$key" = "$(public_key)" ] || die "the key of $host in $site/peers is not the one of this machine"
+            [ "$hostkey" = "$(host_key)" ] || die "the host key of $host in $site/peers is not the one of this machine"
+            continue
+        fi
+        # The rule for TCP destinations also applies to the paths of sockets.
+        # With it, this key opens the gate and nothing else, not even TCP.
+        keys="${keys}restrict,port-forwarding,permitopen=\"[/run/pulsarfs/gate/cluster.sock]:*\",permitlisten=\"127.0.0.1:1\",command=\"/bin/false\" ssh-ed25519 $key $name
+"
+        wanted="$wanted$name "
+        put 644 root:root "$etc/ssh/$name.known" <<E
+$name ssh-ed25519 $hostkey
+E
+        first=$changed
+        put 644 root:root "$etc/ssh/$name.conf" <<E
+Host *
+    HostName $address
+    Port $port
+    User pulsarfs-ssh
+    HostKeyAlias $name
+    HostKeyAlgorithms ssh-ed25519
+    UserKnownHostsFile /etc/pulsarfs/ssh/$name.known
+    GlobalKnownHostsFile /dev/null
+    StrictHostKeyChecking yes
+    UpdateHostKeys no
+    IdentityFile /etc/pulsarfs/ssh/id_ed25519
+    IdentitiesOnly yes
+    IdentityAgent none
+    PreferredAuthentications publickey
+    BatchMode yes
+    ConnectTimeout 5
+    ServerAliveInterval 2
+    ServerAliveCountMax 3
+    ExitOnForwardFailure yes
+    StreamLocalBindUnlink yes
+    ControlMaster no
+    LogLevel ERROR
+E
+        [ "$changed$first" = nono ] || restart="$restart pulsarfs-tunnel@$name.service"
+    done <<E
+$peers
+E
+    directory 750 root:pulsarfs-ssh "$login"
+    directory 750 root:pulsarfs-ssh "$login/.ssh"
+    # Open connections keep their rights. End them if a machine lost its own.
+    old=$login/.ssh/authorized_keys
+    if [ -f "$old" ] && [ -n "$(printf '%s' "$keys" | grep -vxFf - "$old")" ]; then
+        relogin=yes
+    else
+        relogin=no
+    fi
+    printf '%s' "$keys" | put 640 root:pulsarfs-ssh "$old"
+    [ "$relogin" = no ] || pkill -u pulsarfs-ssh || true
+}
+
+# Usage: hardening. Never use it for the Docker driver: a private view of the
+# file systems would hide its mount from Docker.
+hardening() {
+    cat <<'E'
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+E
+}
+
+write_units() {
+    renewed=""
+    unit() {
+        put 644 root:root "$units/$1"
+        [ "$changed" = no ] || renewed="$renewed $1"
+    }
+    unit pulsarfs-tunnel@.service <<E
+[Unit]
+Description=PulsarFS connection to %i
+Documentation=https://github.com/gvinsot/PulsarFS/blob/main/docs/deployment.md
+After=network.target
+Before=pulsarfs-instance.service
+StartLimitIntervalSec=0
+
+[Service]
+User=pulsarfs
+ExecStart=/usr/bin/ssh -F /etc/pulsarfs/ssh/%i.conf -NT -L /run/pulsarfs/routes/%i.sock:/run/pulsarfs/gate/cluster.sock %i
+Restart=always
+RestartSec=2
+UMask=0077
+ReadWritePaths=/run/pulsarfs/routes
+$(hardening)
+
+[Install]
+WantedBy=multi-user.target
+E
+    # Neither the instance nor the connections need Docker, so that the
+    # storage can start on all managers before any of them has a Swarm.
+    unit pulsarfs-instance.service <<E
+[Unit]
+Description=PulsarFS instance $host of $cluster
+Documentation=https://github.com/gvinsot/PulsarFS/blob/main/docs/deployment.md
+ConditionPathExists=!/etc/pulsarfs/stopped
+RequiresMountsFor=$dir
+StartLimitIntervalSec=0
+
+[Service]
+User=pulsarfs
+# A disk that is not mounted must not look like a new machine.
+ExecStartPre=/usr/bin/test -s $dir/instance
+ExecStart=/usr/local/lib/pulsarfs/current/pulsarfs instance $dir $cluster $host /etc/pulsarfs/hosts /run/pulsarfs/routes /run/pulsarfs/gate/cluster.sock
+Restart=always
+RestartSec=2
+KillMode=mixed
+TimeoutStopSec=30
+UMask=0077
+LimitNOFILE=65536
+OOMScoreAdjust=-500
+RestrictAddressFamilies=AF_UNIX
+ReadWritePaths=$dir /run/pulsarfs/routes /run/pulsarfs/gate
+$(hardening)
+
+[Install]
+WantedBy=multi-user.target
+E
+    case $recovery in
+        automatic) api="--pool $cluster $dir/pool" ;;
+        *) api="--ha $cluster $dir/a.sock $dir/b.sock" ;;
+    esac
+    # `Before` also means that Docker stops its containers first. The wait is
+    # limited: without a primary, Docker starts, but has no such driver.
+    [ "$docker" = no ] || unit pulsarfs-docker.service <<E
+[Unit]
+Description=PulsarFS volume driver for Docker
+Documentation=https://github.com/gvinsot/PulsarFS/blob/main/docs/deployment.md
+ConditionPathExists=!/etc/pulsarfs/stopped
+Wants=pulsarfs-instance.service
+After=pulsarfs-instance.service
+Before=docker.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=notify
+# No ProtectSystem=, PrivateTmp= or similar option here. They would hide the
+# mount from Docker.
+ExecStartPre=/usr/bin/mkdir -p /run/docker/plugins
+ExecStartPre=/usr/local/lib/pulsarfs/pulsarfs-node wait
+ExecStart=/usr/local/lib/pulsarfs/current/pulsarfs docker $api $mount
+Restart=always
+RestartSec=3
+KillMode=mixed
+TimeoutStartSec=90
+TimeoutStopSec=60
+UMask=0077
+LimitNOFILE=65536
+OOMScoreAdjust=-500
+
+[Install]
+WantedBy=multi-user.target
+E
+    [ "$docker" = no ] || unit pulsarfs-label.service <<'E'
+[Unit]
+Description=Tell Docker Swarm which nodes can use PulsarFS volumes
+After=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/lib/pulsarfs/pulsarfs-node label
+TimeoutStartSec=60
+E
+    [ "$docker" = no ] || unit pulsarfs-label.timer <<'E'
+[Unit]
+Description=Tell Docker Swarm which nodes can use PulsarFS volumes
+
+[Timer]
+OnActiveSec=15
+OnUnitInactiveSec=15
+AccuracySec=1
+
+[Install]
+WantedBy=timers.target
+E
+    put 644 root:root "$root/etc/tmpfiles.d/pulsarfs.conf" <<'E'
+d /run/pulsarfs 0755 root root
+d /run/pulsarfs/routes 0700 pulsarfs pulsarfs
+d /run/pulsarfs/gate 2750 pulsarfs pulsarfs-ssh
+E
+    systemd-tmpfiles --create "$root/etc/tmpfiles.d/pulsarfs.conf"
+    [ "$docker" = no ] || put 644 root:root "$root/etc/modules-load.d/pulsarfs.conf" <<'E'
+fuse
+E
+    [ -z "$renewed" ] || systemctl daemon-reload
+}
+
+# Put the executable next to the others. The path contains its checksum.
+stage() {
+    sum=$(sha256sum < "$1" | cut -c 1-16)
+    target=$lib/versions/$sum
+    if [ ! -x "$target/pulsarfs" ]; then
+        rm -rf "$target.new"
+        mkdir "$target.new"
+        cp "$1" "$target.new/pulsarfs"
+        chmod 755 "$target.new" "$target.new/pulsarfs"
+        sync "$target.new/pulsarfs"
+        rm -rf "$target"
+        mv -T "$target.new" "$target"
+    fi
+    if [ -z "$(version current)" ]; then
+        link "versions/$sum" "$lib/current"
+    elif [ "$(version current)" = "versions/$sum" ]; then
+        rm -f "$lib/next" "$etc/restore"
+    else
+        rm -f "$etc/restore"
+        link "versions/$sum" "$lib/next"
+        say "version $sum is waiting. Run \`stop\` on all machines, then \`start\`"
+    fi
+}
+
+install() {
+    read_site "$1" "$2"
+    [ "$#" -lt 3 ] || [ -f "$3" ] || die "missing executable $3"
+    [ "$#" -ge 3 ] || [ -n "$(version current)" ] || die "the first installation needs BINARY"
+    check
+    [ "$#" -lt 3 ] || "$3" --help | grep '^pulsarfs instance .*GATE_SOCKET' >/dev/null ||
+        die "$3 does not run here or is too old for this script"
+    recovery=$(sed -n 's/^recovery=\([a-z]*\).*/\1/p' "$site/hosts")
+    known=no
+    if [ -f "$etc/node.conf" ]; then
+        known=yes
+        for name in CLUSTER HOST DIR; do
+            case $name in CLUSTER) new=$cluster ;; HOST) new=$host ;; DIR) new=$dir ;; esac
+            [ "$(setting "$name" "$etc/node.conf")" = "$new" ] ||
+                die "this machine has $name=$(setting "$name" "$etc/node.conf"), not $new"
+        done
+        [ "$(setting MOUNT "$etc/node.conf")" = "$mount" ] || ! active pulsarfs-docker.service ||
+            die "stop the driver before MOUNT changes"
+    fi
+    if [ "$known" = yes ] && [ ! -s "$root$dir/instance" ]; then
+        die "$dir has lost its identity. Mount its disk. If it is lost, see docs/deployment.md"
+    fi
+    accounts
+    restart=""
+    connections
+    directory 755 root:root "$root/usr/local/lib"
+    directory 755 root:root "$lib"
+    directory 755 root:root "$lib/versions"
+    put 755 root:root "$lib/pulsarfs-node" < "$self"
+    [ "$#" -lt 3 ] || stage "$3"
+    link /usr/local/lib/pulsarfs/current/pulsarfs "$root/usr/local/bin/pulsarfs"
+    link /usr/local/lib/pulsarfs/pulsarfs-node "$root/usr/local/bin/pulsarfs-node"
+
+    directory 755 root:root "$state"
+    if [ "$known" = no ]; then
+        if [ ! -s "$root$dir/instance" ]; then
+            [ ! -d "$root$dir" ] || [ -z "$(ls -A "$root$dir")" ] ||
+                die "$dir is not empty and has no identity"
+            mkdir -p "$root$dir"
+            chown pulsarfs:pulsarfs "$root$dir"
+            chmod 700 "$root$dir"
+        fi
+        # Also checks that an existing directory belongs to this host.
+        runuser -u pulsarfs -- "$lib/current/pulsarfs" enroll "$root$dir" "$cluster" "$host" >/dev/null
+    fi
+    if [ "$docker" = yes ] && [ ! -d "$root$mount" ] && ! grep -q " $mount " /proc/self/mounts; then
+        mkdir -p "$root$mount"
+        # Nothing can write here while the file system is not mounted.
+        chmod 000 "$root$mount"
+    fi
+    put 644 root:root "$etc/hosts" < "$site/hosts"
+    write_units
+    # This file marks a complete identity, so it comes after it.
+    put 644 root:root "$etc/node.conf" <<E
+CLUSTER=$cluster
+HOST=$host
+DIR=$dir
+MOUNT=$mount
+DOCKER=$docker
+E
+    for name in "$units"/multi-user.target.wants/pulsarfs-tunnel@*.service; do
+        [ -L "$name" ] || continue
+        name=${name##*/pulsarfs-tunnel@}
+        name=${name%.service}
+        case $wanted in *" $name "*) continue ;; esac
+        systemctl disable --now "pulsarfs-tunnel@$name.service"
+        rm -f "$etc/ssh/$name.conf" "$etc/ssh/$name.known" "$run/routes/$name.sock"
+    done
+    for name in $wanted; do
+        systemctl enable --quiet "pulsarfs-tunnel@$name.service"
+        case " $restart " in
+            *" pulsarfs-tunnel@$name.service "*) systemctl restart "pulsarfs-tunnel@$name.service" ;;
+            *) systemctl start "pulsarfs-tunnel@$name.service" ;;
+        esac
+    done
+    systemctl enable --quiet pulsarfs-instance.service
+    [ "$docker" = no ] || systemctl enable --quiet pulsarfs-docker.service pulsarfs-label.timer
+    if [ "$docker" = no ] && [ -f "$units/pulsarfs-docker.service" ]; then
+        ! in_use || die "containers still use volumes on this machine"
+        systemctl disable --now pulsarfs-docker.service pulsarfs-label.timer
+        rm -f "$units/pulsarfs-docker.service" "$units"/pulsarfs-label.*
+        systemctl daemon-reload
+    fi
+    if [ -e "$stopped" ]; then
+        say "installed. PulsarFS stays stopped until \`pulsarfs-node start\`"
+        return
+    fi
+    launch
+    # A running service keeps its old settings. Restarting the driver would
+    # break the volumes of running containers, so only the operator does it.
+    if [ "$known" = yes ]; then
+        for name in $renewed; do
+            case $name in
+                pulsarfs-instance.service) say "the settings of $name have changed, restart it" ;;
+                pulsarfs-docker.service)
+                    say "the settings of $name have changed. Drain this node, then restart it" ;;
+            esac
+        done
+    fi
+    say "$host of $cluster is installed"
+}
+
+launch() {
+    systemctl start pulsarfs-instance.service
+    # Do not wait for a primary: the other machines may come later.
+    [ "$docker" = no ] ||
+        systemctl start --no-block pulsarfs-docker.service pulsarfs-label.timer
+}
+
+# Whether containers use a volume. Docker knows best. Without it, believe
+# the list of the driver, unless the machine has restarted since.
+in_use() {
+    if containers=$(timeout 20 docker ps -q 2>/dev/null); then
+        [ -n "$containers" ] || return 1
+        for container in $containers; do
+            case $(docker inspect --format '{{range .Mounts}} {{.Driver}} {{end}}' "$container" 2>/dev/null) in
+                *' pulsarfs '*) return 0 ;;
+            esac
+        done
+        return 1
+    fi
+    file=$root$mount.state/state.json
+    [ -f "$file" ] && ! grep -q '"mounts":\[\]' "$file" &&
+        grep -qF "$(cat /proc/sys/kernel/random/boot_id)" "$file"
+}
+
+# Docker does not repeat the end of a container that the driver has missed.
+# The volume would stay in use. Correct this while the driver is stopped.
+forget_containers() {
+    file=$root$mount.state/state.json
+    [ -f "$file" ] && ! active pulsarfs-docker.service || return 0
+    docker ps -q >/dev/null 2>&1 && ! in_use || return 0
+    sed 's/"mounts":\[.*\]}$/"mounts":[]}/' "$file" | put 600 root:root "$file"
+}
+
+stop() {
+    installed
+    ! in_use || die "containers use volumes on this machine. Drain it or stop them first"
+    : > "$stopped"
+    sync "$stopped"
+    if [ "$docker" = yes ]; then systemctl stop pulsarfs-docker.service; fi
+    [ "$docker" = no ] || forget_containers
+    systemctl stop pulsarfs-instance.service
+    say "stopped until \`pulsarfs-node start\`"
+}
+
+need_stopped() {
+    [ -e "$stopped" ] || die "run \`pulsarfs-node stop\` first"
+    for name in instance docker; do
+        ! active "pulsarfs-$name.service" || die "pulsarfs-$name still runs, repeat \`stop\`"
+    done
+}
+
+start() {
+    installed
+    next=$(version next)
+    if [ -f "$etc/restore" ]; then
+        need_stopped
+        restore
+    fi
+    if [ -n "$next" ]; then
+        need_stopped
+        # Each link changes atomically. After an interruption, repeating
+        # these lines gives the same result.
+        if [ "$(version current)" != "$next" ]; then
+            link "$(version current)" "$lib/previous"
+            link "$next" "$lib/current"
+        fi
+        rm "$lib/next"
+        say "version ${next##*/} is active"
+    fi
+    rm -f "$stopped"
+    sync "$etc"
+    launch
+}
+
+# The directories with copies of the files, relative to the instance.
+copies() {
+    for name in data member/copy; do
+        [ ! -f "$1/$name/format" ] || echo "$name"
+    done
+}
+
+as_service() { runuser -u pulsarfs -- "$@"; }
+
+backup() {
+    installed
+    need_stopped
+    backups=$state/backups
+    directory 700 pulsarfs:pulsarfs "$backups"
+    target=$backups/$(date -u +%Y%m%dT%H%M%SZ)
+    [ ! -e "$target" ] || die "$target exists, repeat the command"
+    as_service cp -a --reflink=auto "$root$dir" "$target.part"
+    sync -f "$target.part"
+    mv -T "$target.part" "$target"
+    sync "$backups"
+    echo "$target"
+}
+
+# Replace the instance by the selected backup, which `rollback` has checked.
+restore() {
+    from=$(cat "$etc/restore")
+    old=$root$dir
+    # Without the directory, the last attempt stopped between the renames.
+    if [ -d "$old" ]; then
+        rm -rf "$old.restore"
+        cp -a --reflink=auto "$from" "$old.restore"
+        sync -f "$old.restore"
+        kept=$old.kept-$(date -u +%Y%m%dT%H%M%SZ)
+        mv -T "$old" "$kept"
+        say "the replaced directory is $kept"
+    fi
+    mv -T "$old.restore" "$old"
+    sync "$(dirname "$old")"
+    rm "$etc/restore"
+}
+
+rollback() {
+    installed
+    need_stopped
+    previous=$(version previous)
+    [ -n "$previous" ] || die "no previous version"
+    old=$lib/$previous/pulsarfs
+    current=$lib/current/pulsarfs
+    from=${1:-}
+    case $from in */) from=${from%/} ;; esac
+    dir=$root$dir
+    if [ -n "$from" ]; then
+        case $from in /*) ;; *) die "expected an absolute path" ;; esac
+        [ -s "$from/instance" ] || die "$from is not a backup of an instance"
+        [ "$(copies "$from")" = "$(copies "$dir")" ] || die "this machine did not have the same copies then"
+        # The files must be equal, so that no confirmed change is lost. The
+        # driver has added records about its sessions just by starting.
+        for name in $(copies "$dir"); do
+            as_service "$current" diagnose "$dir/$name" "$cluster" "$from/$name" |
+                grep ' files=equal$' >/dev/null ||
+                die "$name has changed since this backup, which would lose confirmed changes"
+        done
+    fi
+    for name in $(copies "${from:-$dir}"); do
+        new=$(as_service "$current" diagnose "${from:-$dir}/$name" "$cluster" | sed -n 's/^dir=.* seq=/seq=/p')
+        got=$(as_service "$old" diagnose "${from:-$dir}/$name" "$cluster" 2>/dev/null | sed -n 's/^dir=.* seq=/seq=/p' || true)
+        case $new in *' damage="none"') ;; *) die "$name is damaged: $new" ;; esac
+        [ "$new" = "$got" ] ||
+            die "the previous version cannot read $name. Nothing was changed. See docs/deployment.md"
+    done
+    # Change nothing yet: another machine can still refuse.
+    rm -f "$etc/restore"
+    if [ -n "$from" ]; then
+        echo "$from" > "$etc/restore.new"
+        mv "$etc/restore.new" "$etc/restore"
+    fi
+    link "$previous" "$lib/next"
+    say "version ${previous##*/} is selected. Do the same on all machines, then \`start\`"
+}
+
+# Wait for files that can be read, but let Docker start in the end.
+wait_ready() {
+    installed
+    n=0
+    while [ "$n" -lt 45 ]; do
+        case $(timeout 5 "$lib/current/pulsarfs" cluster "$root$dir/cluster.sock" 2>/dev/null) in
+            *" state=ready "* | *" state=degraded "* | *" state=read-only "*) return 0 ;;
+        esac
+        n=$((n + 1))
+        sleep 1
+    done
+    die "no primary of $cluster answers this machine"
+}
+
+# Docker only looks for a driver when somebody uses it. Until then, Swarm
+# finds "missing plugin" on this node and places nothing here.
+announce() {
+    active pulsarfs-docker.service || return 0
+    case $(timeout 20 docker info --format ' {{join .Plugins.Volume " "}} ' 2>/dev/null) in
+        '' | *' pulsarfs '*) ;;
+        *) timeout 20 docker volume ls -q >/dev/null || true ;;
+    esac
+}
+
+# On a manager, give each Swarm node with a working driver of this cluster
+# the label pulsarfs=CLUSTER. Take it away after one minute without one.
+label() {
+    installed
+    announce
+    [ "$(timeout 20 docker info --format '{{.Swarm.ControlAvailable}}' 2>/dev/null)" = true ] || return 0
+    # Without a primary, nothing is known. Do not move services because of it.
+    sessions=$(timeout 20 "$lib/current/pulsarfs" sessions "$root$dir/submit.sock" 2>/dev/null) || return 0
+    ready=$(echo "$sessions" | awk '
+        $1 != "session=none" && $2 != "node=none" && / verified=yes$/ {
+            seconds = $0; sub(/.* last_seen=/, "", seconds); sub(/s .*/, "", seconds)
+            name = $3; gsub(/^host="|"$/, "", name)
+            if (seconds ~ /^[0-9]+$/ && seconds <= 30) print name
+        }')
+    directory 700 root:root "$run/label"
+    nodes=$(docker node ls -q)
+    names=$(docker node inspect --format '{{.Description.Hostname}}' $nodes)
+    for node in $nodes; do
+        line=$(docker node inspect --format \
+            '{{.Description.Hostname}} {{.Status.State}} {{index .Spec.Labels "pulsarfs"}}' "$node") || continue
+        read -r name status value <<E
+$line
+E
+        if [ "$status" = ready ] && echo "$ready" | grep -qxF -- "$name"; then
+            rm -f "$run/label/$node"
+            [ "$value" != "$cluster" ] || continue
+            if [ -n "$value" ]; then
+                say "node $name has the label pulsarfs=$value of another cluster"
+            elif [ "$(echo "$names" | grep -cxF -- "$name")" != 1 ]; then
+                say "several nodes have the name $name, so none gets a label"
+            else
+                docker node update --label-add "pulsarfs=$cluster" "$node" >/dev/null &&
+                    say "node $name is ready for $cluster"
+            fi
+        elif [ "$value" = "$cluster" ]; then
+            echo >> "$run/label/$node"
+            [ "$(wc -l < "$run/label/$node")" -ge 4 ] || continue
+            docker node update --label-rm pulsarfs "$node" >/dev/null &&
+                rm -f "$run/label/$node" && say "node $name has no working driver of $cluster"
+        fi
+    done
+}
+
+status() {
+    installed
+    for name in current next previous; do
+        value=$(version "$name")
+        echo "$name=${value##*/}"
+    done
+    [ ! -e "$stopped" ] || echo "stopped=yes"
+    [ ! -e "$etc/restore" ] || echo "restore=$(cat "$etc/restore")"
+    for unit in "$units"/pulsarfs-instance.service "$units"/pulsarfs-docker.service \
+        "$units"/multi-user.target.wants/pulsarfs-tunnel@*.service; do
+        [ -e "$unit" ] || [ -L "$unit" ] || continue
+        unit=${unit##*/}
+        echo "$unit=$(systemctl is-active "$unit" || true)"
+    done
+    timeout 5 "$lib/current/pulsarfs" cluster "$root$dir/cluster.sock"
+}
+
+uninstall() {
+    installed
+    ! in_use || die "containers use volumes on this machine. Drain it or stop them first"
+    for unit in "$units"/pulsarfs-docker.service "$units"/pulsarfs-label.timer "$units"/pulsarfs-instance.service \
+        "$units"/multi-user.target.wants/pulsarfs-tunnel@*.service; do
+        [ ! -e "$unit" ] && [ ! -L "$unit" ] || systemctl disable --now "${unit##*/}"
+    done
+    rm -f "$units"/pulsarfs-*.service "$units"/pulsarfs-label.timer \
+        "$units"/pulsarfs-tunnel@.service "$root/etc/tmpfiles.d/pulsarfs.conf" \
+        "$root/etc/modules-load.d/pulsarfs.conf" "$login/.ssh/authorized_keys" \
+        "$root/usr/local/bin/pulsarfs" "$root/usr/local/bin/pulsarfs-node"
+    systemctl daemon-reload
+    say "removed. The files stay in $dir, the settings in $etc and the versions in $lib"
+}
+
+command=${1:-}
+[ "$#" = 0 ] || shift
+case $command:$# in
+    check:2) read_site "$1" "$2" && check && say "all requirements are met" ;;
+    keys:[23])
+        is_name "$1" && is_port "${3:-22}" || die "invalid host or port"
+        [ "$(id -u)" = 0 ] || die "run this command as root"
+        [ -f "$root/etc/ssh/ssh_host_ed25519_key.pub" ] || die "no Ed25519 host key, run ssh-keygen -A"
+        accounts
+        echo "$1 $2 ${3:-22} $(host_key) $(public_key)"
+        ;;
+    install:[23]) install "$@" ;;
+    status:0) status ;;
+    stop:0) stop ;;
+    start:0) start ;;
+    backup:0) backup ;;
+    rollback:[01]) rollback "$@" ;;
+    uninstall:0) uninstall ;;
+    # For the services.
+    wait:0) wait_ready ;;
+    label:0) label ;;
+    *)
+        usage >&2
+        exit 2
+        ;;
+esac

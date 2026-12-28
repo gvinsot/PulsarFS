@@ -479,3 +479,46 @@ fn limited_checkpoint_preserves_retired_inodes_and_symlinks() {
         })
     ));
 }
+
+#[test]
+fn records_of_sessions_do_not_count_as_different_files() {
+    use crate::journal::diagnosis::report;
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path().join("v");
+    let kept = tmp.path().join("kept");
+    let open = || Volume::open(&dir, "test", "primary").unwrap();
+    let shows = |text: &str| {
+        let report = report(&dir, Some(&kept), "test").unwrap();
+        assert!(report.contains(text), "{report}");
+    };
+    let mut v = open();
+    commit(&mut v, create(ROOT, b"f", false));
+    drop(v);
+    fs::create_dir(&kept).unwrap();
+    for name in ["format", "0000000000000001.log"] {
+        fs::copy(dir.join(name), kept.join(name)).unwrap();
+    }
+    shows("relation=identical files=equal");
+
+    let mut v = open();
+    commit(&mut v, Change::OpenLocks(5));
+    commit(&mut v, Change::CloseLocks(5));
+    drop(v);
+    shows("relation=second-is-older files=equal");
+
+    let mut v = open();
+    commit(&mut v, write(None, b"new"));
+    drop(v);
+    shows("relation=second-is-older files=different");
+
+    // The damage hides the write, which must not look like equal files.
+    let last = dir.join("0000000000000004.log");
+    let bytes = fs::read(&last).unwrap();
+    fs::write(&last, &bytes[..bytes.len() - 1]).unwrap();
+    shows("relation=second-is-older files=unknown");
+    fs::write(&last, bytes).unwrap();
+
+    // The checkpoint contains the write, but no longer shows it.
+    open().compact(None).unwrap();
+    shows("files=unknown");
+}

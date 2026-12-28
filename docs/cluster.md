@@ -55,8 +55,10 @@ host that has a role does not stop it, but `pulsarfs cluster` shows a warning.
 ## Start an instance
 
 ```text
-pulsarfs instance DIR CLUSTER HOST HOST_LIST ROUTES_DIR
+pulsarfs instance DIR CLUSTER HOST HOST_LIST ROUTES_DIR [GATE_SOCKET]
 ```
+
+To install it as a service together with the SSH connections, use [the script for a Swarm](deployment.md).
 
 `DIR` is private and permanent. It holds the secret key of the machine and, if it has
 a role, its copy or its votes. **Never copy it to another machine and never delete it to
@@ -67,6 +69,9 @@ Each machine needs a route to all the others. Each route must really lead to the
 named machine, because the first identity comes from there. To exclude this
 risk, run `pulsarfs enroll DIR CLUSTER HOST` on each machine first and put the printed identities into the list.
 A machine that cannot reach all the others also needs these identities, and so do the others for this machine.
+
+`GATE_SOCKET` is a second path for `cluster.sock` with mode `0660`. Put it into a directory that only the instance and the account
+for incoming SSH connections can enter. This account then needs no access to `DIR`.
 
 With [automatic recovery](pool.md), each instance also writes the file `pool` for `mount --pool`,
 and keeps the data of its roles in `member`.

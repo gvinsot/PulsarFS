@@ -25,7 +25,8 @@ the behavior you are changing.
 | Transfers to a new or outdated copy, history diagnosis | `src/rebuild.rs`, `src/journal/diagnosis.rs` | `tests/rebuild.rs` |
 | Socket protocol and HA discovery | `src/rpc.rs` | `src/rpc/tests.rs`, `src/tests/mount/ha.rs` |
 | Mounts, open inodes and locks | `src/mount.rs`, `src/mount/locking.rs`, `src/lease.rs`, `src/locks.rs` | `src/tests/mount.rs`, `src/tests/lease.rs`, `src/tests/locks.rs` |
-| Docker volume lifecycle | `src/docker.rs`, `src/docker/local.rs` | `src/docker/tests.rs`, `tests/swarm.sh` |
+| Docker volume lifecycle, stale mounts | `src/docker.rs`, `src/docker/` | `src/docker/tests.rs`, `tests/swarm.sh` |
+| Installation, systemd services, upgrade and rollback | `deploy/pulsarfs-node` | `tests/deploy.rs`, `tests/deployment.sh` |
 
 ## Checks that matter here
 

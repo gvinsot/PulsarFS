@@ -6,6 +6,7 @@
 //! on the local disk. This makes every operation safe to repeat, and repairs
 //! any lost message.
 mod local;
+mod stale;
 
 use crate::fs::{Change, Entry, Ids, Kind, Limits, NAMESPACE, New, Reply, Request as Op};
 use crate::rpc::{Client, invalid};
@@ -21,9 +22,13 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io;
+use std::os::linux::net::SocketAddrExt;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::net::{SocketAddr, UnixDatagram};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use tokio::net::UnixListener;
 use tokio::signal::unix::{SignalKind, signal};
@@ -56,6 +61,10 @@ fn valid_name(name: &str) -> bool {
 // to remove volumes. After a failure, do not wait that long.
 const REPORT: Duration = Duration::from_secs(10);
 const TICK: Duration = Duration::from_secs(2);
+// How often the driver looks at its own mount, and how many times in a row it
+// must be missing: the table of mounts can change while it is read.
+const GUARD: Duration = Duration::from_secs(3);
+const MISSING: u32 = 3;
 
 /// Resolve relative to the mounted descriptor even if a concurrent unmount
 /// exposes a local directory. Existing namespaces require no write access.
@@ -490,13 +499,58 @@ async fn dispatch(State(driver): State<Arc<Mutex<Driver>>>, uri: Uri, body: Byte
     Json(result.unwrap_or_else(|e| json!({"Err": explain(e).to_string()})))
 }
 
+/// Tell systemd that Docker can use the driver now.
+fn notify_ready() -> io::Result<()> {
+    let Some(address) = std::env::var_os("NOTIFY_SOCKET") else {
+        return Ok(());
+    };
+    let address = match address.as_bytes() {
+        [b'@', name @ ..] => SocketAddr::from_abstract_name(name)?,
+        _ => SocketAddr::from_pathname(address)?,
+    };
+    UnixDatagram::unbound()?
+        .send_to_addr(b"READY=1", &address)
+        .map(|_| ())
+}
+
+/// Whether Docker still finds this file system at the mount point. During an
+/// outage of the primary, it does.
+fn present(dir: &Path, device: u64) -> bool {
+    match stale::mounted(dir) {
+        Ok(Some(mount)) if mount.device == device => {
+            !matches!(dir.metadata(), Err(e) if e.raw_os_error() == Some(libc::ENOTCONN))
+        }
+        Ok(_) => false,
+        // Unknown, for example too many open files.
+        Err(_) => true,
+    }
+}
+
+/// Wait until the mount is gone. The process cannot repair this: only a new
+/// one can mount again.
+async fn guard(dir: PathBuf, device: u64) {
+    let mut missing = 0;
+    while missing < MISSING {
+        tokio::time::sleep(GUARD).await;
+        let dir = dir.clone();
+        let check = tokio::task::spawn_blocking(move || present(&dir, device));
+        missing = if check.await.unwrap_or(true) {
+            0
+        } else {
+            missing + 1
+        };
+    }
+}
+
 #[tokio::main(flavor = "current_thread")]
 pub async fn serve(api: Client, dir: &Path, plugin: &Path) -> io::Result<()> {
-    let dir = dir.canonicalize()?;
+    let dir = stale::resolve(dir)?;
     if dir.to_str().is_none() {
         return Err(invalid("Docker requires a UTF-8 mount path"));
     }
     let local = Local::beside(&dir)?;
+    stale::release_mount(&dir)?;
+    stale::release_socket(plugin)?;
     let before = dir.metadata()?.dev();
     let session = mount::session(&api, &dir, true)?.spawn()?;
     let mount = File::open(&dir)?;
@@ -505,6 +559,7 @@ pub async fn serve(api: Client, dir: &Path, plugin: &Path) -> io::Result<()> {
     {
         return Err(invalid("PulsarFS mount unavailable"));
     }
+    let device = mount.metadata()?.dev();
     let mut driver = Driver::open(api, &dir, &mount, local)?;
     drop(mount);
     // During an outage, the driver can still show the volumes.
@@ -518,6 +573,7 @@ pub async fn serve(api: Client, dir: &Path, plugin: &Path) -> io::Result<()> {
     let mut interrupt = signal(SignalKind::interrupt())?;
     let listener = UnixListener::bind(plugin)?;
     fs::set_permissions(plugin, fs::Permissions::from_mode(0o600))?;
+    notify_ready()?;
     eprintln!("docker {} on {}", plugin.display(), dir.display());
     let (stop, mut stopped) = oneshot::channel::<()>();
     let shared = Arc::clone(&driver);
@@ -527,14 +583,20 @@ pub async fn serve(api: Client, dir: &Path, plugin: &Path) -> io::Result<()> {
             let _ = tokio::task::spawn_blocking(move || driver.tick()).await;
         }
     });
-    let result = axum::serve(listener, app)
+    let lost = Arc::new(AtomicBool::new(false));
+    let (flag, watched) = (Arc::clone(&lost), dir.clone());
+    let mut result = axum::serve(listener, app)
         .with_graceful_shutdown(async move {
             tokio::select! {
                 _ = term.recv() => (),
                 _ = interrupt.recv() => (),
+                () = guard(watched, device) => flag.store(true, Ordering::Relaxed),
             }
         })
         .await;
+    if lost.load(Ordering::Relaxed) {
+        result = Err(io::Error::other("the mount has disappeared, start again"));
+    }
     fs::remove_file(plugin)?;
     drop(stop);
     let _ = reporter.await;
@@ -542,6 +604,5 @@ pub async fn serve(api: Client, dir: &Path, plugin: &Path) -> io::Result<()> {
     driver.leave();
     // Releases the directory before the unmount.
     drop(driver);
-    session.umount_and_join()?;
-    result
+    result.and(session.umount_and_join())
 }

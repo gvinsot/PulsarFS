@@ -3,6 +3,7 @@
 //! to see where it starts and what it contains.
 use super::checkpoint::{read_header, read_prefix};
 use super::{Digest, History, Record, checksum, read_log};
+use crate::fs::Change;
 use crate::rpc::{decode, invalid};
 use std::fmt::Write;
 use std::fs::{self, File, OpenOptions};
@@ -13,11 +14,19 @@ use std::path::Path;
 /// Do not flood the terminal with the whole branch.
 const SHOWN: usize = 100;
 
+struct Entry {
+    seq: u64,
+    time: u64,
+    kind: String,
+    // Whether the record only concerns sessions, locks or mounts.
+    session: bool,
+}
+
 struct Copy {
     history: History,
     base: u64,
-    // Sequence number, time and kind of each record after the checkpoint.
-    records: Vec<(u64, u64, String)>,
+    // The records after the checkpoint.
+    records: Vec<Entry>,
     damage: Option<String>,
 }
 
@@ -44,13 +53,33 @@ fn read_checkpoint(dir: &Path, pair: &str, seed: &Digest) -> io::Result<Option<H
     Ok(Some(prefix.history))
 }
 
+/// Drivers and mounts write these records just by starting and stopping. No
+/// file, attribute or limit depends on them.
+fn only_session(change: &Change) -> bool {
+    matches!(
+        change,
+        Change::OpenLocks(_)
+            | Change::CloseLocks(_)
+            | Change::SetLock { .. }
+            | Change::Fence(_)
+            | Change::Enroll { .. }
+            | Change::Mounts { .. }
+            | Change::Leave { .. }
+    )
+}
+
 /// The kind of a change, without names or contents.
-fn describe(body: &[u8]) -> io::Result<(u64, String)> {
+fn describe(seq: u64, body: &[u8]) -> io::Result<Entry> {
     let record: Record = decode(body)?;
     let mut text = format!("{:?}", record.change);
     let end = text.find(|c: char| !c.is_alphanumeric());
     text.truncate(end.unwrap_or(text.len()));
-    Ok((record.time, text))
+    Ok(Entry {
+        seq,
+        time: record.time,
+        kind: text,
+        session: only_session(&record.change),
+    })
 }
 
 fn read_copy(dir: &Path, pair: &str) -> io::Result<Copy> {
@@ -85,12 +114,12 @@ fn read_copy(dir: &Path, pair: &str) -> io::Result<Copy> {
             if digest != checksum(&previous, body) {
                 return Err(invalid("checksum mismatch"));
             }
-            Ok((digest.try_into().unwrap(), describe(body)?))
+            Ok((digest.try_into().unwrap(), describe(seq, body)?))
         });
         match next {
-            Ok((digest, (time, kind))) => {
+            Ok((digest, entry)) => {
                 copy.history.digests.push(digest);
-                copy.records.push((seq, time, kind));
+                copy.records.push(entry);
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => break,
             Err(e) => {
@@ -123,6 +152,22 @@ fn common(a: &History, b: &History) -> Option<u64> {
     (equal != 0).then(|| first + equal - 1)
 }
 
+/// Whether both copies contain the same files, although one may have more
+/// records. Records in a checkpoint and after a damage cannot be examined.
+fn files(copies: &[(&Path, Copy)], end: u64) -> &'static str {
+    let mut own = copies.iter().flat_map(|(_, copy)| &copy.records);
+    if copies
+        .iter()
+        .any(|(_, copy)| copy.damage.is_some() || copy.base > end)
+    {
+        "unknown"
+    } else if own.all(|entry| entry.seq <= end || entry.session) {
+        "equal"
+    } else {
+        "different"
+    }
+}
+
 pub fn report(dir: &Path, other: Option<&Path>, pair: &str) -> io::Result<String> {
     let mut out = String::new();
     let mut copies = Vec::new();
@@ -146,7 +191,7 @@ pub fn report(dir: &Path, other: Option<&Path>, pair: &str) -> io::Result<String
         return Ok(out);
     };
     let Some(end) = common(&a.history, &b.history) else {
-        out += "common=unknown relation=unknown\n";
+        out += "common=unknown relation=unknown files=unknown\n";
         return Ok(out);
     };
     let relation = match (a.history.last() > end, b.history.last() > end) {
@@ -155,14 +200,17 @@ pub fn report(dir: &Path, other: Option<&Path>, pair: &str) -> io::Result<String
         (false, true) => "first-is-older",
         (true, true) => "divergent",
     };
-    let _ = writeln!(out, "common={end} relation={relation}");
+    let files = files(&copies, end);
+    let _ = writeln!(out, "common={end} relation={relation} files={files}");
     for (dir, copy) in &copies {
-        let own: Vec<_> = copy.records.iter().filter(|r| r.0 > end).collect();
-        for (seq, time, kind) in own.iter().take(SHOWN) {
+        let own: Vec<_> = copy.records.iter().filter(|r| r.seq > end).collect();
+        for entry in own.iter().take(SHOWN) {
             let _ = writeln!(
                 out,
-                "only={dir:?} seq={seq} time={} change={kind}",
-                time / 1_000_000_000
+                "only={dir:?} seq={} time={} change={}",
+                entry.seq,
+                entry.time / 1_000_000_000,
+                entry.kind
             );
         }
         if own.len() > SHOWN {

@@ -1,0 +1,56 @@
+version: "3.8"
+
+# One container whose files follow it to any eligible node. Deploy it with
+# `docker stack deploy -c examples/service.yml app`.
+services:
+  counter:
+    image: busybox:1.37
+    user: "1000:1000"
+    init: true
+    hostname: "{{.Node.Hostname}}"
+    command:
+      - sh
+      - -ec
+      - |
+        umask 077
+        hostname >> /data/starts
+        while true; do sleep 5; done
+    volumes:
+      - type: volume
+        source: files
+        target: /data
+        volume:
+          nocopy: true
+    # A new driver process cannot repair the mount of a running container.
+    # This check then lets Swarm replace the container. It tolerates the
+    # election of a new primary.
+    healthcheck:
+      test: ["CMD-SHELL", "timeout 10 stat /data/. > /dev/null"]
+      interval: 10s
+      timeout: 12s
+      retries: 4
+      start_period: 10s
+    deploy:
+      replicas: 1
+      # Never run the old and the new container at the same time.
+      update_config:
+        order: stop-first
+      restart_policy:
+        condition: any
+        delay: 5s
+      placement:
+        constraints:
+          # `pulsarfs-node` gives this label to nodes with a working driver
+          # of the cluster `prod`, and takes it away from others.
+          - node.labels.pulsarfs == prod
+
+volumes:
+  files:
+    driver: pulsarfs
+    driver_opts:
+      size: 256M
+      inodes: "10000"
+      # Initial owner and mode of the volume directory.
+      uid: "1000"
+      gid: "1000"
+      mode: "0700"

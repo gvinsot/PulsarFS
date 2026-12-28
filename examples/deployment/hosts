@@ -1,0 +1,6 @@
+recovery=automatic lost=30s stable=30s
+m1  roles=data,witness  domain=rack-1
+m2  roles=data,witness  domain=rack-2
+m3  roles=witness       domain=rack-3
+w1  roles=data          domain=rack-4
+w2

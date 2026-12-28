@@ -667,7 +667,7 @@ fn a_divergent_branch_is_kept_and_compared_without_changes() {
     let before = [snapshot(&c.path("kept")), snapshot(&c.path(old))];
     let report = success(&c, &["diagnose", "kept", "lab", old]);
     assert!(
-        report.contains("common=2 relation=divergent"),
+        report.contains("common=2 relation=divergent files=different"),
         "{report}\n{}",
         c.logs()
     );
@@ -686,7 +686,10 @@ fn a_divergent_branch_is_kept_and_compared_without_changes() {
     fs::write(&path, bytes).unwrap();
     let report = success(&c, &["diagnose", "kept", "lab", old]);
     assert!(report.contains("record 3: checksum mismatch"), "{report}");
-    assert!(report.contains("relation=first-is-older"), "{report}");
+    assert!(
+        report.contains("relation=first-is-older files=unknown"),
+        "{report}"
+    );
 }
 
 #[test]

@@ -17,7 +17,7 @@ namespace or volume then requires a write and is refused. The same applies to
 a driver that started during the outage and could not
 [register its node](#volumes-in-use) yet. The driver checks
 the mounted directory against the primary before returning a bind path.
-A detached or replaced mount requires restarting the driver after recovery.
+If its mount is detached or replaced, the driver ends with an error and must start again.
 With [automatic recovery](pool.md#connect-clients), start it with `--pool` instead. Stacks and
 volumes stay the same when roles move to other hosts.
 For fixed roles, use the single-socket setup below.
@@ -25,6 +25,8 @@ Each named volume has [its own limits](files.md#volume-limits), which its contai
 see in `df`.
 
 ## Start the driver on each node
+
+To run it as a service on all machines, use [the installation script](deployment.md). To start it yourself:
 
 Use a test Swarm with rootful Docker Engine and no user namespace remapping.
 The driver must run as root. Containers can use any
@@ -53,7 +55,8 @@ Use an empty mount point. The driver creates
 Docker [discovers the driver by the socket name](https://docs.docker.com/engine/extend/plugin_api/#plugin-discovery).
 An optional last argument sets a different socket path.
 For automatic startup, start the driver after the storage services and
-tunnel are ready and before Docker starts the containers.
+tunnel are ready and before Docker starts the containers. With `NOTIFY_SOCKET`, it tells
+systemd when it is ready (`Type=notify`).
 
 ## Deploy the example
 
@@ -132,9 +135,10 @@ while a container on any node [uses the volume](#volumes-in-use).
 
 Stop the driver with Ctrl+C or SIGTERM after all its containers stop.
 It removes the socket and unmounts the file system.
-If the driver crashes, check that it has stopped before you unmount the
-old mount point and remove the stale plugin socket. Then start it again. The
-containers that used the old mount must also start again.
+If the driver crashes, start it again. It removes the dead mount and the
+socket of the old process, if both belong to PulsarFS and the same user and
+nobody serves them. The containers that used the old mount must also start again,
+for example with [a health check](../examples/service.yml).
 
 ## Volumes in use
 

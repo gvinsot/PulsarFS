@@ -58,6 +58,7 @@ checkout of the default branch before retrying. Keep existing tags immutable.
 | Standby registration, admission and bytes transferred | `cargo test --locked --test standby -- --nocapture` |
 | Journal checkpoints | `cargo test --locked --bin pulsarfs tests::checkpoint::` |
 | FUSE clients during promotion | `cargo test --locked --bin pulsarfs tests::mount::ha::` |
+| Installation script, upgrade and rollback | `cargo test --locked --test deploy` |
 | Docker driver without a daemon | `cargo test --locked --bin pulsarfs docker::tests::` |
 
 List test names with `cargo test --locked -- --list`. When filtering by name,
@@ -180,3 +181,30 @@ restart both stopped services and wait for `access=write copies=2`. Make
 `restore` safe to repeat on error. The test moves the service during the
 outage, checks its original file and refusal of writes, then verifies that
 writes resume on the second node.
+
+## Test an installation
+
+`tests/deploy.rs` runs [`pulsarfs-node`](deployment.md) below a temporary directory with simulated system commands. It needs
+`ssh-keygen`, but neither root nor systemd.
+
+`tests/deployment.sh` checks a real installation. Use an isolated Swarm of virtual machines that you can lose: it kills
+processes and restarts all machines. Install the cluster `prod` with the default paths, keep the directory `site` in `/root`, and
+copy `examples/service.yml` to `/root` on the first manager. For `upgrade`, put another
+version on all machines as `/root/pulsarfs-new`. Then write an executable that runs a command on a machine as root,
+for example `connect`:
+
+```sh
+#!/bin/sh
+node=$1
+shift
+exec ssh -n "root@$node" "$@"
+```
+
+```sh
+for step in install move crash refuse rolling together upgrade secrets clean; do
+    sh tests/deployment.sh ./connect "$step" m1 m2 m3 w1 || break
+done
+```
+
+The steps write lines with acknowledgment and check at the end of each step that none is missing. A restart
+of all machines takes a few minutes.

@@ -32,7 +32,7 @@ pulsarfs node prepare HOST [--preload BYTES_PER_SECOND] [--config FILE]
 pulsarfs node (check|remove) HOST [--config FILE]
 pulsarfs node replace (a|b) HOST [--dry-run] [--config FILE]
 pulsarfs witness DIR PAIR  (third vote, stores no files)
-pulsarfs instance DIR CLUSTER HOST HOST_LIST ROUTES_DIR  (one per machine: takes a role if assigned)
+pulsarfs instance DIR CLUSTER HOST HOST_LIST ROUTES_DIR [GATE_SOCKET]  (one per machine: takes a role if assigned)
 pulsarfs enroll DIR CLUSTER HOST  (optional: create the directory of an instance, prints ID)
 pulsarfs cluster CLUSTER_SOCKET  (roles, eligibility and state of all machines)
 pulsarfs reconfigure DIR PAIR GENERATION HOST_A HOST_B HOST_C  (offline, all three voters stopped)
@@ -1197,13 +1197,14 @@ pub fn run(args: Vec<OsString>) -> io::Result<()> {
                 [text(a)?.into(), text(b)?.into(), text(c)?.into()],
             );
         }
-        ("instance", [cluster, host, list, routes]) => {
+        ("instance", [cluster, host, list, routes, gate @ ..]) if gate.len() < 2 => {
             return crate::cluster::serve(
                 socket,
                 text(cluster)?,
                 text(host)?,
                 Path::new(list),
                 Path::new(routes),
+                gate.first().map(Path::new),
             );
         }
         ("enroll", [cluster, host]) => {
