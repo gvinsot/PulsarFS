@@ -29,6 +29,7 @@ const TICK: Duration = Duration::from_secs(1);
 const HELP: &str = "pulsarfs replica DIR PAIR
 pulsarfs primary DIR PAIR REPLICA_SOCKET
 pulsarfs node DIR PAIR (a|b) PEER_SOCKET WITNESS_SOCKET  (votes decide which copy is primary)
+pulsarfs node replace (a|b) HOST [--dry-run] [--config FILE]
 pulsarfs witness DIR PAIR  (third vote, stores no files)
 pulsarfs instance DIR CLUSTER HOST HOST_LIST ROUTES_DIR  (one per machine: takes a role if assigned)
 pulsarfs enroll DIR CLUSTER HOST [LOST_ID]  (optional: create the directory of an instance, prints ID)
@@ -698,9 +699,10 @@ impl Primary {
             }
             Request::Status => self.status().map(Reply::Status),
             // Fixed roles have no witness that could keep the proof.
-            Request::Degraded(_) | Request::Replace(..) => {
-                Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP))
-            }
+            Request::Degraded(_)
+            | Request::Replace(..)
+            | Request::ReplacementPlan
+            | Request::Install(_) => Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP)),
             request => self.execute(scoped(session, request)),
         }
     }
@@ -1006,6 +1008,13 @@ pub fn run(args: Vec<OsString>) -> io::Result<()> {
     };
     let cmd = text(cmd)?;
     let socket = Path::new(socket);
+    if cmd == "node" && socket == Path::new("replace") {
+        return crate::replace::run(rest);
+    }
+    if cmd == "check-voter" && rest.is_empty() {
+        println!("{:032x}", crate::replace::probe(socket)?);
+        return Ok(());
+    }
     if matches!(cmd, "mount" | "docker" | "watch-locks") {
         let (api, rest) = if socket == Path::new("--ha") {
             let [pair, a, b, rest @ ..] = rest else {

@@ -505,6 +505,9 @@ struct Lead {
 }
 
 struct State {
+    // Until the witness and the survivor agree on the new disk, neither
+    // old nor new peer can form a majority with this copy.
+    pending: Option<u128>,
     ballot: Ballot,
     membership: Option<Membership>,
     roster: Roster,
@@ -560,6 +563,9 @@ impl State {
 
     /// Refuse a sender whose disk was replaced or never authorized.
     fn trusts(&self, message: &Message) -> Result<(), String> {
+        if self.pending.is_some() {
+            return Err("a replacement is pending at the witness".into());
+        }
         let node = message.node;
         let Some(disk) = message.disks[node.slot()] else {
             return Err("the sender has no disk identifier".into());
@@ -610,6 +616,11 @@ impl State {
 
     /// Whether an answer comes from the authorized disk of the other copy.
     fn check_peer(&self, answer: &Answer) -> Result<(), String> {
+        if let Some(disk) = self.pending {
+            return Err(format!(
+                "the other copy has a new disk {disk:032x}, repeat the replacement to finish authorization"
+            ));
+        }
         let (Some(member), Some(copy)) = (self.ballot.member, &answer.copy) else {
             return Err("the other copy did not identify itself".into());
         };
@@ -633,7 +644,8 @@ impl State {
 }
 
 pub struct Authority {
-    dir: PathBuf,
+    pub(crate) dir: PathBuf,
+    pub(crate) instance: u128,
     state: Mutex<State>,
     // Lock `state` first if both are necessary.
     evidence: Mutex<Evidence>,
@@ -740,11 +752,18 @@ impl Authority {
                 stored
             }
         };
+        let pending = match member {
+            Some(id) => load::<u128>(&dir.join(".ha"), "fence")?
+                .filter(|&disk| Some(disk) != roster.disks[id.other().slot()]),
+            None => None,
+        };
         // The time of the last promise is unknown, so assume it was just made.
         let foreign = ballot.primary.is_some() && ballot.primary != member;
         Ok(Self {
             dir: dir.into(),
+            instance: random()?,
             state: Mutex::new(State {
+                pending,
                 membership,
                 roster,
                 verified: false,
@@ -1043,6 +1062,12 @@ impl Authority {
                     if state.ballot.member.is_some() {
                         return Err("only the witness records a replacement".into());
                     }
+                    let slot = message.node.other().slot();
+                    if state.roster.disks[slot]
+                        .is_some_and(|known| known != *disk && Some(known) != message.disks[slot])
+                    {
+                        return Err("the disk has already changed".into());
+                    }
                     self.set_disk(&mut state, message.node.other(), *disk)
                         .map_err(|e| format!("cannot store the replacement: {e}"))
                 }
@@ -1141,6 +1166,39 @@ impl Authority {
         Ok(())
     }
 
+    pub fn peer_disk(&self) -> Option<u128> {
+        let state = self.state.lock().unwrap();
+        state.roster.disks[state.ballot.member?.other().slot()]
+    }
+
+    /// A crash just after the witness answers must never leave the old
+    /// disk able to win with this voter. Persist the intent before sending.
+    pub fn fence(&self, term: u64, disk: u128) -> io::Result<()> {
+        let mut state = self.state.lock().unwrap();
+        if state.ballot.term != term
+            || !state
+                .lead
+                .as_ref()
+                .is_some_and(|l| l.serving && recent(l.witness))
+        {
+            return Err(io::Error::from_raw_os_error(libc::EHOSTUNREACH));
+        }
+        if state.pending.is_some_and(|id| id != disk) {
+            return Err(io::Error::from_raw_os_error(libc::EBUSY));
+        }
+        let peer = state.ballot.member.expect("data node").other();
+        if state.roster.disks[peer.slot()] != Some(disk) {
+            store(&self.dir.join(".ha"), "fence", &disk)?;
+            state.pending = Some(disk);
+            state.synced = false;
+            if let Some(lead) = &mut state.lead {
+                lead.peer = None;
+                lead.peer_votes = false;
+            }
+        }
+        Ok(())
+    }
+
     /// From now on, only this disk holds the other copy. The witness must
     /// already have recorded it.
     pub fn replace(&self, disk: u128) -> io::Result<()> {
@@ -1154,6 +1212,7 @@ impl Authority {
                 lead.peer_votes = false;
             }
         }
+        state.pending = None;
         state.transfer.failure = None;
         eprintln!("node: disk {disk:032x} is authorized as copy {peer}");
         Ok(())
@@ -1843,7 +1902,11 @@ pub fn witness(dir: &Path, pair: &str) -> io::Result<()> {
         thread::spawn(move || {
             let respond = || -> io::Result<()> {
                 configure(&stream, 5)?;
-                let message = decode(&receive(&stream)?)?;
+                let bytes = receive(&stream)?;
+                if bytes == crate::replace::PROBE {
+                    return send(&stream, &encode(&authority.instance)?);
+                }
+                let message = decode(&bytes)?;
                 send(&stream, &encode(&authority.answer(&message))?)
             };
             if let Err(e) = respond() {

@@ -50,6 +50,7 @@ checkout of the default branch before retrying. Keep existing tags immutable.
 | File operations and protocol | `cargo test --locked --bin pulsarfs` |
 | Fixed-role processes and CLI | `cargo test --locked --test cluster` |
 | Elections, partitions and degraded writes | `cargo test --locked --test failover` |
+| Replacement of a host and managed routes | `cargo test --locked --test replace` |
 | Replacement of a disk, transfers and diagnosis | `cargo test --locked --test rebuild` |
 | Instances, assignment of roles and routes | `cargo test --locked --test instance` |
 | Journal checkpoints | `cargo test --locked --bin pulsarfs tests::checkpoint::` |
@@ -85,6 +86,13 @@ One test fills a volume with 128 MiB and 5,000 files, writes to a second one,
 and checks both after compaction, a restart and a transfer to a new replica.
 It also verifies that both working directories remain empty after these reads.
 It needs about 1 GiB in `TMPDIR` and takes one to two minutes on a slow disk.
+
+The [host replacement](replace-host.md) tests in `tests/replace.rs` need
+Python 3, GNU coreutils and flock. They run the deployment script and real
+nodes with simulated SSH, systemd and host inventory. They exercise both
+lost slots, two simultaneous requests, disk checks, an interrupted target,
+a returning old voter and promotion of the new one. Use an isolated
+three-host installation to additionally verify real SSH and user services.
 
 The tests in `tests/rebuild.rs` replace the disk of each copy, as primary and as
 replica, after a compaction with a limited history. They compare contents, links,

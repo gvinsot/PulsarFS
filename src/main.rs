@@ -8,6 +8,7 @@ mod mandate;
 mod mount;
 mod node;
 mod rebuild;
+mod replace;
 mod rpc;
 mod service;
 

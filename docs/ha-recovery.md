@@ -151,6 +151,9 @@ one copy within the limits. See [Examine a different history](#examine-a-differe
 
 ## Replace a lost disk
 
+For a fresh host, [replace the lost node in one command](replace-host.md).
+The following procedure uses a manually prepared disk and existing tunnels.
+
 The primary can rebuild the other copy on an empty disk, whichever of the two is
 lost. You need the remaining copy and the witness, but not the old disk. Clients
 stay connected. In strict mode, reads continue and changes wait for the new copy.
@@ -183,8 +186,9 @@ the primary. This example uses the pair `test` and replaces copy `a`.
 **An empty directory never joins an existing pair without this command.** It has forgotten
 its votes, so it could otherwise help an outdated copy to become primary. `replace` needs the
 primary, the new copy and the witness online. The new copy must present the given
-identifier and the same pair, and must not have been in use as a copy. The witness stores the replacement
-first. From then on, the old disk gets no votes and no data, even if it still
+identifier and the same pair, and must not have been in use as a copy. The survivor
+first blocks votes from the peer, then the witness stores the replacement. From
+then on, the old disk gets no votes and no data, even if it still
 works. After an interruption or an unknown result, run the same command again until it succeeds.
 
 A new copy goes through these steps. It has no vote, serves no client and confirms no

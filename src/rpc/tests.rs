@@ -187,3 +187,21 @@ fn retry_a_lost_read_and_an_explicitly_unexecuted_change() {
         }
     }
 }
+
+#[test]
+fn existing_client_discovers_the_replacement_through_the_witness() {
+    let dir = tempdir().unwrap();
+    let a = dir.path().join("a");
+    let b = dir.path().join("b");
+    let via = dir.path().join("b.via-c");
+    let client = Client::elected("pair", &a, &b).unwrap();
+    let first = endpoint(&a, identity(Id::A, 10), Some(Reply::Done));
+    client.call(Request::Sync).unwrap();
+    assert!(matches!(first.join().unwrap(), Some(Request::Sync)));
+    let wrong = endpoint(&via, identity(Id::A, 11), None);
+    assert!(client.call(Request::Sync).is_err());
+    assert!(wrong.join().unwrap().is_none());
+    let replacement = endpoint(&via, identity(Id::B, 11), Some(Reply::Done));
+    client.call(Request::Sync).unwrap();
+    assert!(matches!(replacement.join().unwrap(), Some(Request::Sync)));
+}

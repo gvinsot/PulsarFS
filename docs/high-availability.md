@@ -93,6 +93,9 @@ mkdir "$lab/mnt"
 pulsarfs mount --ha test "$lab/a/api.sock" "$lab/b/api.sock" "$lab/mnt" &
 ```
 
+For [host replacement](replace-host.md#keep-client-paths-stable), provision
+the two fallback forwards through C alongside the direct routes.
+
 For [Docker Swarm](docker-swarm.md), start the driver on each eligible
 node using its two private forwarding paths.
 

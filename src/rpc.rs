@@ -156,6 +156,7 @@ pub fn needs_write(request: &Request) -> bool {
         | Request::Compact(_)
         | Request::Sync
         | Request::Degraded(_)
+        | Request::Install(_)
         | Request::Replace(..) => true,
         Request::Lease(_, Action::Open(_) | Action::Close(_) | Action::Renew(_) | Action::End)
         | Request::Lookup(_)
@@ -174,6 +175,7 @@ pub fn needs_write(request: &Request) -> bool {
         // know the volumes of this node. Repeating a report is harmless.
         | Request::Report { .. }
         | Request::Sessions(_)
+        | Request::ReplacementPlan
         | Request::Discover => false,
     }
 }
@@ -401,7 +403,21 @@ impl Election {
         }
         let mut candidate = None;
         let mut highest = previous.term;
-        for (id, path) in order {
+        // A managed replacement publishes an independent API forward at
+        // the witness. Try it only if neither original path still serves.
+        let via = order.map(|(id, path)| (id, path.as_os_str().to_owned()));
+        let via = via.map(|(id, mut path)| {
+            path.push(".via-c");
+            (id, PathBuf::from(path))
+        });
+        for (index, (id, path)) in order
+            .into_iter()
+            .chain(via.iter().map(|(id, path)| (*id, path.as_path())))
+            .enumerate()
+        {
+            if index >= 2 && candidate.is_some() {
+                break;
+            }
             let (connection, status) = match self.probe(id, path, deadline) {
                 Ok(result) => result,
                 Err(e) if e.kind() == io::ErrorKind::InvalidData => return Err(e),

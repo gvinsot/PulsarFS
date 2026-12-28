@@ -386,3 +386,29 @@ fn membership_is_durable_and_fences_old_or_conflicting_placements() {
     assert!(!open().answer(&old.allow(1, None)).granted);
     assert_eq!(open().status().term, term);
 }
+
+#[test]
+fn witness_retries_one_replacement_and_rejects_a_stale_competitor() {
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path().join("c");
+    fs::create_dir(&dir).unwrap();
+    let copy = volume(&tmp.path().join("a"), "pair", &[b"x"]);
+    let open = || Authority::open(&dir, "pair", None, false).unwrap();
+    let voter = open();
+    let vote = message(Id::A, 1, Action::Campaign(head(&copy), true));
+    assert!(voter.answer(&vote).granted);
+    let first = message(Id::A, 1, Action::Replace(3));
+    let competing = message(Id::A, 1, Action::Replace(4));
+    assert!(voter.answer(&first).granted);
+    drop(voter);
+    let voter = open();
+    assert!(voter.answer(&first).granted);
+    assert!(!voter.answer(&competing).granted);
+    assert!(voter.answer(&message(Id::A, 1, Action::Resign)).granted);
+    let mut next = message(Id::B, 2, Action::Campaign(head(&copy), false));
+    assert!(!voter.answer(&next).granted);
+    next.disks[1] = Some(4);
+    assert!(!voter.answer(&next).granted);
+    next.disks[1] = Some(3);
+    assert!(voter.answer(&next).granted);
+}

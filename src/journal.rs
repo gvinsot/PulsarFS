@@ -93,7 +93,8 @@ const PARTIAL: &str = ".transfer";
 
 /// Present once votes decide the role of a volume.
 pub const MANDATE: &str = "mandate";
-const MEMBER_FILES: [&str; 6] = [
+const MEMBER_FILES: [&str; 7] = [
+    ".ha",
     MANDATE,
     "mandate.new",
     "proof",
@@ -440,6 +441,10 @@ impl Volume {
     /// Logical size of all volumes, to scale maintenance timeouts.
     pub fn bytes(&self) -> u64 {
         self.tree.bytes()
+    }
+
+    pub fn volume_names(&self) -> Vec<Vec<u8>> {
+        self.tree.volume_names()
     }
 
     pub fn has_lock_sessions(&self) -> bool {

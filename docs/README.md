@@ -34,6 +34,7 @@ a different host or directory.
 | The cluster has no roles, or a machine is missing | [Read the cluster state](cluster.md#monitor-the-cluster) |
 | A write failed or its reply was lost | [Fixed roles](replication.md#if-the-computers-cannot-communicate) or [HA clients](high-availability.md#follow-the-primary-from-a-mount-or-docker) |
 | A voter stopped or the primary is read-only | [Interpret status](high-availability.md#what-each-copy-can-do) and [recover an elected pair](ha-recovery.md#after-a-failure) |
+| A storage host is lost | [Replace it from the survivor](replace-host.md) |
 | The disk of a copy is lost or damaged | [Rebuild it from the other copy](ha-recovery.md#replace-a-lost-disk) |
 | The primary shows `divergent` | [Compare both histories](ha-recovery.md#examine-a-different-history) |
 | A mount or Docker node disappeared | [Inspect sessions](locks.md#exclude-a-lost-client) and [volumes in use](docker-swarm.md#volumes-in-use) |

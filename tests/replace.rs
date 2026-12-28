@@ -1,0 +1,239 @@
+//! Exercise the real deployment script and CLI with disposable SSH hosts.
+//! Only the OS inventory, SSH transport and service manager are simulated.
+mod lab;
+use lab::*;
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
+use std::process::{Command, Output, Stdio};
+use tempfile::tempdir;
+
+struct Hosts(PathBuf);
+impl Drop for Hosts {
+    fn drop(&mut self) {
+        for unit in ["node", "peer", "witness"] {
+            let pid = self.0.join(format!("{unit}.pid"));
+            if let Ok(id) = fs::read_to_string(pid) {
+                let _ = Command::new("kill").arg(id.trim()).status();
+            }
+        }
+    }
+}
+
+fn hosts(c: &Cluster, survivor: &str) -> Hosts {
+    let bin = c.path("bin");
+    fs::create_dir(&bin).unwrap();
+    std::os::unix::fs::symlink(BIN, bin.join("pulsarfs")).unwrap();
+    let script = |name: &str, text: &str| {
+        let path = bin.join(name);
+        fs::write(&path, format!("#!/bin/sh\nset -eu\n{text}\n")).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    };
+    fs::write(c.path("forward.py"), include_bytes!("lab/forward.py")).unwrap();
+    script(
+        "cat",
+        r#"if [ "${1-}" = /etc/machine-id ]; then
+        case "$HOST" in
+            C) echo cccccccccccccccccccccccccccccccc;;
+            D) echo dddddddddddddddddddddddddddddddd;;
+            *) echo aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa;;
+        esac
+    else exec /bin/cat "$@"; fi"#,
+    );
+    script("findmnt", r#"echo "${DISK_OVERRIDE:-$HOST}""#);
+    script("df", r#"echo "disk 1000 100 ${FREE:-9999999999}""#);
+    script(
+        "ssh",
+        r#"shift 4
+        export HOST=$1 HOME=$LAB/home-$1
+        exec sh -c "$2""#,
+    );
+    script(
+        "systemctl",
+        r#"
+        [ "$2" = enable ] || exit 0
+        unit=$4
+        kind=${unit#pulsarfs-}
+        kind=${kind%%-*}
+        pid="$LAB/$kind.pid"
+        if [ -f "$pid" ] && kill -0 "$(cat "$pid")" 2>/dev/null; then exit 0; fi
+        args=$(sed -n 's/^ExecStart=//p' "$HOME/.config/systemd/user/$unit")
+        set -- $args
+        if [ "$1" = ssh ]; then
+            shift
+            set -- python3 "$LAB/forward.py" "$@"
+        fi
+        "$@" </dev/null >>"$LAB/units.log" 2>&1 &
+        echo $! >"$pid"
+    "#,
+    );
+    let cfg = serde_json::json!({
+        "source":c.path(survivor),
+        "witness":{"host":"C","dir":c.path("c")},
+        "targets":[{"host":"D","dir":c.path("fresh"),"machine":"dddddddddddddddddddddddddddddddd","uuid":"d"}]
+    });
+    fs::write(c.path("plan"), cfg.to_string()).unwrap();
+    Hosts(c.path(""))
+}
+
+fn replace(c: &Cluster, lost: &str) -> Command {
+    let mut cmd = Command::new(BIN);
+    cmd.current_dir(c.root.path())
+        .args(["node", "replace", lost, "D", "--config", "plan"])
+        .env("LAB", c.path(""))
+        .env("HOST", "S")
+        .env("HOME", c.path("home-S"))
+        .env("PATH", format!("{}:/usr/bin:/bin", c.path("bin").display()))
+        .env("PULSARFS_FAILPOINT", c.path("target.fail"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    cmd
+}
+
+fn result(c: &Cluster, out: Output) -> String {
+    assert!(
+        out.status.success(),
+        "{out:?}\n{}\n{:?}",
+        c.logs(),
+        fs::read_to_string(c.path("units.log"))
+    );
+    String::from_utf8(out.stdout).unwrap()
+}
+
+fn run(lost: &'static str, degraded: bool) {
+    let mut c = Cluster::at(tempdir().unwrap());
+    let primary = c.writable();
+    let survivor = other(lost);
+    let _hosts = hosts(&c, survivor);
+    c.ok(primary, &["volume", "notes", "8M", "100"]);
+    c.ok(primary, &["create", "notes/file"]);
+    c.ok(primary, &["chmod", "notes/file", "640"]);
+    c.ok(primary, &["append", "notes/file", "before"]);
+    c.ok(primary, &["compact"]);
+    if degraded {
+        c.ok(primary, &["degraded", "allow", "1h"]);
+    }
+    c.proven_after_compaction();
+    c.stop(lost);
+    let old = c.journal(lost);
+    c.wait(survivor, "copies=1");
+    if degraded {
+        c.ok(survivor, &["append", "notes/file", "!"]);
+    } else {
+        c.refused(survivor, &["append", "notes/file", "?"]);
+    }
+    let dry = result(&c, replace(&c, lost).arg("--dry-run").output().unwrap());
+    assert!(
+        dry.contains("notes") && dry.contains("required=") && !c.path("fresh").exists(),
+        "{dry}"
+    );
+    if !degraded {
+        let fail = replace(&c, lost).env("FREE", "1").output().unwrap();
+        assert!(
+            String::from_utf8_lossy(&fail.stderr).contains("insufficient space"),
+            "{fail:?}"
+        );
+        let fail = replace(&c, lost)
+            .env("DISK_OVERRIDE", "D")
+            .output()
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&fail.stderr).contains("independent"),
+            "{fail:?}"
+        );
+        fs::create_dir(c.path("fresh")).unwrap();
+        fs::set_permissions(c.path("fresh"), fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(c.path("fresh/foreign"), "keep").unwrap();
+        let fail = replace(&c, lost).output().unwrap();
+        assert!(
+            String::from_utf8_lossy(&fail.stderr).contains("foreign"),
+            "{fail:?}"
+        );
+        assert_eq!(fs::read(c.path("fresh/foreign")).unwrap(), b"keep");
+        fs::remove_file(c.path("fresh/foreign")).unwrap();
+        assert_eq!(c.ok(survivor, &["cat", "notes/file"]), "before");
+    }
+
+    let first = replace(&c, lost).spawn().unwrap();
+    let second = replace(&c, lost).spawn().unwrap();
+    let outputs = [first, second].map(|child| result(&c, child.wait_with_output().unwrap()));
+    assert!(outputs.iter().any(|o| o.contains("in progress")));
+    for out in outputs {
+        assert!(
+            out.contains("copies=2 synchronous") && out.contains("lag=0"),
+            "{out}"
+        );
+    }
+    let new = "fresh/node";
+    c.ok(survivor, &["append", "notes/file", "after"]);
+    assert_eq!(c.journal(survivor), c.journal(new));
+    c.stop("c");
+    c.ok(survivor, &["append", "notes/file", "C"]);
+    c.start("c");
+    c.proven_after_compaction();
+    c.stop(survivor);
+    c.start(lost);
+    c.wait(new, "role=primary");
+    assert!(!c.status(lost).contains("role=primary"));
+    assert_eq!(c.journal(lost), old);
+    let api = format!("c/.ha/{lost}.api");
+    let read = Command::new(BIN)
+        .current_dir(c.root.path())
+        .args(["cat", &api, "notes/file"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        result(&c, read),
+        if degraded {
+            "before!afterC"
+        } else {
+            "beforeafterC"
+        }
+    );
+    assert_eq!(c.ok(new, &["stat", "notes/file", "mode"]).trim(), "640");
+    c.start(survivor);
+    c.wait(new, "copies=2");
+    c.ok(new, &["append", "notes/file", "D"]);
+    assert_eq!(c.journal(survivor), c.journal(new));
+}
+
+#[test]
+fn replace_a_strict() {
+    run("a", false)
+}
+#[test]
+fn replace_b_degraded() {
+    run("b", true)
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn interrupted_command_and_target_resume_the_same_disk() {
+    let mut c = Cluster::at(tempdir().unwrap());
+    let primary = c.writable();
+    let lost = other(primary);
+    let _hosts = hosts(&c, primary);
+    c.ok(primary, &["create", "file"]);
+    c.ok(primary, &["append", "file", "data"]);
+    c.ok(primary, &["compact"]);
+    c.ok(primary, &["degraded", "allow", "1h"]);
+    c.stop(lost);
+    c.wait(primary, "copies=1");
+    c.arm("target", "received");
+    let out = replace(&c, lost).output().unwrap();
+    assert!(!out.status.success(), "{out:?}");
+    let disk = fs::read(c.path("fresh/disk")).unwrap();
+    assert!(c.path("fresh/node/.transfer").exists(), "{out:?}");
+    c.ok(primary, &["append", "file", "during"]);
+    fs::remove_file(c.path("target.fail")).unwrap();
+    fs::remove_file(c.path("node.pid")).unwrap();
+    result(&c, replace(&c, lost).output().unwrap());
+    assert_eq!(fs::read(c.path("fresh/disk")).unwrap(), disk);
+    assert_eq!(c.journal(primary), c.journal("fresh/node"));
+    assert!(
+        fs::read_to_string(c.path("units.log"))
+            .unwrap()
+            .contains("resumes at byte")
+    );
+}

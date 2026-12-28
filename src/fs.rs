@@ -261,6 +261,9 @@ pub enum Request {
     },
     /// Sessions and Docker nodes, optionally only those that use one volume.
     Sessions(Option<u64>),
+    /// Inspect an elected source and condition a replacement on that inspection.
+    ReplacementPlan,
+    Install(crate::replace::Install),
 }
 
 impl Request {
@@ -336,6 +339,7 @@ pub enum Reply {
     /// changes now, and refuses to remove volumes until the next report.
     Reported(bool),
     Sessions(Vec<Info>),
+    ReplacementPlan(crate::replace::Plan),
 }
 
 // Postcard encodes the first two tags as 0 and 1, exactly like the old
@@ -476,6 +480,24 @@ impl Tree {
 
     pub fn bytes(&self) -> u64 {
         self.volumes.values().map(|v| v.bytes).sum()
+    }
+
+    /// Include the root and every quota domain, even after a rename.
+    pub fn volume_names(&self) -> Vec<Vec<u8>> {
+        self.volumes
+            .keys()
+            .map(|&ino| {
+                if ino == ROOT {
+                    return b"/".to_vec();
+                }
+                let node = &self.nodes[&ino];
+                self.nodes[&node.parent]
+                    .children
+                    .iter()
+                    .find_map(|(name, &child)| (child == ino).then(|| name.clone()))
+                    .unwrap_or_else(|| format!("#inode-{ino}").into_bytes())
+            })
+            .collect()
     }
 
     /// Older checkpoint formats only know a root volume with default limits.
@@ -920,6 +942,8 @@ impl Tree {
             | Request::Discover
             | Request::Status
             | Request::Degraded(_)
+            | Request::ReplacementPlan
+            | Request::Install(_)
             | Request::Replace(..) => Err(libc::EINVAL),
         }
     }
