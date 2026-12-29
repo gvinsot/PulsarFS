@@ -219,6 +219,44 @@ fn send(driver: &mut Driver, method: &str, name: &str, id: &str) -> std::io::Res
 }
 
 #[test]
+fn discovery_continues_after_an_entire_page_of_non_volume_names() {
+    let tmp = tempdir().unwrap();
+    let socket = tmp.path().join("api.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let server = thread::spawn(move || {
+        let respond = |reply: Reply| -> Request {
+            let (stream, _) = listener.accept().unwrap();
+            let request = rpc::decode(&rpc::receive(&stream).unwrap()).unwrap();
+            let result: crate::fs::Result<_> = Ok(reply);
+            rpc::send(&stream, &rpc::encode(&result).unwrap()).unwrap();
+            request
+        };
+        assert!(matches!(respond(directory(2)), Request::Lookup(entry)
+            if entry.parent == ROOT && entry.name == NAMESPACE.as_bytes()));
+        let first = vec![
+            (b".".to_vec(), 2, Kind::Directory),
+            (b"..".to_vec(), ROOT, Kind::Directory),
+            (b"alias".to_vec(), 3, Kind::Symlink),
+            (b"b\xff".to_vec(), 4, Kind::Directory),
+        ];
+        assert!(matches!(
+            respond(Reply::Entries(first, true)),
+            Request::List {
+                ino: 2,
+                after: None
+            }
+        ));
+        let last = vec![(b"docs".to_vec(), 5, Kind::Directory)];
+        assert!(matches!(respond(Reply::Entries(last, false)),
+            Request::List { ino: 2, after: Some(name) } if name == b"b\xff"));
+    });
+    let mut out = Vec::new();
+    super::discover(&rpc::Client::fixed(&socket).unwrap(), &[], &mut out).unwrap();
+    assert_eq!(out, b"docs=5\n");
+    server.join().unwrap();
+}
+
+#[test]
 fn attachment_requires_an_explicit_unambiguous_selection() {
     let default = Path::new("/run/docker/plugins/pulsarfs.sock");
     let (plugin, volumes) = configuration(&[]).unwrap();

@@ -36,6 +36,7 @@ a different host or directory.
 | Situation | Where to look |
 | --- | --- |
 | The cluster has no roles, or a machine is missing | [Read the cluster state](cluster.md#monitor-the-cluster) |
+| You need to identify a Docker volume before reconnecting | [List volumes locally or over SSH](docker-local.md#lister-les-volumes-et-vérifier-leur-identité) (français) or [check saved inode numbers](docker-swarm.md#attach-existing-volumes-on-a-client) |
 | A write failed or its reply was lost | [Fixed roles](replication.md#if-the-computers-cannot-communicate) or [HA clients](high-availability.md#follow-the-primary-from-a-mount-or-docker) |
 | A voter stopped or the primary is read-only | [Interpret status](high-availability.md#what-each-copy-can-do) and [recover an elected pair](ha-recovery.md#after-a-failure) |
 | A storage host is lost | [Replace it from the survivor](replace-host.md) |

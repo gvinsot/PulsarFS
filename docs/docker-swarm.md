@@ -64,15 +64,28 @@ systemd when it is ready (`Type=notify`).
 ### Attach existing volumes on a client
 
 The [local launcher](docker-local.md#rattacher-plusieurs-volumes-avec-un-seul-tunnel)
-uses `--attach NAME=INO ...` on the second host. To start the driver manually
-in this mode, obtain each directory's inode from the primary. For example,
-on B with the driver stopped, the forwarded socket in `$api` and an existing
-volume named `notes` on A, run
+uses `--attach NAME=INO ...` on the second host. To see the names and inode
+numbers available on A, run the following on B with the forwarded socket
+in `$api`. This read-only command also accepts the same `--ha` and `--pool`
+arguments as the driver. It needs no mount and lists all Docker volumes
+on the storage pair, including those outside a running driver's selection.
 
 ```sh
-ino=$(target/release/pulsarfs stat "$api" /.pulsarfs-docker/notes ino) &&
-sudo target/release/pulsarfs docker "$api" /srv/pulsarfs --attach "notes=$ino"
+target/release/pulsarfs docker-volumes "$api"
 ```
+
+Each line has the form `NAME=INO`. To select one existing volume, for
+example `notes`, stop the driver on B and run
+
+```sh
+binding=$(target/release/pulsarfs docker-volumes "$api" notes) &&
+sudo target/release/pulsarfs docker "$api" /srv/pulsarfs --attach "$binding"
+```
+
+To check a saved selection on the same pair, pass the saved `NAME=INO`
+arguments to `docker-volumes`. It checks every name before printing the
+bindings in the supplied order. A missing, duplicate or replaced volume
+fails the command. Inode numbers can coincide on different pairs.
 
 The driver checks every name and inode before opening the plugin socket.
 Docker can list and mount only the selected volumes. A create request can reuse

@@ -60,7 +60,7 @@ checkout of the default branch before retrying. Keep existing tags immutable.
 | FUSE clients during promotion | `cargo test --locked --bin pulsarfs tests::mount::ha::` |
 | Installation script, upgrade and rollback | `cargo test --locked --test deploy` |
 | Docker driver without a daemon | `cargo test --locked --bin pulsarfs docker::tests::` |
-| Docker client launcher and SSH cleanup | `cargo test --locked --test cluster docker_client_` |
+| Docker volume discovery, client launcher and SSH cleanup | `cargo test --locked --test cluster docker_` |
 
 List test names with `cargo test --locked -- --list`. When filtering by name,
 check that at least one test ran. To see the output from one process test, run
@@ -92,8 +92,10 @@ lets it return. The Docker tests in `src/docker/tests.rs` restart a
 driver, the primary and a node while a container uses an empty volume. They use a real
 primary and replica without a Docker daemon. They also check volume selection,
 replacement under the same name and cleanup after a change of selection.
-The launcher test in `tests/cluster.rs` checks one and several volumes against
-a real storage pair with simulated SSH, sudo, FUSE driver and Docker commands.
+The launcher tests in `tests/cluster.rs` check local and remote discovery,
+saved inode numbers across a restart, refusal of replacements and tunnel
+cleanup against a real storage pair with simulated SSH, sudo, FUSE driver
+and Docker commands.
 
 The other tests include hard links, symbolic links, path traversal limits, sparse
 files, limits per volume, owners and permissions, quota reclamation, journal corruption, interrupted compaction,

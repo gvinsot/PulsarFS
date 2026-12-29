@@ -109,6 +109,122 @@ fn logs(root: &Path, name: &str) -> Vec<Vec<u8>> {
 }
 
 #[test]
+fn docker_volumes_lists_only_bindable_directories_and_checks_saved_inodes() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let b = replica(root);
+    let a = primary(root);
+    let list = ["docker-volumes"];
+    assert!(ok(root, &list).is_empty());
+    // Discovery must not create the namespace or follow it through a link.
+    ok(root, &["mkdir", "/elsewhere"]);
+    ok(root, &["mkdir", "/elsewhere/decoy"]);
+    ok(root, &["symlink", "/elsewhere", "/.pulsarfs-docker"]);
+    assert!(!run(root, &list).status.success());
+    assert!(!run(root, &["docker-volumes", "decoy"]).status.success());
+    ok(root, &["rm", "/.pulsarfs-docker"]);
+    ok(root, &["mkdir", "/.pulsarfs-docker"]);
+    ok(root, &["volume", "/.pulsarfs-docker/photos-2"]);
+    // Older volumes are ordinary directories with shared limits.
+    ok(root, &["mkdir", "/.pulsarfs-docker/Notes_1.log"]);
+    ok(root, &["mkdir", "/.pulsarfs-docker/hidden\nfake=42"]);
+    ok(root, &["create", "/.pulsarfs-docker/file"]);
+    ok(root, &["symlink", "photos-2", "/.pulsarfs-docker/link"]);
+    let binding = |name: &str| {
+        let path = format!("/.pulsarfs-docker/{name}");
+        let ino = String::from_utf8(ok(root, &["stat", &path, "ino"])).unwrap();
+        format!("{name}={}", ino.trim())
+    };
+    let notes = binding("Notes_1.log");
+    let photos = binding("photos-2");
+    let before = logs(root, "a");
+    assert_eq!(ok(root, &list), format!("{notes}\n{photos}\n").as_bytes());
+    assert_eq!(
+        ok(root, &["docker-volumes", &photos, "Notes_1.log"]),
+        format!("{photos}\n{notes}\n").as_bytes()
+    );
+    for bad in [
+        "missing",
+        "link",
+        "file",
+        "../elsewhere",
+        "photos-2",
+        "photos-2=0",
+    ] {
+        let output = run(root, &["docker-volumes", &photos, bad]);
+        assert!(!output.status.success(), "{bad}");
+        assert!(output.stdout.is_empty(), "{bad}");
+    }
+    assert_eq!(logs(root, "a"), before);
+
+    drop(a);
+    let _a = primary(root);
+    assert_eq!(
+        ok(root, &["docker-volumes", &photos]),
+        format!("{photos}\n").as_bytes()
+    );
+    ok(root, &["rmdir", "/.pulsarfs-docker/photos-2"]);
+    ok(root, &["volume", "/.pulsarfs-docker/photos-2"]);
+    let replaced = run(root, &["docker-volumes", &notes, &photos]);
+    assert!(!replaced.status.success());
+    assert!(replaced.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&replaced.stderr).contains("photos-2 changed"));
+    let new = binding("photos-2");
+    assert_ne!(photos, new);
+    drop(b);
+    assert_eq!(ok(root, &list), format!("{notes}\n{new}\n").as_bytes());
+}
+
+#[test]
+fn docker_client_lists_local_volumes_without_sudo_ssh_or_a_driver() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    fs::create_dir(root.join("release")).unwrap();
+    symlink(BIN, root.join("release/pulsarfs")).unwrap();
+    let launch = |args: &[&str]| {
+        Command::new("sh")
+            .arg("-c")
+            .arg(
+                r#"
+cargo() { test "$*" = "build --locked --release"; }
+sudo() { exit 90; }
+ssh() { exit 91; }
+. scripts/docker-local.sh
+"#,
+            )
+            .arg("sh")
+            .args(args)
+            .env("HOME", root)
+            .env("CARGO_TARGET_DIR", root)
+            .output()
+            .unwrap()
+    };
+    for args in [
+        "--list host extra",
+        "--list -bad",
+        "--connect host",
+        "--connect host ../name",
+        "--connect host name=",
+        "--connect host name=1=2",
+    ] {
+        let out = launch(&args.split_whitespace().collect::<Vec<_>>());
+        assert_eq!(out.status.code(), Some(1), "{args}: {out:?}");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("docker-local:"));
+    }
+    let _b = replica(root);
+    let _a = primary(root);
+    ok(root, &["mkdir", "/.pulsarfs-docker"]);
+    ok(root, &["volume", "/.pulsarfs-docker/app"]);
+    fs::create_dir(root.join(".pulsarfs-local")).unwrap();
+    symlink(root.join("a"), root.join(".pulsarfs-local/primary")).unwrap();
+    let listed = launch(&["--list"]);
+    assert!(listed.status.success(), "{listed:?}");
+    assert_eq!(listed.stdout, ok(root, &["docker-volumes", "app"]));
+}
+
+#[test]
 fn docker_client_attaches_only_an_existing_remote_volume_and_closes_the_tunnel() {
     use std::os::unix::fs::{PermissionsExt, symlink};
     use std::os::unix::net::UnixListener;
@@ -116,7 +232,7 @@ fn docker_client_attaches_only_an_existing_remote_volume_and_closes_the_tunnel()
     let tmp = tempdir().unwrap();
     let root = tmp.path();
     let _b = replica(root);
-    let _a = primary(root);
+    let a = primary(root);
     ok(root, &["mkdir", "/.pulsarfs-docker"]);
     ok(root, &["volume", "/.pulsarfs-docker/notes"]);
     ok(root, &["volume", "/.pulsarfs-docker/photos-2"]);
@@ -159,6 +275,15 @@ done
     .unwrap();
     fs::set_permissions(driver, fs::Permissions::from_mode(0o700)).unwrap();
     let run_client = |volumes: &[&str], refused: &str| {
+        let action = if volumes.is_empty() {
+            "--list"
+        } else {
+            "--connect"
+        };
+        let names: Vec<_> = volumes
+            .iter()
+            .map(|arg| arg.split('=').next().unwrap())
+            .collect();
         let _socket = UnixListener::bind(root.join("ready")).unwrap();
         let out = Command::new("sh")
             .arg("-c")
@@ -181,6 +306,7 @@ docker() {
     if [ "$5" = "$LAST" ]; then touch "$HOME/attached"; fi
 }
 sudo() {
+    if [ "$COUNT" = 0 ]; then exit 90; fi
     case "$1" in
         test|mkdir) return 0 ;;
         docker) echo "linux []" ;;
@@ -197,30 +323,38 @@ sudo() {
 . scripts/docker-local.sh
 "#,
             )
-            .args(["sh", "--connect", "alice@machine-a"])
+            .args(["sh", action, "alice@machine-a"])
             .args(volumes)
             .env("HOME", root)
             .env("CARGO_TARGET_DIR", root)
             .env("REFUSED", refused)
             .env("COUNT", volumes.len().to_string())
-            .env("LAST", volumes.last().unwrap())
+            .env("LAST", names.last().copied().unwrap_or_default())
             .output()
             .unwrap();
         let closed = fs::read_to_string(root.join("closed")).unwrap_or_else(|_| panic!("{out:?}"));
         assert!(!Path::new(closed.trim()).parent().unwrap().exists());
         assert!(!root.join(".pulsarfs-local").exists());
-        if volumes.contains(&"missing") {
+        if volumes.is_empty() || (!out.status.success() && refused.is_empty()) {
             assert!(root.join("ready").exists());
             assert!(!root.join("requests").exists());
         } else {
             let requests = fs::read_to_string(root.join("requests")).unwrap();
-            assert_eq!(requests.lines().collect::<Vec<_>>(), volumes);
+            assert_eq!(requests.lines().collect::<Vec<_>>(), names);
         }
         for name in ["ready", "plugin", "closed", "attached", "requests"] {
             let _ = fs::remove_file(root.join(name));
         }
         out
     };
+    let listed = run_client(&[], "");
+    assert!(listed.status.success(), "{listed:?}");
+    assert_eq!(listed.stdout, ok(root, &["docker-volumes"]));
+    let listed = String::from_utf8(listed.stdout).unwrap();
+    let photos = listed
+        .lines()
+        .find(|line| line.starts_with("photos-2="))
+        .unwrap();
     let missing = run_client(&["notes", "missing"], "");
     assert!(!missing.status.success());
     assert!(String::from_utf8_lossy(&missing.stderr).contains("Cannot reach volume missing"));
@@ -230,12 +364,22 @@ sudo() {
     let connected = run_client(&["notes"], "");
     assert!(connected.status.success(), "{connected:?}");
     assert_eq!(connected.stdout, b"PulsarFS ready: notes\n");
-    let both = run_client(&["notes", "photos-2"], "");
+    let both = run_client(&["notes", photos], "");
     assert!(both.status.success(), "{both:?}");
     assert_eq!(
         both.stdout,
         b"PulsarFS ready: notes\nPulsarFS ready: photos-2\n"
     );
+    ok(root, &["rmdir", "/.pulsarfs-docker/photos-2"]);
+    ok(root, &["volume", "/.pulsarfs-docker/photos-2"]);
+    let stale = run_client(&["notes", photos], "");
+    assert!(!stale.status.success());
+    assert!(String::from_utf8_lossy(&stale.stderr).contains("photos-2 changed"));
+    assert!(stale.stdout.is_empty());
+    drop(a);
+    let offline = run_client(&[], "");
+    assert!(!offline.status.success());
+    assert!(offline.stdout.is_empty());
 }
 
 #[test]

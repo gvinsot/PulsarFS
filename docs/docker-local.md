@@ -70,7 +70,8 @@ restent accessibles aux administrateurs de B et donnent accès à tous les
 volumes de la machine A.
 
 Dans le dossier du projet sur B, remplacez `alice@machine-a` par votre
-destination SSH et `pfs-demo` par le nom du volume existant.
+destination SSH et `pfs-demo` par le nom du volume existant. Vous pouvez
+d’abord [lister les volumes de A](#lister-les-volumes-et-vérifier-leur-identité).
 
 ```sh
 sh scripts/docker-local.sh --connect alice@machine-a pfs-demo
@@ -78,8 +79,8 @@ sh scripts/docker-local.sh --connect alice@machine-a pfs-demo
 
 Le script ouvre le tunnel SSH, vérifie le volume sur A et démarre le pilote
 sur B. Il rattache le volume à Docker et affiche `PulsarFS ready: pfs-demo`.
-**Gardez ce terminal ouvert.** Utilisez toujours
-`--connect` sur B. Sans cette option, le script démarre un stockage indépendant.
+**Gardez ce terminal ouvert.** Pour monter un volume de A sur B, utilisez
+`--connect`. Sans argument, le script démarre un stockage indépendant.
 
 Dans un autre terminal sur B, relisez le fichier écrit sur A.
 
@@ -94,6 +95,36 @@ dans ce même volume sur les deux machines. Les deux copies restent sur A.
 Si A ou la connexion SSH s’arrête, B perd l’accès aux fichiers.
 Pour répartir les copies dès la création, consultez le
 [guide de réplication sur deux machines](two-hosts.md).
+
+### Lister les volumes et vérifier leur identité
+
+Sur B, cette commande affiche les volumes de A puis ferme le tunnel SSH.
+Elle fonctionne sans Docker, FUSE ni `sudo` sur B. Il faut le projet,
+les outils de compilation et le même accès SSH que pour `--connect`.
+
+```sh
+sh scripts/docker-local.sh --list alice@machine-a
+```
+
+Sur A, utilisez `sh scripts/docker-local.sh --list` avec le compte qui a
+démarré le stockage. Les deux commandes lisent le stockage de A sans
+créer de volume. Chaque ligne donne le nom et le numéro d’inode du
+répertoire, par exemple `pfs-demo=3`. Une liste vide signifie qu’aucun
+volume Docker n’est disponible.
+
+Pour retrouver le même volume après une coupure, conservez la ligne
+obtenue et réutilisez-la sur B à chaque connexion. Remplacez `3` par le
+numéro que vous avez vérifié sur A.
+
+```sh
+sh scripts/docker-local.sh --connect alice@machine-a pfs-demo=3
+```
+
+Si A a supprimé puis recréé le volume, la commande échoue avant de lancer
+le pilote. Vérifiez le contenu sur A avant d’accepter le nouveau numéro.
+Un numéro d’inode n’a de sens que sur le même stockage. Vérifiez aussi
+la destination SSH, car deux stockages indépendants peuvent attribuer le
+même numéro.
 
 ### Rattacher plusieurs volumes avec un seul tunnel
 
@@ -116,9 +147,10 @@ indiqué et le terminal sur A. Si Docker refuse l’un des volumes, le script
 arrête le pilote et ferme le tunnel. Les noms déjà enregistrés dans Docker
 sur B peuvent rester en place. Corrigez la cause et relancez la commande.
 
-Si un volume est supprimé puis recréé sur A sous le même nom, le pilote
-sur B refuse de monter son remplaçant. Vérifiez le contenu sur A avant de
-relancer `--connect` sur B pour accepter le nouveau volume.
+Vous pouvez combiner les deux formes, par exemple `pfs-demo=3 photos`.
+Avec le nom seul, le script prend le volume présent au moment de la
+connexion. Dans les deux cas, le pilote refuse tout remplacement pendant
+la session.
 
 ## Arrêter et reprendre
 

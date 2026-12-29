@@ -8,7 +8,7 @@
 mod local;
 mod stale;
 
-use crate::fs::{Change, Entry, Ids, Kind, Limits, NAMESPACE, New, Reply, Request as Op};
+use crate::fs::{Change, Entry, Ids, Kind, Limits, NAMESPACE, New, ROOT, Reply, Request as Op};
 use crate::rpc::{Client, invalid};
 use crate::{mount, service};
 use axum::body::Bytes;
@@ -19,8 +19,8 @@ use local::Local;
 use rustix::fs::{AtFlags, Mode, OFlags, mkdirat, openat, statat};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashMap};
-use std::ffi::OsString;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io;
 use std::os::linux::net::SocketAddrExt;
@@ -58,6 +58,90 @@ fn valid_name(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
 }
 
+/// A bare name is allowed only during discovery. The driver always needs
+/// an explicit inode so it cannot silently accept a replacement.
+fn binding(arg: &OsStr) -> io::Result<(&str, Option<u64>)> {
+    let arg = arg.to_str().ok_or_else(|| invalid("invalid volume name"))?;
+    let (name, ino) = match arg.split_once('=') {
+        None => (arg, None),
+        Some((name, value)) => {
+            let ino = value.parse::<u64>().map_err(invalid)?;
+            if ino == 0 {
+                return Err(invalid("invalid volume inode"));
+            }
+            (name, Some(ino))
+        }
+    };
+    if !valid_name(name) {
+        return Err(invalid("invalid volume name"));
+    }
+    Ok((name, ino))
+}
+
+/// Look up a single component without following symbolic links.
+fn directory_inode(api: &Client, parent: u64, name: &str) -> io::Result<u64> {
+    let entry = Entry {
+        parent,
+        name: name.into(),
+    };
+    let Reply::Attr(attr) = api.call(Op::Lookup(entry))? else {
+        return Err(invalid("expected PulsarFS directory attributes"));
+    };
+    if attr.kind != Kind::Directory {
+        return Err(invalid(format!("{name} is not a PulsarFS directory")));
+    }
+    Ok(attr.ino)
+}
+
+/// Discover Docker bindings without opening a mount or registering a node.
+/// A named selection is verified in full before emitting any bindings.
+pub(crate) fn discover(
+    api: &Client,
+    names: &[OsString],
+    mut out: impl io::Write,
+) -> io::Result<()> {
+    let parent = match directory_inode(api, ROOT, NAMESPACE) {
+        Err(e) if names.is_empty() && e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        result => result?,
+    };
+    if names.is_empty() {
+        return service::read_dir(
+            parent,
+            |op| api.call(op),
+            |name, ino, kind| {
+                if kind == Kind::Directory
+                    && let Ok(name) = str::from_utf8(name)
+                    && valid_name(name)
+                {
+                    writeln!(out, "{name}={ino}")?;
+                }
+                Ok(())
+            },
+        );
+    }
+
+    let mut seen = HashSet::new();
+    let mut pins = Vec::new();
+    for arg in names {
+        let (name, expected) = binding(arg)?;
+        if !seen.insert(name) {
+            return Err(invalid(format!("duplicate volume {name}")));
+        }
+        let ino = directory_inode(api, parent, name)
+            .map_err(|e| invalid(format!("Cannot reach volume {name}: {e}")))?;
+        if expected.is_some_and(|pin| pin != ino) {
+            return Err(invalid(format!(
+                "PulsarFS volume {name} changed, verify it before reconnecting"
+            )));
+        }
+        pins.push((name, ino));
+    }
+    for (name, ino) in pins {
+        writeln!(out, "{name}={ino}")?;
+    }
+    Ok(())
+}
+
 /// A client can attach an existing selection without managing its lifecycle.
 /// Pin the inodes the launcher saw before Docker could issue any requests.
 enum Volumes {
@@ -85,15 +169,10 @@ fn configuration(args: &[OsString]) -> io::Result<(&Path, Volumes)> {
         _ => return Err(invalid("expected --attach NAME=INO ...")),
     };
     let mut pins = BTreeMap::new();
-    for binding in bindings {
-        let (name, ino) = binding
-            .to_str()
-            .and_then(|s| s.split_once('='))
-            .ok_or_else(|| invalid("expected NAME=INO"))?;
-        let ino = ino.parse::<u64>().map_err(invalid)?;
-        if !valid_name(name) || ino == 0 {
-            return Err(invalid("invalid volume name or inode"));
-        }
+    for arg in bindings {
+        let (name, Some(ino)) = binding(arg)? else {
+            return Err(invalid("expected NAME=INO"));
+        };
         if pins.insert(name.to_string(), ino).is_some() {
             return Err(invalid(format!("duplicate volume {name}")));
         }
@@ -316,17 +395,11 @@ impl Driver {
     /// A local directory, even one with the right name, is never sufficient
     /// evidence for a new container binding.
     fn lookup(&self, name: &str, path: &Path) -> io::Result<u64> {
-        let lookup = Op::Lookup(Entry {
-            parent: self.handle.metadata()?.ino(),
-            name: name.as_bytes().into(),
-        });
-        let Reply::Attr(volume) = self.api.call(lookup)? else {
-            return Err(invalid("expected PulsarFS volume attributes"));
-        };
-        if volume.kind != Kind::Directory || self.directory(name, path)?.ino() != volume.ino {
+        let ino = directory_inode(&self.api, self.handle.metadata()?.ino(), name)?;
+        if self.directory(name, path)?.ino() != ino {
             return Err(invalid("PulsarFS volume changed"));
         }
-        Ok(volume.ino)
+        Ok(ino)
     }
 
     fn mount(&mut self, name: &str, id: &str, path: &Path) -> io::Result<()> {

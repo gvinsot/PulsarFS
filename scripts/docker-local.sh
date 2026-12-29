@@ -1,5 +1,5 @@
 #!/bin/sh
-# Serve a local pair or connect a second Docker host. See docs/docker-local.md.
+# Serve, discover or attach Docker volumes. See docs/docker-local.md.
 set -eu
 
 fail() {
@@ -7,39 +7,55 @@ fail() {
     exit 1
 }
 
-mount=/srv/pulsarfs-local
+usage() {
+    fail "Usage: sh scripts/docker-local.sh [--list [USER@HOST] | --connect USER@HOST NAME[=INO] ...]"
+}
+
+action=serve
+host=
 if [ "$#" -ne 0 ]; then
-    [ "$#" -ge 3 ] && [ "$1" = --connect ] ||
-        fail "Usage: sh scripts/docker-local.sh [--connect USER@HOST VOLUME ...]"
-    host=$2
-    shift 2
+    case "$1" in
+        --list) [ "$#" -le 2 ] || usage; action=list ;;
+        --connect) [ "$#" -ge 3 ] || usage; action=connect ;;
+        *) usage ;;
+    esac
+    shift
+fi
+if [ "$#" -ne 0 ]; then
+    host=$1
+    shift
     case "$host" in ''|-*) fail "Expected an SSH destination" ;; esac
     for volume do
-        case "$volume" in
+        case "${volume%%=*}" in
             ''|[!a-zA-Z0-9]*|*[!a-zA-Z0-9_.-]*) fail "Invalid Docker volume name" ;;
+        esac
+        case "$volume" in
+            *=|*=*[!0-9]*) fail "Expected a numeric volume inode" ;;
         esac
     done
     command -v ssh >/dev/null || fail "Install the OpenSSH client"
-    mount=/srv/pulsarfs-client
 fi
 
 plugin=/run/docker/plugins/pulsarfs.sock
-sudo test -c /dev/fuse || fail "FUSE is required (/dev/fuse)"
-info=$(sudo docker info --format '{{.OSType}} {{.SecurityOptions}}')
-case "$info" in
-    *rootless*|*userns*) fail "Use rootful Docker without user namespace remapping" ;;
-    linux*) ;;
-    *) fail "Use a local Linux Docker Engine" ;;
-esac
-sudo test ! -e "$plugin" ||
-    fail "A PulsarFS driver socket already exists on this host"
+if [ "$action" != list ]; then
+    sudo test -c /dev/fuse || fail "FUSE is required (/dev/fuse)"
+    info=$(sudo docker info --format '{{.OSType}} {{.SecurityOptions}}')
+    case "$info" in
+        *rootless*|*userns*) fail "Use rootful Docker without user namespace remapping" ;;
+        linux*) ;;
+        *) fail "Use a local Linux Docker Engine" ;;
+    esac
+    sudo test ! -e "$plugin" ||
+        fail "A PulsarFS driver socket already exists on this host"
+fi
 
 cargo build --locked --release
 bin=${CARGO_TARGET_DIR:-target}/release/pulsarfs
-sudo mkdir -p /run/docker/plugins
 
 umask 077
-if [ "$#" -ne 0 ]; then
+data=$HOME/.pulsarfs-local
+api=$data/primary/api.sock
+if [ -n "$host" ]; then
     # One private master per run. Discover A's home without guessing its path
     # or asking the user to authenticate twice.
     tunnel=$(mktemp -d /tmp/pulsarfs.XXXXXXXX)
@@ -61,22 +77,31 @@ if [ "$#" -ne 0 ]; then
         *) fail "Expected an absolute remote socket path" ;;
     esac
     ssh -S "$control" -O forward -L "$api:$remote" -- "$host"
-    # Replace each name in the argument list with the identity seen through
-    # the tunnel. Resolve them all before starting the privileged driver.
-    for volume do
-        ino=$("$bin" stat "$api" "/.pulsarfs-docker/$volume" ino) ||
-            fail "Cannot reach volume $volume on $host. Check the name and the local launcher there."
-        shift
-        set -- "$@" "$volume=$ino"
-    done
-    sudo sh scripts/docker-attach.sh "$bin" "$api" "$mount" "$plugin" "$@"
+fi
+
+if [ "$action" = list ]; then
+    "$bin" docker-volumes "$api"
     exit 0
 fi
 
+sudo mkdir -p /run/docker/plugins
+if [ "$action" = connect ]; then
+    # Verify the full selection before starting the privileged driver.
+    bindings=$("$bin" docker-volumes "$api" "$@") ||
+        fail "Check the selected volumes and the local launcher on $host."
+    set --
+    while IFS= read -r binding; do
+        set -- "$@" "$binding"
+    done <<EOF
+$bindings
+EOF
+    sudo sh scripts/docker-attach.sh "$bin" "$api" /srv/pulsarfs-client "$plugin" "$@"
+    exit 0
+fi
+
+mount=/srv/pulsarfs-local
 sudo mkdir -p "$mount"
-data=$HOME/.pulsarfs-local
 mkdir -p "$data"
-api=$data/primary/api.sock
 replica=
 primary=
 

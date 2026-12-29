@@ -55,6 +55,7 @@ pulsarfs fence API_SOCKET ID  (exclude a lost session or node: frees its locks a
 pulsarfs reclaim DIR PAIR REPLICA_SOCKET  (offline: ignores open files, unmount all clients first)
 pulsarfs mount API MOUNTPOINT [--allow-other]  (default as root)
 pulsarfs docker API MOUNTPOINT [PLUGIN_SOCKET] [--attach NAME=INO ...]
+pulsarfs docker-volumes API [NAME[=INO] ...]  (list or verify volumes, prints NAME=INO)
   API is API_SOCKET, --ha PAIR A_API_SOCKET B_API_SOCKET or --pool PAIR POOL_FILE
 pulsarfs (sync|history) API_SOCKET
 pulsarfs quota API_SOCKET [PATH]
@@ -1062,23 +1063,43 @@ fn append(socket: &Path, ino: u64) -> io::Result<()> {
     }
 }
 
-fn list(socket: &Path, ino: u64) -> io::Result<()> {
-    let mut out = io::stdout().lock();
+/// Stream a directory one page at a time. Advance past the last entry even
+/// when the caller ignores every name on the page.
+pub(crate) fn read_dir(
+    ino: u64,
+    mut request: impl FnMut(Request) -> io::Result<Reply>,
+    mut visit: impl FnMut(&[u8], u64, crate::fs::Kind) -> io::Result<()>,
+) -> io::Result<()> {
     let mut after = None;
     loop {
-        let skip = if after.is_none() { 2 } else { 0 };
-        let Reply::Entries(entries, more) = call(socket, Request::List { ino, after })? else {
+        let Reply::Entries(entries, more) = request(Request::List { ino, after })? else {
             return Err(invalid("expected entries"));
         };
-        for (name, _, _) in &entries[skip..] {
-            out.write_all(name)?;
-            out.write_all(b"\n")?;
+        for (name, id, kind) in &entries {
+            if name != b"." && name != b".." {
+                visit(name, *id, *kind)?;
+            }
         }
         if !more {
             return Ok(());
         }
-        after = entries.into_iter().last().map(|(name, _, _)| name);
+        let Some((last, _, _)) = entries.into_iter().last() else {
+            return Err(invalid("empty directory page"));
+        };
+        after = Some(last);
     }
+}
+
+fn list(socket: &Path, ino: u64) -> io::Result<()> {
+    let mut out = io::stdout().lock();
+    read_dir(
+        ino,
+        |op| call(socket, op),
+        |name, _, _| {
+            out.write_all(name)?;
+            out.write_all(b"\n")
+        },
+    )
 }
 
 pub fn run(args: Vec<OsString>) -> io::Result<()> {
@@ -1106,7 +1127,7 @@ pub fn run(args: Vec<OsString>) -> io::Result<()> {
         println!("{:032x}", crate::replace::probe(socket)?);
         return Ok(());
     }
-    if matches!(cmd, "mount" | "docker" | "watch-locks") {
+    if matches!(cmd, "mount" | "docker" | "docker-volumes" | "watch-locks") {
         let (api, rest) = if socket == Path::new("--ha") {
             let [pair, a, b, rest @ ..] = rest else {
                 return Err(invalid(HELP));
@@ -1138,6 +1159,9 @@ pub fn run(args: Vec<OsString>) -> io::Result<()> {
             }
             ("docker", [dir, options @ ..]) => {
                 return crate::docker::serve(api, Path::new(dir), options);
+            }
+            ("docker-volumes", names) => {
+                return crate::docker::discover(&api, names, io::stdout().lock());
             }
             _ => return Err(invalid(HELP)),
         }
