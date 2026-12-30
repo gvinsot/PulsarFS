@@ -126,6 +126,48 @@ Un numéro d’inode n’a de sens que sur le même stockage. Vérifiez aussi
 la destination SSH, car deux stockages indépendants peuvent attribuer le
 même numéro.
 
+### Consulter les quotas
+
+Si une écriture échoue par manque de place, vérifiez les deux limites du
+volume, en octets et en inodes. Sur A, lancez la première commande. Sur B,
+utilisez la seconde avec la destination SSH de A.
+
+```sh
+sh scripts/docker-local.sh --list --json
+sh scripts/docker-local.sh --list --json alice@machine-a
+```
+
+Le résultat est un tableau JSON. Cet exemple montre un volume vide avec
+les limites par défaut. Le répertoire lui-même compte pour un inode.
+
+```json
+[
+  {
+    "name": "pfs-demo",
+    "ino": 3,
+    "quota_root": 3,
+    "shared_quota": false,
+    "bytes": 0,
+    "inodes": 1,
+    "max_bytes": 67108864,
+    "max_inodes": 4096
+  }
+]
+```
+
+Comparez `bytes` à `max_bytes` et `inodes` à `max_inodes`. Si
+`shared_quota` vaut `true`, le volume partage les compteurs du répertoire
+identifié par `quota_root`. Additionner les lignes qui ont le même
+`quota_root` compterait plusieurs fois les mêmes données. Ces limites
+portent sur les données logiques. Vérifiez aussi l’espace libre des disques.
+
+Si Docker connaît déjà le volume et que le pilote fonctionne, vous pouvez
+aussi lire ces compteurs dans le champ `Status` d’un seul volume.
+
+```sh
+sudo docker volume inspect --format '{{json .Status}}' pfs-demo
+```
+
 ### Rattacher plusieurs volumes avec un seul tunnel
 
 Créez les volumes sur A. Par exemple, si `pfs-demo` et `photos` existent

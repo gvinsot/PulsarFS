@@ -95,6 +95,9 @@ run() {
 
 run "$name" "$first" 1000:1000 write
 test "$(docker volume inspect -f '{{.Driver}}/{{.Scope}}' "$name")" = pulsarfs/global
+# The volume directory and the one file containing the token and a newline.
+usage=$(docker volume inspect -f '{{.Status.bytes}}/{{.Status.inodes}}/{{json .Status.max_bytes}}/{{.Status.max_inodes}}/{{.Status.shared_quota}}' "$name")
+test "$usage" = "$((${#name} + 1))/2/8388608/100/false"
 run "$name-a" "$first" 2000:2000 refuse
 
 # On an isolated HA pair the hook stops the primary and its client

@@ -159,6 +159,42 @@ Volumes from earlier versions keep their files but continue to share the
 limits of the root volume. You can increase these with `pulsarfs limit "$api" /`.
 To give such a volume its own limits, create a new one and copy the files.
 
+## Check volume usage
+
+On a host running the driver, inspect a volume known to Docker. The
+[driver's Get response](https://docs.docker.com/engine/extend/plugins_volume/#volumedriverget)
+includes the directory inode and current quota counters in `Status`.
+
+```sh
+docker volume inspect --format '{{json .Status}}' notes
+```
+
+With direct access to the primary socket in `$api`, you can read the same
+counters without Docker or a mount. The first command lists all Docker
+volumes in the tree. The second reads only the named volumes, in order.
+
+```sh
+target/release/pulsarfs docker-volumes "$api" --json
+target/release/pulsarfs docker-volumes "$api" --json notes media
+```
+
+Each object in the JSON array includes `name` and the following fields.
+
+| Field | Meaning |
+| --- | --- |
+| `ino` | Directory inode for [attachment](#attach-existing-volumes-on-a-client) |
+| `quota_root` | Inode of the directory whose limits apply |
+| `shared_quota` | True when the directory inherits another directory's limits |
+| `bytes`, `max_bytes` | Logical bytes in use and their limit |
+| `inodes`, `max_inodes` | Inodes in use and their limit, including the quota root |
+
+Count each `quota_root` only once. An older volume can include usage
+outside the Docker namespace. Monitor free space on the disks separately.
+The command reads each quota by inode, one at a time. Usage may change
+between reads. You can supply saved `NAME=INO` bindings to verify them
+first. A failed lookup or quota read leaves standard output empty. An
+empty inventory returns `[]`.
+
 ## Stop the example
 
 Run `docker stack rm lab` on the manager. The volume and its files remain.

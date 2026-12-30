@@ -8,14 +8,22 @@ fail() {
 }
 
 usage() {
-    fail "Usage: sh scripts/docker-local.sh [--list [USER@HOST] | --connect USER@HOST NAME[=INO] ...]"
+    fail "Usage: sh scripts/docker-local.sh [--list [--json] [USER@HOST] | --connect USER@HOST NAME[=INO] ...]"
 }
 
 action=serve
 host=
+format=
 if [ "$#" -ne 0 ]; then
     case "$1" in
-        --list) [ "$#" -le 2 ] || usage; action=list ;;
+        --list)
+            action=list
+            if [ "${2-}" = --json ]; then
+                format=--json
+                shift
+            fi
+            [ "$#" -le 2 ] || usage
+            ;;
         --connect) [ "$#" -ge 3 ] || usage; action=connect ;;
         *) usage ;;
     esac
@@ -80,7 +88,8 @@ if [ -n "$host" ]; then
 fi
 
 if [ "$action" = list ]; then
-    "$bin" docker-volumes "$api"
+    if [ -n "$format" ]; then set -- "$format"; fi
+    "$bin" docker-volumes "$api" "$@"
     exit 0
 fi
 

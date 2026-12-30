@@ -176,6 +176,67 @@ fn docker_volumes_lists_only_bindable_directories_and_checks_saved_inodes() {
 }
 
 #[test]
+fn docker_volume_json_reports_live_usage_and_distinguishes_shared_quotas() {
+    use serde_json::{Value, json};
+
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let b = replica(root);
+    let _a = primary(root);
+    let list = ["docker-volumes", "--json"];
+    assert_eq!(ok(root, &list), b"[]\n");
+    ok(root, &["mkdir", "/.pulsarfs-docker"]);
+    ok(root, &["mkdir", "/.pulsarfs-docker/old"]);
+    ok(root, &["create", "/outside"]);
+    ok(root, &["write", "/outside", "0", "shared"]);
+    ok(root, &["volume", "/.pulsarfs-docker/app", "1K", "5"]);
+    ok(root, &["create", "/.pulsarfs-docker/app/data"]);
+    ok(root, &["write", "/.pulsarfs-docker/app/data", "0", "hello"]);
+    ok(root, &["symlink", "app", "/.pulsarfs-docker/link"]);
+    let ino = |name| {
+        let path = format!("/.pulsarfs-docker/{name}");
+        serde_json::from_slice::<u64>(&ok(root, &["stat", &path, "ino"])).unwrap()
+    };
+    let app = ino("app");
+    let pin = format!("app={app}");
+    let before = logs(root, "a");
+    let report: Value = serde_json::from_slice(&ok(root, &list)).unwrap();
+    assert_eq!(report.as_array().unwrap().len(), 2);
+    assert_eq!(
+        report[0],
+        json!({
+            "name": "app", "ino": app, "quota_root": app, "shared_quota": false,
+            "bytes": 5, "inodes": 2, "max_bytes": 1024, "max_inodes": 5
+        })
+    );
+    assert_eq!(report[1]["name"], "old");
+    assert_eq!(report[1]["ino"], ino("old"));
+    assert_eq!(report[1]["quota_root"], 1);
+    assert_eq!(report[1]["shared_quota"], true);
+    assert_eq!(report[1]["bytes"], 6 + "app".len());
+    let selected = ok(root, &["docker-volumes", "--json", "old", &pin]);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&selected).unwrap(),
+        json!([report[1], report[0]])
+    );
+    for bad in ["missing", "link", "app", "old=1", "--json"] {
+        let out = run(root, &["docker-volumes", "--json", &pin, bad]);
+        assert!(!out.status.success(), "{bad}");
+        assert!(out.stdout.is_empty(), "{bad}");
+    }
+    assert_eq!(logs(root, "a"), before);
+
+    ok(root, &["limit", "/.pulsarfs-docker/app", "2K", "10"]);
+    ok(root, &["append", "/.pulsarfs-docker/app/data", "!"]);
+    drop(b);
+    let selected = ok(root, &["docker-volumes", "--json", &pin]);
+    let report: Value = serde_json::from_slice(&selected).unwrap();
+    assert_eq!(report[0]["bytes"], 6);
+    assert_eq!(report[0]["max_bytes"], 2048);
+    assert_eq!(report[0]["max_inodes"], 10);
+}
+
+#[test]
 fn docker_client_lists_local_volumes_without_sudo_ssh_or_a_driver() {
     use std::os::unix::fs::symlink;
 
@@ -204,6 +265,8 @@ ssh() { exit 91; }
     for args in [
         "--list host extra",
         "--list -bad",
+        "--list --json host extra",
+        "--list --json -bad",
         "--connect host",
         "--connect host ../name",
         "--connect host name=",
@@ -222,6 +285,12 @@ ssh() { exit 91; }
     let listed = launch(&["--list"]);
     assert!(listed.status.success(), "{listed:?}");
     assert_eq!(listed.stdout, ok(root, &["docker-volumes", "app"]));
+    let report = launch(&["--list", "--json"]);
+    assert!(report.status.success(), "{report:?}");
+    assert_eq!(
+        report.stdout,
+        ok(root, &["docker-volumes", "--json", "app"])
+    );
 }
 
 #[test]
@@ -274,12 +343,7 @@ done
     )
     .unwrap();
     fs::set_permissions(driver, fs::Permissions::from_mode(0o700)).unwrap();
-    let run_client = |volumes: &[&str], refused: &str| {
-        let action = if volumes.is_empty() {
-            "--list"
-        } else {
-            "--connect"
-        };
+    let launch = |action: &[&str], volumes: &[&str], refused: &str| {
         let names: Vec<_> = volumes
             .iter()
             .map(|arg| arg.split('=').next().unwrap())
@@ -323,7 +387,9 @@ sudo() {
 . scripts/docker-local.sh
 "#,
             )
-            .args(["sh", action, "alice@machine-a"])
+            .arg("sh")
+            .args(action)
+            .arg("alice@machine-a")
             .args(volumes)
             .env("HOME", root)
             .env("CARGO_TARGET_DIR", root)
@@ -347,9 +413,13 @@ sudo() {
         }
         out
     };
-    let listed = run_client(&[], "");
+    let run_client = |volumes: &[&str], refused: &str| launch(&["--connect"], volumes, refused);
+    let listed = launch(&["--list"], &[], "");
     assert!(listed.status.success(), "{listed:?}");
     assert_eq!(listed.stdout, ok(root, &["docker-volumes"]));
+    let report = launch(&["--list", "--json"], &[], "");
+    assert!(report.status.success(), "{report:?}");
+    assert_eq!(report.stdout, ok(root, &["docker-volumes", "--json"]));
     let listed = String::from_utf8(listed.stdout).unwrap();
     let photos = listed
         .lines()
@@ -377,9 +447,11 @@ sudo() {
     assert!(String::from_utf8_lossy(&stale.stderr).contains("photos-2 changed"));
     assert!(stale.stdout.is_empty());
     drop(a);
-    let offline = run_client(&[], "");
-    assert!(!offline.status.success());
-    assert!(offline.stdout.is_empty());
+    for action in [&["--list"][..], &["--list", "--json"][..]] {
+        let offline = launch(action, &[], "");
+        assert!(!offline.status.success());
+        assert!(offline.stdout.is_empty());
+    }
 }
 
 #[test]

@@ -17,7 +17,7 @@ use axum::http::Uri;
 use axum::{Json, Router, routing::post};
 use local::Local;
 use rustix::fs::{AtFlags, Mode, OFlags, mkdirat, openat, statat};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
@@ -93,12 +93,74 @@ fn directory_inode(api: &Client, parent: u64, name: &str) -> io::Result<u64> {
     Ok(attr.ino)
 }
 
+/// An older directory can share its counters with the rest of the tree.
+#[derive(Serialize)]
+struct VolumeStatus {
+    ino: u64,
+    quota_root: u64,
+    shared_quota: bool,
+    bytes: u64,
+    inodes: u64,
+    max_bytes: u64,
+    max_inodes: u64,
+}
+
+/// Read by the verified inode, never by resolving the name a second time.
+fn volume_status(api: &Client, ino: u64) -> io::Result<VolumeStatus> {
+    let Reply::Volume {
+        root,
+        limits,
+        bytes,
+        inodes,
+    } = api.call(Op::Volume(ino))?
+    else {
+        return Err(invalid("expected volume limits"));
+    };
+    Ok(VolumeStatus {
+        ino,
+        quota_root: root,
+        shared_quota: root != ino,
+        bytes,
+        inodes,
+        max_bytes: limits.bytes,
+        max_inodes: limits.inodes,
+    })
+}
+
 /// Discover Docker bindings without opening a mount or registering a node.
-/// A named selection is verified in full before emitting any bindings.
-pub(crate) fn discover(
+pub(crate) fn discover(api: &Client, args: &[OsString], mut out: impl io::Write) -> io::Result<()> {
+    let names = match args {
+        [flag, names @ ..] if flag == "--json" => names,
+        _ => return visit_bindings(api, args, |name, ino| writeln!(out, "{name}={ino}")),
+    };
+
+    #[derive(Serialize)]
+    struct VolumeInfo {
+        name: String,
+        #[serde(flatten)]
+        status: VolumeStatus,
+    }
+
+    // Keep stdout empty if any page or quota read fails.
+    let mut report = Vec::new();
+    visit_bindings(api, names, |name, ino| {
+        let status = volume_status(api, ino)
+            .map_err(|e| invalid(format!("Cannot read quota for volume {name}: {e}")))?;
+        report.push(VolumeInfo {
+            name: name.into(),
+            status,
+        });
+        Ok(())
+    })?;
+    serde_json::to_writer(&mut out, &report)?;
+    writeln!(out)
+}
+
+/// Stream directory pages, but verify a named selection in full first.
+fn visit_bindings(
     api: &Client,
     names: &[OsString],
-    mut out: impl io::Write,
+    mut visit: impl FnMut(&str, u64) -> io::Result<()>,
 ) -> io::Result<()> {
     let parent = match directory_inode(api, ROOT, NAMESPACE) {
         Err(e) if names.is_empty() && e.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -113,7 +175,7 @@ pub(crate) fn discover(
                     && let Ok(name) = str::from_utf8(name)
                     && valid_name(name)
                 {
-                    writeln!(out, "{name}={ino}")?;
+                    visit(name, ino)?;
                 }
                 Ok(())
             },
@@ -137,7 +199,7 @@ pub(crate) fn discover(
         pins.push((name, ino));
     }
     for (name, ino) in pins {
-        writeln!(out, "{name}={ino}")?;
+        visit(name, ino)?;
     }
     Ok(())
 }
@@ -620,9 +682,13 @@ impl Driver {
                 return Ok(json!({"Mountpoint": path, "Err": ""}));
             }
             "/VolumeDriver.Get" | "/VolumeDriver.Path" => {
-                self.lookup(&name, &path)?;
+                let ino = self.lookup(&name, &path)?;
                 if method == "/VolumeDriver.Get" {
-                    return Ok(json!({"Volume": {"Name": name, "Mountpoint": path}, "Err": ""}));
+                    let status = volume_status(&self.api, ino)?;
+                    return Ok(json!({
+                        "Volume": {"Name": name, "Mountpoint": path, "Status": status},
+                        "Err": ""
+                    }));
                 }
                 return Ok(json!({"Mountpoint": path, "Err": ""}));
             }

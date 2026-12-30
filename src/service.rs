@@ -55,7 +55,7 @@ pulsarfs fence API_SOCKET ID  (exclude a lost session or node: frees its locks a
 pulsarfs reclaim DIR PAIR REPLICA_SOCKET  (offline: ignores open files, unmount all clients first)
 pulsarfs mount API MOUNTPOINT [--allow-other]  (default as root)
 pulsarfs docker API MOUNTPOINT [PLUGIN_SOCKET] [--attach NAME=INO ...]
-pulsarfs docker-volumes API [NAME[=INO] ...]  (list or verify volumes, prints NAME=INO)
+pulsarfs docker-volumes API [--json] [NAME[=INO] ...]  (list or verify NAME=INO, --json includes quota usage and limits)
   API is API_SOCKET, --ha PAIR A_API_SOCKET B_API_SOCKET or --pool PAIR POOL_FILE
 pulsarfs (sync|history) API_SOCKET
 pulsarfs quota API_SOCKET [PATH]

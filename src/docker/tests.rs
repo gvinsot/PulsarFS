@@ -218,19 +218,53 @@ fn send(driver: &mut Driver, method: &str, name: &str, id: &str) -> std::io::Res
         .map(|_| ())
 }
 
+fn discovery_reply(listener: &UnixListener, result: crate::fs::Result<Reply>) -> Request {
+    let (stream, _) = listener.accept().unwrap();
+    let request = rpc::decode(&rpc::receive(&stream).unwrap()).unwrap();
+    rpc::send(&stream, &rpc::encode(&result).unwrap()).unwrap();
+    request
+}
+
+#[test]
+fn json_report_stays_empty_if_a_listed_volume_disappears() {
+    let tmp = tempdir().unwrap();
+    let socket = tmp.path().join("api.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let server = thread::spawn(move || {
+        let respond = |result| discovery_reply(&listener, result);
+        assert!(matches!(respond(Ok(directory(2))), Request::Lookup(_)));
+        let entries = vec![
+            (b"app".to_vec(), 3, Kind::Directory),
+            (b"gone".to_vec(), 4, Kind::Directory),
+        ];
+        assert!(matches!(
+            respond(Ok(Reply::Entries(entries, false))),
+            Request::List { ino: 2, .. }
+        ));
+        let quota = Reply::Volume {
+            root: 3,
+            limits: Limits::default(),
+            bytes: 0,
+            inodes: 1,
+        };
+        assert!(matches!(respond(Ok(quota)), Request::Volume(3)));
+        assert!(matches!(respond(Err(libc::ENOENT)), Request::Volume(4)));
+    });
+    let mut out = Vec::new();
+    let api = rpc::Client::fixed(&socket).unwrap();
+    let error = super::discover(&api, &["--json".into()], &mut out).unwrap_err();
+    assert!(error.to_string().contains("gone"));
+    assert!(out.is_empty());
+    server.join().unwrap();
+}
+
 #[test]
 fn discovery_continues_after_an_entire_page_of_non_volume_names() {
     let tmp = tempdir().unwrap();
     let socket = tmp.path().join("api.sock");
     let listener = UnixListener::bind(&socket).unwrap();
     let server = thread::spawn(move || {
-        let respond = |reply: Reply| -> Request {
-            let (stream, _) = listener.accept().unwrap();
-            let request = rpc::decode(&rpc::receive(&stream).unwrap()).unwrap();
-            let result: crate::fs::Result<_> = Ok(reply);
-            rpc::send(&stream, &rpc::encode(&result).unwrap()).unwrap();
-            request
-        };
+        let respond = |reply| discovery_reply(&listener, Ok(reply));
         assert!(matches!(respond(directory(2)), Request::Lookup(entry)
             if entry.parent == ROOT && entry.name == NAMESPACE.as_bytes()));
         let first = vec![
@@ -583,6 +617,12 @@ fn volume_options_set_limits_and_never_silently_differ() {
     create("old", json!({})).unwrap();
     assert!(create("old", json!({"size": "64M"})).is_err());
     assert!(!root.join("bad").exists());
+
+    let old = driver
+        .request("/VolumeDriver.Get", br#"{"Name":"old"}"#)
+        .unwrap();
+    assert_eq!(old["Volume"]["Status"]["shared_quota"], true);
+    assert_eq!(old["Volume"]["Status"]["quota_root"], ROOT);
 }
 
 #[test]
@@ -635,18 +675,27 @@ fn docker_discovers_a_shared_namespace_across_driver_instances() {
         "global"
     );
 
-    let body = br#"{"Name":"lab_shared-1.0","Opts":{}}"#;
+    let body = br#"{"Name":"lab_shared-1.0","Opts":{"size":"10G","inodes":"100000"}}"#;
     assert!(a.request("/VolumeDriver.Get", body).is_err());
     a.request("/VolumeDriver.Create", body).unwrap();
     let volume = b.request("/VolumeDriver.Get", body).unwrap()["Volume"].clone();
     assert_eq!(volume["Name"], "lab_shared-1.0");
     let path = a.root.join("lab_shared-1.0");
     assert_eq!(volume["Mountpoint"], json!(path));
+    let ino = path.metadata().unwrap().ino();
+    assert_eq!(
+        volume["Status"],
+        json!({
+            "ino": ino, "quota_root": ino, "shared_quota": false,
+            "bytes": 0, "inodes": 1, "max_bytes": 10_u64 << 30, "max_inodes": 100000
+        })
+    );
     fs::write(path.join("note"), b"keep me").unwrap();
     b.request("/VolumeDriver.Create", body).unwrap();
+    // Docker's list stays lightweight. Only Get needs quota information.
     assert_eq!(
         b.request("/VolumeDriver.List", b"").unwrap()["Volumes"],
-        json!([volume])
+        json!([{"Name": "lab_shared-1.0", "Mountpoint": path}])
     );
     drop(a);
     let mut restart = cluster.driver("node-a");
