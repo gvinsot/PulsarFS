@@ -131,11 +131,10 @@ Without these options, a volume gets 64 MiB and 4,096 inodes.
 docker volume create --driver pulsarfs -o size=10G -o inodes=100000 media
 docker run --rm --mount type=volume,source=media,target=/data,volume-nocopy \
   busybox:1.37 df -h /data
-pulsarfs limit "$api" /.pulsarfs-docker/media 20G 200000   # Change them later
 ```
 
 The driver returns an error if you request different limits for a volume that
-already exists. Use `pulsarfs limit` instead.
+already exists. Use [docker-limit](#change-volume-limits) to resize it.
 
 By default, only root in a container can use a new volume. Set the initial
 owner and mode of its directory with the options `uid`, `gid` and `mode`.
@@ -194,6 +193,37 @@ The command reads each quota by inode, one at a time. Usage may change
 between reads. You can supply saved `NAME=INO` bindings to verify them
 first. A failed lookup or quota read leaves standard output empty. An
 empty inventory returns `[]`.
+
+## Change volume limits
+
+You can change both limits while containers are running. Lowering a limit
+can block future writes. First [check usage](#check-volume-usage) and verify
+the storage pair and volume inode. Inode numbers can coincide on different
+pairs. For the `media` volume above, use the primary socket in `$api`.
+
+```sh
+target/release/pulsarfs docker-volumes "$api" --json media
+```
+
+If the report shows `"ino":3` and `"shared_quota":false`, the following
+commands set limits of 20 GiB and 200,000 inodes and read them back.
+Replace `3` in both commands with the inode you verified.
+
+```sh
+target/release/pulsarfs docker-limit "$api" media=3 20G 200000
+target/release/pulsarfs docker-volumes "$api" --json media=3
+```
+
+Both commands also accept the driver's `--ha` or `--pool` arguments in
+place of `"$api"`. The change targets only the verified inode. A missing
+or replaced volume, a symbolic link, a shared quota or
+[limits below current usage](files.md#volume-limits) cause an error.
+Keep any explicit `size` and `inodes` in the stack's `driver_opts` in sync
+with the new limits before redeploying.
+
+`docker-limit` is silent on success. If the reply is lost, check
+`max_bytes` and `max_inodes` on the current primary with the same
+`NAME=INO` before retrying. Matching limits require no journal entry.
 
 ## Stop the example
 

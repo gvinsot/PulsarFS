@@ -61,6 +61,49 @@ fn lose_primary(primary: &'static str, step: &str) {
 
 #[cfg(debug_assertions)]
 #[test]
+fn docker_limit_is_confirmed_after_losing_the_primary_reply() {
+    let mut c = Cluster::new();
+    let old = c.writable();
+    let new = other(old);
+    c.ok(old, &["mkdir", "/.pulsarfs-docker"]);
+    c.ok(old, &["volume", "/.pulsarfs-docker/app"]);
+    let binding = c.ok(old, &["docker-volumes", "app"]);
+    let resize = |c: &Cluster, size: &str| {
+        Command::new(BIN)
+            .current_dir(c.path("."))
+            .args(["docker-limit", "--ha", "lab", "a/api.sock", "b/api.sock"])
+            .args([binding.trim(), size, "100"])
+            .output()
+            .unwrap()
+    };
+
+    c.arm(old, "replicated");
+    let out = resize(&c, "8M");
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("could not confirm limits"),
+        "{out:?}"
+    );
+    c.crashed(old);
+    c.wait(new, "access=read");
+    let report = c.ok(new, &["docker-volumes", "--json", binding.trim()]);
+    let volumes: serde_json::Value = serde_json::from_str(&report).unwrap();
+    assert_eq!(volumes[0]["max_bytes"], 8 << 20);
+    assert_eq!(volumes[0]["max_inodes"], 100);
+    let confirmed = c.journal(new);
+    assert!(!resize(&c, "9M").status.success());
+    assert_eq!(c.journal(new), confirmed);
+
+    c.start(old);
+    assert_eq!(c.writable(), new);
+    // Applying the observed limits again must not consume another log entry.
+    assert!(resize(&c, "8M").status.success());
+    assert_eq!(c.journal(new), confirmed);
+    assert_eq!(c.journal(old), confirmed);
+}
+
+#[cfg(debug_assertions)]
+#[test]
 fn primary_a_is_lost_before_replication() {
     lose_primary("a", "published");
 }

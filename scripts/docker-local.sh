@@ -1,5 +1,5 @@
 #!/bin/sh
-# Serve, discover or attach Docker volumes. See docs/docker-local.md.
+# Serve, inspect, resize or attach Docker volumes. See docs/docker-local.md.
 set -eu
 
 fail() {
@@ -8,44 +8,58 @@ fail() {
 }
 
 usage() {
-    fail "Usage: sh scripts/docker-local.sh [--list [--json] [USER@HOST] | --connect USER@HOST NAME[=INO] ...]"
+    fail "Usage: sh scripts/docker-local.sh [--list [--json] [USER@HOST] | --limit NAME=INO SIZE INODES [USER@HOST] | --connect USER@HOST NAME[=INO] ...]"
+}
+
+check_volume() {
+    case "${1%%=*}" in
+        ''|[!a-zA-Z0-9]*|*[!a-zA-Z0-9_.-]*) fail "Invalid Docker volume name" ;;
+    esac
+    case "$1" in
+        *=|*=*[!0-9]*) fail "Expected a numeric volume inode" ;;
+    esac
 }
 
 action=serve
 host=
 format=
 if [ "$#" -ne 0 ]; then
-    case "$1" in
+    option=$1
+    shift
+    case "$option" in
         --list)
             action=list
-            if [ "${2-}" = --json ]; then
+            if [ "${1-}" = --json ]; then
                 format=--json
                 shift
             fi
-            [ "$#" -le 2 ] || usage
+            [ "$#" -le 1 ] || usage
             ;;
-        --connect) [ "$#" -ge 3 ] || usage; action=connect ;;
+        --limit)
+            action=limit
+            [ "$#" -eq 3 ] || [ "$#" -eq 4 ] || usage
+            case "$1" in *=*) check_volume "$1" ;; *) usage ;; esac
+            binding=$1
+            size=$2
+            inodes=$3
+            shift 3
+            ;;
+        --connect) [ "$#" -ge 2 ] || usage; action=connect ;;
         *) usage ;;
     esac
-    shift
 fi
 if [ "$#" -ne 0 ]; then
     host=$1
     shift
     case "$host" in ''|-*) fail "Expected an SSH destination" ;; esac
     for volume do
-        case "${volume%%=*}" in
-            ''|[!a-zA-Z0-9]*|*[!a-zA-Z0-9_.-]*) fail "Invalid Docker volume name" ;;
-        esac
-        case "$volume" in
-            *=|*=*[!0-9]*) fail "Expected a numeric volume inode" ;;
-        esac
+        check_volume "$volume"
     done
     command -v ssh >/dev/null || fail "Install the OpenSSH client"
 fi
 
 plugin=/run/docker/plugins/pulsarfs.sock
-if [ "$action" != list ]; then
+if [ "$action" = serve ] || [ "$action" = connect ]; then
     sudo test -c /dev/fuse || fail "FUSE is required (/dev/fuse)"
     info=$(sudo docker info --format '{{.OSType}} {{.SecurityOptions}}')
     case "$info" in
@@ -90,6 +104,11 @@ fi
 if [ "$action" = list ]; then
     if [ -n "$format" ]; then set -- "$format"; fi
     "$bin" docker-volumes "$api" "$@"
+    exit 0
+fi
+
+if [ "$action" = limit ]; then
+    "$bin" docker-limit "$api" "$binding" "$size" "$inodes"
     exit 0
 fi
 

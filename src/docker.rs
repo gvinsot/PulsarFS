@@ -58,8 +58,7 @@ fn valid_name(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
 }
 
-/// A bare name is allowed only during discovery. The driver always needs
-/// an explicit inode so it cannot silently accept a replacement.
+/// A bare name is allowed only during discovery.
 fn binding(arg: &OsStr) -> io::Result<(&str, Option<u64>)> {
     let arg = arg.to_str().ok_or_else(|| invalid("invalid volume name"))?;
     let (name, ino) = match arg.split_once('=') {
@@ -78,6 +77,14 @@ fn binding(arg: &OsStr) -> io::Result<(&str, Option<u64>)> {
     Ok((name, ino))
 }
 
+/// Attaching a volume or changing its limits requires a saved inode.
+fn pinned_binding(arg: &OsStr) -> io::Result<(&str, u64)> {
+    let (name, Some(ino)) = binding(arg)? else {
+        return Err(invalid("expected NAME=INO from docker-volumes"));
+    };
+    Ok((name, ino))
+}
+
 /// Look up a single component without following symbolic links.
 fn directory_inode(api: &Client, parent: u64, name: &str) -> io::Result<u64> {
     let entry = Entry {
@@ -91,6 +98,17 @@ fn directory_inode(api: &Client, parent: u64, name: &str) -> io::Result<u64> {
         return Err(invalid(format!("{name} is not a PulsarFS directory")));
     }
     Ok(attr.ino)
+}
+
+fn volume_inode(api: &Client, parent: u64, name: &str, expected: Option<u64>) -> io::Result<u64> {
+    let ino = directory_inode(api, parent, name)
+        .map_err(|e| invalid(format!("Cannot reach volume {name}: {e}")))?;
+    if expected.is_some_and(|pin| pin != ino) {
+        return Err(invalid(format!(
+            "PulsarFS volume {name} changed, verify it with docker-volumes"
+        )));
+    }
+    Ok(ino)
 }
 
 /// An older directory can share its counters with the rest of the tree.
@@ -189,19 +207,40 @@ fn visit_bindings(
         if !seen.insert(name) {
             return Err(invalid(format!("duplicate volume {name}")));
         }
-        let ino = directory_inode(api, parent, name)
-            .map_err(|e| invalid(format!("Cannot reach volume {name}: {e}")))?;
-        if expected.is_some_and(|pin| pin != ino) {
-            return Err(invalid(format!(
-                "PulsarFS volume {name} changed, verify it before reconnecting"
-            )));
-        }
+        let ino = volume_inode(api, parent, name, expected)?;
         pins.push((name, ino));
     }
     for (name, ino) in pins {
         visit(name, ino)?;
     }
     Ok(())
+}
+
+/// Change both limits on the verified inode. A concurrent replacement must
+/// never redirect the change to a new directory or to an inherited quota.
+pub(crate) fn limit(api: &Client, arg: &OsStr, limits: Limits) -> io::Result<()> {
+    let (name, ino) = pinned_binding(arg)?;
+    let parent = directory_inode(api, ROOT, NAMESPACE)?;
+    volume_inode(api, parent, name, Some(ino))?;
+    let current = volume_status(api, ino)?;
+    if current.shared_quota {
+        return Err(invalid(format!("volume {name} has a shared quota")));
+    }
+    if (current.max_bytes, current.max_inodes) == (limits.bytes, limits.inodes) {
+        return Ok(());
+    }
+
+    // The primary checks usage at commit time, including outstanding hard links.
+    match api.call(Op::Change(Change::Limit { ino, limits })) {
+        Ok(Reply::Done) => Ok(()),
+        Err(e) if e.raw_os_error() == Some(libc::ENOSPC) => Err(invalid(format!(
+            "limits for {name} are below current usage, check bytes, inodes and hard links"
+        ))),
+        Err(e) if e.raw_os_error() != Some(libc::EIO) => Err(explain(e)),
+        _ => Err(io::Error::other(format!(
+            "could not confirm limits for {name}={ino}, check docker-volumes with --json before retrying"
+        ))),
+    }
 }
 
 /// A client can attach an existing selection without managing its lifecycle.
@@ -232,9 +271,7 @@ fn configuration(args: &[OsString]) -> io::Result<(&Path, Volumes)> {
     };
     let mut pins = BTreeMap::new();
     for arg in bindings {
-        let (name, Some(ino)) = binding(arg)? else {
-            return Err(invalid("expected NAME=INO"));
-        };
+        let (name, ino) = pinned_binding(arg)?;
         if pins.insert(name.to_string(), ino).is_some() {
             return Err(invalid(format!("duplicate volume {name}")));
         }
@@ -620,7 +657,7 @@ impl Driver {
         };
         if options.over(limits) != limits {
             return Err(invalid(
-                "volume exists with other limits, change them with pulsarfs limit",
+                "volume exists with other limits, change them with pulsarfs docker-limit",
             ));
         }
         if root != ino && (options.bytes.is_some() || options.inodes.is_some()) {

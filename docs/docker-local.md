@@ -168,6 +168,43 @@ aussi lire ces compteurs dans le champ `Status` d’un seul volume.
 sudo docker volume inspect --format '{{json .Status}}' pfs-demo
 ```
 
+### Modifier les quotas
+
+Vous pouvez changer les deux limites sans arrêter les conteneurs. Une
+réduction peut empêcher les prochaines écritures. Vérifiez d’abord la
+machine de stockage, [le nom et l’inode](#lister-les-volumes-et-vérifier-leur-identité)
+ainsi que [les compteurs](#consulter-les-quotas). Seuls les volumes avec
+`shared_quota` à `false` ont leurs propres limites.
+
+Indiquez la taille en octets ou avec un suffixe `K`, `M`, `G` ou `T`
+(puissances de 1 024), puis le nombre d’inodes. Les maxima sont de
+1 Tio et 1 048 576 inodes. Pour passer à 128 Mio et 8 192 inodes,
+remplacez `pfs-demo=3` par la ligne vérifiée. Sur A, exécutez ces
+commandes avec le compte qui a démarré le stockage.
+
+```sh
+sh scripts/docker-local.sh --limit pfs-demo=3 128M 8192
+sh scripts/docker-local.sh --list --json
+```
+
+Pour faire la même opération depuis B, ajoutez la destination SSH de A en
+dernier argument. Le script ferme le tunnel à la fin de chaque commande.
+
+```sh
+sh scripts/docker-local.sh --limit pfs-demo=3 128M 8192 alice@machine-a
+sh scripts/docker-local.sh --list --json alice@machine-a
+```
+
+En cas de succès, `--limit` reste silencieux après la compilation.
+Dans le résultat de `--list --json`, vérifiez que `max_bytes` vaut
+`134217728` et `max_inodes` vaut `8192`
+pour le même inode. **Si la connexion se coupe, relisez ces valeurs avant
+de réessayer.** Le stockage a pu enregistrer la modification.
+
+Le nom seul, un inode différent ou des limites inférieures à l’usage
+actuel provoquent un refus. Si votre application fixe `size` ou `inodes`
+à la création, mettez ces options à jour avant le prochain déploiement.
+
 ### Rattacher plusieurs volumes avec un seul tunnel
 
 Créez les volumes sur A. Par exemple, si `pfs-demo` et `photos` existent

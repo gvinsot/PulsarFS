@@ -56,6 +56,7 @@ pulsarfs reclaim DIR PAIR REPLICA_SOCKET  (offline: ignores open files, unmount 
 pulsarfs mount API MOUNTPOINT [--allow-other]  (default as root)
 pulsarfs docker API MOUNTPOINT [PLUGIN_SOCKET] [--attach NAME=INO ...]
 pulsarfs docker-volumes API [--json] [NAME[=INO] ...]  (list or verify NAME=INO, --json includes quota usage and limits)
+pulsarfs docker-limit API NAME=INO SIZE INODES  (change both limits of a verified Docker volume)
   API is API_SOCKET, --ha PAIR A_API_SOCKET B_API_SOCKET or --pool PAIR POOL_FILE
 pulsarfs (sync|history) API_SOCKET
 pulsarfs quota API_SOCKET [PATH]
@@ -1127,7 +1128,10 @@ pub fn run(args: Vec<OsString>) -> io::Result<()> {
         println!("{:032x}", crate::replace::probe(socket)?);
         return Ok(());
     }
-    if matches!(cmd, "mount" | "docker" | "docker-volumes" | "watch-locks") {
+    if matches!(
+        cmd,
+        "mount" | "docker" | "docker-volumes" | "docker-limit" | "watch-locks"
+    ) {
         let (api, rest) = if socket == Path::new("--ha") {
             let [pair, a, b, rest @ ..] = rest else {
                 return Err(invalid(HELP));
@@ -1162,6 +1166,9 @@ pub fn run(args: Vec<OsString>) -> io::Result<()> {
             }
             ("docker-volumes", names) => {
                 return crate::docker::discover(&api, names, io::stdout().lock());
+            }
+            ("docker-limit", [binding, bytes, inodes]) => {
+                return crate::docker::limit(&api, binding, limits(bytes, inodes)?);
             }
             _ => return Err(invalid(HELP)),
         }

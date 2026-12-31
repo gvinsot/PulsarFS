@@ -60,7 +60,8 @@ checkout of the default branch before retrying. Keep existing tags immutable.
 | FUSE clients during promotion | `cargo test --locked --bin pulsarfs tests::mount::ha::` |
 | Installation script, upgrade and rollback | `cargo test --locked --test deploy` |
 | Docker driver without a daemon | `cargo test --locked --bin pulsarfs docker::tests::` |
-| Docker volume discovery, quota reports, client launcher and SSH cleanup | `cargo test --locked --test cluster docker_` |
+| Docker volume discovery, quota changes, client launcher and SSH cleanup | `cargo test --locked --test cluster docker_` |
+| Docker quota change with a lost reply and primary failover | `cargo test --locked --test failover docker_limit` |
 
 List test names with `cargo test --locked -- --list`. When filtering by name,
 check that at least one test ran. To see the output from one process test, run
@@ -94,10 +95,12 @@ primary and replica without a Docker daemon. They also check volume selection,
 replacement under the same name, cleanup after a change of selection and
 the driver's quota counters. A simulated deletion during discovery checks
 that a failed quota read cannot leave a partial JSON report.
-The Docker tests in `tests/cluster.rs` check local and remote discovery,
+The Docker tests in `tests/cluster.rs` check local and remote discovery and resizing,
 per-volume and shared quotas, saved inode numbers across a restart,
 refusal of replacements and tunnel cleanup. They use a real storage pair
-with simulated SSH, sudo, FUSE driver and Docker commands.
+with simulated SSH, sudo, FUSE driver and Docker commands. The failover
+test stops the primary after replication, checks the limits on the promoted
+copy and verifies that repeating the change adds no journal record.
 
 The other tests include hard links, symbolic links, path traversal limits, sparse
 files, limits per volume, owners and permissions, quota reclamation, journal corruption, interrupted compaction,

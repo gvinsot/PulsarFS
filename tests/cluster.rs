@@ -237,7 +237,73 @@ fn docker_volume_json_reports_live_usage_and_distinguishes_shared_quotas() {
 }
 
 #[test]
-fn docker_client_lists_local_volumes_without_sudo_ssh_or_a_driver() {
+fn docker_limit_changes_only_the_pinned_volume_and_survives_restart() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let b = replica(root);
+    let a = primary(root);
+    let app = "/.pulsarfs-docker/app";
+    let file = "/.pulsarfs-docker/app/data";
+    ok(root, &["mkdir", "/.pulsarfs-docker"]);
+    ok(root, &["volume", app, "5", "2"]);
+    ok(root, &["create", file]);
+    ok(root, &["append", file, "hello"]);
+    ok(root, &["mkdir", "/.pulsarfs-docker/old"]);
+    ok(root, &["symlink", "app", "/.pulsarfs-docker/link"]);
+    let binding = |name| String::from_utf8(ok(root, &["docker-volumes", name])).unwrap();
+    let app_pin = binding("app");
+    let pin = app_pin.trim();
+    let old = binding("old");
+    let link = pin.replace("app=", "link=");
+    let before = logs(root, "a");
+    for (target, bytes, inodes, reason) in [
+        ("app", "1K", "3", "NAME=INO"),
+        (old.trim(), "1K", "3", "shared quota"),
+        (&link, "1K", "3", "not a PulsarFS directory"),
+        (pin, "4", "3", "current usage"),
+        (pin, "1K", "1", "current usage"),
+    ] {
+        let out = run(root, &["docker-limit", target, bytes, inodes]);
+        assert!(!out.status.success(), "{out:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains(reason),
+            "{out:?}"
+        );
+    }
+    assert_eq!(logs(root, "a"), before);
+    assert!(!run(root, &["append", file, "!"]).status.success());
+    let other = "/.pulsarfs-docker/app/extra";
+    assert!(!run(root, &["create", other]).status.success());
+
+    let resize = ["docker-limit", pin, "1K", "3"];
+    ok(root, &resize);
+    ok(root, &resize);
+    assert_eq!(logs(root, "a").len(), before.len() + 1);
+    ok(root, &["append", file, "!"]);
+    ok(root, &["create", other]);
+    ok(root, &["docker-limit", pin, "6", "3"]);
+    assert_eq!(logs(root, "a"), logs(root, "b"));
+    drop(a);
+    drop(b);
+
+    let _b = replica(root);
+    let _a = primary(root);
+    assert_eq!(ok(root, &["cat", file]), b"hello!");
+    assert_eq!(
+        ok(root, &["quota", app]),
+        b"bytes=6 inodes=3 max_bytes=6 max_inodes=3\n"
+    );
+    ok(root, &["mv", app, "/saved"]);
+    ok(root, &["volume", app]);
+    let before = logs(root, "a");
+    let stale = run(root, &resize);
+    assert!(!stale.status.success());
+    assert!(String::from_utf8_lossy(&stale.stderr).contains("app changed"));
+    assert_eq!(logs(root, "a"), before);
+}
+
+#[test]
+fn docker_client_manages_local_quotas_without_sudo_ssh_or_a_driver() {
     use std::os::unix::fs::symlink;
 
     let tmp = tempdir().unwrap();
@@ -267,6 +333,10 @@ ssh() { exit 91; }
         "--list -bad",
         "--list --json host extra",
         "--list --json -bad",
+        "--limit app=3 1K",
+        "--limit app 1K 10",
+        "--limit app=3 1K 10 -bad",
+        "--limit app=3 1K 10 host extra",
         "--connect host",
         "--connect host ../name",
         "--connect host name=",
@@ -285,6 +355,13 @@ ssh() { exit 91; }
     let listed = launch(&["--list"]);
     assert!(listed.status.success(), "{listed:?}");
     assert_eq!(listed.stdout, ok(root, &["docker-volumes", "app"]));
+    let binding = String::from_utf8(listed.stdout).unwrap();
+    let resized = launch(&["--limit", binding.trim(), "2M", "42"]);
+    assert!(resized.status.success(), "{resized:?}");
+    assert_eq!(
+        ok(root, &["quota", "/.pulsarfs-docker/app"]),
+        b"bytes=0 inodes=1 max_bytes=2097152 max_inodes=42\n"
+    );
     let report = launch(&["--list", "--json"]);
     assert!(report.status.success(), "{report:?}");
     assert_eq!(
@@ -425,6 +502,13 @@ sudo() {
         .lines()
         .find(|line| line.starts_with("photos-2="))
         .unwrap();
+    let resize = ["--limit", photos, "1G", "2000"];
+    let resized = launch(&resize, &[], "");
+    assert!(resized.status.success(), "{resized:?}");
+    assert_eq!(
+        ok(root, &["quota", "/.pulsarfs-docker/photos-2"]),
+        b"bytes=0 inodes=1 max_bytes=1073741824 max_inodes=2000\n"
+    );
     let missing = run_client(&["notes", "missing"], "");
     assert!(!missing.status.success());
     assert!(String::from_utf8_lossy(&missing.stderr).contains("Cannot reach volume missing"));
@@ -442,6 +526,9 @@ sudo() {
     );
     ok(root, &["rmdir", "/.pulsarfs-docker/photos-2"]);
     ok(root, &["volume", "/.pulsarfs-docker/photos-2"]);
+    let stale = launch(&resize, &[], "");
+    assert!(!stale.status.success());
+    assert!(String::from_utf8_lossy(&stale.stderr).contains("photos-2 changed"));
     let stale = run_client(&["notes", photos], "");
     assert!(!stale.status.success());
     assert!(String::from_utf8_lossy(&stale.stderr).contains("photos-2 changed"));

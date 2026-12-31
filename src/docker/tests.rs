@@ -226,6 +226,38 @@ fn discovery_reply(listener: &UnixListener, result: crate::fs::Result<Reply>) ->
 }
 
 #[test]
+fn limit_never_resolves_the_name_again_if_the_volume_disappears() {
+    let tmp = tempdir().unwrap();
+    let socket = tmp.path().join("api.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let limits = Limits {
+        bytes: 1024,
+        inodes: 20,
+    };
+    let server = thread::spawn(move || {
+        let respond = |result| discovery_reply(&listener, result);
+        assert!(matches!(respond(Ok(directory(2))), Request::Lookup(entry)
+            if entry.parent == ROOT && entry.name == NAMESPACE.as_bytes()));
+        assert!(matches!(respond(Ok(directory(3))), Request::Lookup(entry)
+            if entry.parent == 2 && entry.name == b"app"));
+        let quota = Reply::Volume {
+            root: 3,
+            limits: Limits::default(),
+            bytes: 0,
+            inodes: 1,
+        };
+        assert!(matches!(respond(Ok(quota)), Request::Volume(3)));
+        // The name can now point at another inode. Only the original was verified.
+        assert!(matches!(respond(Err(libc::ENOENT)),
+            Request::Change(Change::Limit { ino: 3, limits: requested }) if requested == limits));
+    });
+    let api = rpc::Client::fixed(&socket).unwrap();
+    let error = super::limit(&api, "app=3".as_ref(), limits).unwrap_err();
+    assert_eq!(error.raw_os_error(), Some(libc::ENOENT));
+    server.join().unwrap();
+}
+
+#[test]
 fn json_report_stays_empty_if_a_listed_volume_disappears() {
     let tmp = tempdir().unwrap();
     let socket = tmp.path().join("api.sock");
