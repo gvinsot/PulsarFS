@@ -190,6 +190,8 @@ fn docker_volume_json_reports_live_usage_and_distinguishes_shared_quotas() {
     ok(root, &["create", "/outside"]);
     ok(root, &["write", "/outside", "0", "shared"]);
     ok(root, &["volume", "/.pulsarfs-docker/app", "1K", "5"]);
+    ok(root, &["chown", "/.pulsarfs-docker/app", "501:502"]);
+    ok(root, &["chmod", "/.pulsarfs-docker/app", "750"]);
     ok(root, &["create", "/.pulsarfs-docker/app/data"]);
     ok(root, &["write", "/.pulsarfs-docker/app/data", "0", "hello"]);
     ok(root, &["symlink", "app", "/.pulsarfs-docker/link"]);
@@ -206,6 +208,7 @@ fn docker_volume_json_reports_live_usage_and_distinguishes_shared_quotas() {
         report[0],
         json!({
             "name": "app", "ino": app, "quota_root": app, "shared_quota": false,
+            "uid": 501, "gid": 502, "mode": "0750",
             "bytes": 5, "inodes": 2, "max_bytes": 1024, "max_inodes": 5
         })
     );
@@ -303,7 +306,68 @@ fn docker_limit_changes_only_the_pinned_volume_and_survives_restart() {
 }
 
 #[test]
-fn docker_client_manages_local_quotas_without_sudo_ssh_or_a_driver() {
+fn docker_access_changes_only_the_verified_directory_in_one_record() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let b = replica(root);
+    let a = primary(root);
+    let app = "/.pulsarfs-docker/app";
+    let file = "/.pulsarfs-docker/app/data";
+    ok(root, &["mkdir", "/.pulsarfs-docker"]);
+    ok(root, &["volume", app, "1K", "5"]);
+    ok(root, &["create", file]);
+    ok(root, &["chown", file, "111:222"]);
+    ok(root, &["append", file, "hello"]);
+    ok(root, &["symlink", "app", "/.pulsarfs-docker/link"]);
+    let binding = String::from_utf8(ok(root, &["docker-volumes", "app"])).unwrap();
+    let pin = binding.trim();
+    let link = pin.replace("app=", "link=");
+    let before = logs(root, "a");
+    for (target, owner, mode) in [
+        ("app", "1000:1001", "750"),
+        (&link, "1000:1001", "750"),
+        ("app=0", "1000:1001", "750"),
+        (pin, "1000", "750"),
+        (pin, "-1:2", "750"),
+        (pin, "1000:4294967295", "750"),
+        (pin, "1000:1001", "0800"),
+        (pin, "1000:1001", "10000"),
+    ] {
+        let out = run(root, &["docker-access", target, owner, mode]);
+        assert!(!out.status.success(), "{target} {owner} {mode}");
+    }
+    assert_eq!(logs(root, "a"), before);
+
+    let change = ["docker-access", pin, "1000:1001", "2750"];
+    assert!(ok(root, &change).is_empty());
+    ok(root, &change);
+    assert_eq!(logs(root, "a").len(), before.len() + 1);
+    assert_eq!(logs(root, "a"), logs(root, "b"));
+    drop(a);
+    drop(b);
+
+    let _b = replica(root);
+    let _a = primary(root);
+    assert_eq!(ok(root, &["stat", app, "owner"]), b"1000:1001\n");
+    assert_eq!(ok(root, &["stat", app, "mode"]), b"2750\n");
+    assert_eq!(ok(root, &["stat", file, "owner"]), b"111:222\n");
+    assert_eq!(ok(root, &["stat", file, "mode"]), b"600\n");
+    assert_eq!(ok(root, &["cat", file]), b"hello");
+    assert_eq!(
+        ok(root, &["quota", app]),
+        b"bytes=5 inodes=2 max_bytes=1024 max_inodes=5\n"
+    );
+    ok(root, &["mv", app, "/saved"]);
+    ok(root, &["volume", app]);
+    let before = logs(root, "a");
+    let stale = run(root, &change);
+    assert!(!stale.status.success());
+    assert!(String::from_utf8_lossy(&stale.stderr).contains("app changed"));
+    assert_eq!(logs(root, "a"), before);
+}
+
+#[test]
+fn docker_client_manages_local_volumes_without_sudo_ssh_or_a_driver() {
     use std::os::unix::fs::symlink;
 
     let tmp = tempdir().unwrap();
@@ -337,6 +401,10 @@ ssh() { exit 91; }
         "--limit app 1K 10",
         "--limit app=3 1K 10 -bad",
         "--limit app=3 1K 10 host extra",
+        "--access app=3 1000:1001",
+        "--access app 1000:1001 750",
+        "--access app=3 1000:1001 750 -bad",
+        "--access app=3 1000:1001 750 host extra",
         "--connect host",
         "--connect host ../name",
         "--connect host name=",
@@ -358,6 +426,16 @@ ssh() { exit 91; }
     let binding = String::from_utf8(listed.stdout).unwrap();
     let resized = launch(&["--limit", binding.trim(), "2M", "42"]);
     assert!(resized.status.success(), "{resized:?}");
+    let changed = launch(&["--access", binding.trim(), "123:456", "0750"]);
+    assert!(changed.status.success(), "{changed:?}");
+    assert_eq!(
+        ok(root, &["stat", "/.pulsarfs-docker/app", "owner"]),
+        b"123:456\n"
+    );
+    assert_eq!(
+        ok(root, &["stat", "/.pulsarfs-docker/app", "mode"]),
+        b"750\n"
+    );
     assert_eq!(
         ok(root, &["quota", "/.pulsarfs-docker/app"]),
         b"bytes=0 inodes=1 max_bytes=2097152 max_inodes=42\n"
@@ -505,6 +583,16 @@ sudo() {
     let resize = ["--limit", photos, "1G", "2000"];
     let resized = launch(&resize, &[], "");
     assert!(resized.status.success(), "{resized:?}");
+    let access = ["--access", photos, "123:456", "0750"];
+    let changed = launch(&access, &[], "");
+    assert!(changed.status.success(), "{changed:?}");
+    let report = launch(&["--list", "--json"], &[], "");
+    assert!(report.status.success(), "{report:?}");
+    let volumes: serde_json::Value = serde_json::from_slice(&report.stdout).unwrap();
+    assert_eq!(volumes[1]["name"], "photos-2");
+    assert_eq!(volumes[1]["uid"], 123);
+    assert_eq!(volumes[1]["gid"], 456);
+    assert_eq!(volumes[1]["mode"], "0750");
     assert_eq!(
         ok(root, &["quota", "/.pulsarfs-docker/photos-2"]),
         b"bytes=0 inodes=1 max_bytes=1073741824 max_inodes=2000\n"
@@ -526,9 +614,11 @@ sudo() {
     );
     ok(root, &["rmdir", "/.pulsarfs-docker/photos-2"]);
     ok(root, &["volume", "/.pulsarfs-docker/photos-2"]);
-    let stale = launch(&resize, &[], "");
-    assert!(!stale.status.success());
-    assert!(String::from_utf8_lossy(&stale.stderr).contains("photos-2 changed"));
+    for action in [&resize, &access] {
+        let stale = launch(action, &[], "");
+        assert!(!stale.status.success());
+        assert!(String::from_utf8_lossy(&stale.stderr).contains("photos-2 changed"));
+    }
     let stale = run_client(&["notes", photos], "");
     assert!(!stale.status.success());
     assert!(String::from_utf8_lossy(&stale.stderr).contains("photos-2 changed"));

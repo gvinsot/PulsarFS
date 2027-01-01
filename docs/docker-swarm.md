@@ -150,8 +150,8 @@ docker run --rm --user 1000:1000 \
 The defaults are UID 0, GID 0 and mode `0700`. The options accept only numbers.
 The rights apply when the driver creates the volume. For a volume that
 already exists, the driver keeps the current rights and logs any difference.
-Change them with `pulsarfs chown` and `pulsarfs chmod`, for example on
-`/.pulsarfs-docker/app`. Root in a container without `cap_drop` can bypass the
+Use [docker-access](#change-volume-permissions) to change all three values
+on an existing volume. Root in a container without `cap_drop` can bypass the
 permissions in its volumes, as with local volumes.
 
 Volumes from earlier versions keep their files but continue to share the
@@ -162,14 +162,14 @@ To give such a volume its own limits, create a new one and copy the files.
 
 On a host running the driver, inspect a volume known to Docker. The
 [driver's Get response](https://docs.docker.com/engine/extend/plugins_volume/#volumedriverget)
-includes the directory inode and current quota counters in `Status`.
+includes the directory inode, permissions and current quota counters in `Status`.
 
 ```sh
 docker volume inspect --format '{{json .Status}}' notes
 ```
 
 With direct access to the primary socket in `$api`, you can read the same
-counters without Docker or a mount. The first command lists all Docker
+fields without Docker or a mount. The first command lists all Docker
 volumes in the tree. The second reads only the named volumes, in order.
 
 ```sh
@@ -182,6 +182,8 @@ Each object in the JSON array includes `name` and the following fields.
 | Field | Meaning |
 | --- | --- |
 | `ino` | Directory inode for [attachment](#attach-existing-volumes-on-a-client) |
+| `uid`, `gid` | Numeric owner and group of the directory, both `null` if [no owner is recorded](files.md#owners-and-permissions) |
+| `mode` | Directory permissions as a four-digit octal string, for example `"0750"` |
 | `quota_root` | Inode of the directory whose limits apply |
 | `shared_quota` | True when the directory inherits another directory's limits |
 | `bytes`, `max_bytes` | Logical bytes in use and their limit |
@@ -189,10 +191,39 @@ Each object in the JSON array includes `name` and the following fields.
 
 Count each `quota_root` only once. An older volume can include usage
 outside the Docker namespace. Monitor free space on the disks separately.
-The command reads each quota by inode, one at a time. Usage may change
-between reads. You can supply saved `NAME=INO` bindings to verify them
+The command reads directory attributes and quotas separately. Values may
+change between reads. You can supply saved `NAME=INO` bindings to verify them
 first. A failed lookup or quota read leaves standard output empty. An
 empty inventory returns `[]`.
+
+## Change volume permissions
+
+Changing the directory owner, group or mode can grant or revoke access on
+every host using the volume. Check the service's numeric UID and GID, the
+storage pair and the current directory inode first. Inode numbers can
+coincide on different pairs. Use the primary socket in `$api`.
+
+```sh
+target/release/pulsarfs docker-volumes "$api" --json app
+```
+
+For example, to give UID 1000 write access and GID 1001 read and search
+access, replace `3` below with the verified inode and run
+
+```sh
+target/release/pulsarfs docker-access "$api" app=3 1000:1001 0750
+target/release/pulsarfs docker-volumes "$api" --json app=3
+```
+
+Both commands accept the driver's `--ha` and `--pool` arguments in place
+of `"$api"`. The mode is octal, up to `7777`. The command verifies the
+directory without following symbolic links and sets all three values in
+one change. It leaves existing files, subdirectories and quotas untouched.
+Open files stay open.
+
+`docker-access` is silent on success. If the reply is lost, check `uid`,
+`gid` and `mode` on the current primary for the same `NAME=INO` before
+retrying. Matching values require no journal entry.
 
 ## Change volume limits
 

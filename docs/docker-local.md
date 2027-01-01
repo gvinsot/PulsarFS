@@ -145,6 +145,9 @@ les limites par défaut. Le répertoire lui-même compte pour un inode.
   {
     "name": "pfs-demo",
     "ino": 3,
+    "uid": 0,
+    "gid": 0,
+    "mode": "0700",
     "quota_root": 3,
     "shared_quota": false,
     "bytes": 0,
@@ -167,6 +170,40 @@ aussi lire ces compteurs dans le champ `Status` d’un seul volume.
 ```sh
 sudo docker volume inspect --format '{{json .Status}}' pfs-demo
 ```
+
+### Modifier les droits du volume
+
+Si un conteneur reçoit « Permission denied », comparez son UID et son GID
+aux champs `uid` et `gid` du [rapport JSON](#consulter-les-quotas).
+`mode` indique les droits du répertoire en octal. Sur un ancien volume
+sans propriétaire enregistré, les deux identifiants valent `null`.
+
+**Le changement s’applique à tous les hôtes qui utilisent le volume.**
+Il peut accorder ou retirer l’accès aux applications. Vérifiez la machine,
+le nom et l’inode dans le rapport avant d’agir. Remplacez `pfs-demo=3`
+par la valeur vérifiée et `1000:1001` par les identifiants numériques
+de l’application. Avec `0750`, le propriétaire peut écrire et les membres
+du groupe peuvent lire et parcourir le répertoire.
+
+Sur A, utilisez le compte qui a démarré le stockage.
+
+```sh
+sh scripts/docker-local.sh --access pfs-demo=3 1000:1001 0750
+sh scripts/docker-local.sh --list --json
+```
+
+Pour effectuer la même opération depuis B, ajoutez la destination SSH de A.
+
+```sh
+sh scripts/docker-local.sh --access pfs-demo=3 1000:1001 0750 alice@machine-a
+sh scripts/docker-local.sh --list --json alice@machine-a
+```
+
+`--access` modifie ensemble le propriétaire, le groupe et le mode du
+répertoire du volume. Les fichiers et sous-répertoires conservent leurs
+propres droits. Les fichiers déjà ouverts restent ouverts. Si la connexion
+se coupe, vérifiez `uid`, `gid` et `mode` pour le même inode avant de
+réessayer. Le stockage a pu enregistrer les trois valeurs.
 
 ### Modifier les quotas
 

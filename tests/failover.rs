@@ -60,46 +60,82 @@ fn lose_primary(primary: &'static str, step: &str) {
 }
 
 #[cfg(debug_assertions)]
-#[test]
-fn docker_limit_is_confirmed_after_losing_the_primary_reply() {
+fn lose_docker_reply(
+    command: &str,
+    values: [&str; 2],
+    different: [&str; 2],
+    error: &str,
+    check: impl FnOnce(&serde_json::Value),
+) {
     let mut c = Cluster::new();
     let old = c.writable();
     let new = other(old);
     c.ok(old, &["mkdir", "/.pulsarfs-docker"]);
     c.ok(old, &["volume", "/.pulsarfs-docker/app"]);
     let binding = c.ok(old, &["docker-volumes", "app"]);
-    let resize = |c: &Cluster, size: &str| {
+    let change = |c: &Cluster, args: [&str; 2]| {
         Command::new(BIN)
             .current_dir(c.path("."))
-            .args(["docker-limit", "--ha", "lab", "a/api.sock", "b/api.sock"])
-            .args([binding.trim(), size, "100"])
+            .args([command, "--ha", "lab", "a/api.sock", "b/api.sock"])
+            .arg(binding.trim())
+            .args(args)
             .output()
             .unwrap()
     };
 
     c.arm(old, "replicated");
-    let out = resize(&c, "8M");
+    let out = change(&c, values);
     assert!(!out.status.success());
     assert!(
-        String::from_utf8_lossy(&out.stderr).contains("could not confirm limits"),
+        String::from_utf8_lossy(&out.stderr).contains(error),
         "{out:?}"
     );
     c.crashed(old);
     c.wait(new, "access=read");
     let report = c.ok(new, &["docker-volumes", "--json", binding.trim()]);
     let volumes: serde_json::Value = serde_json::from_str(&report).unwrap();
-    assert_eq!(volumes[0]["max_bytes"], 8 << 20);
-    assert_eq!(volumes[0]["max_inodes"], 100);
+    check(&volumes[0]);
     let confirmed = c.journal(new);
-    assert!(!resize(&c, "9M").status.success());
+    assert!(!change(&c, different).status.success());
     assert_eq!(c.journal(new), confirmed);
 
     c.start(old);
     assert_eq!(c.writable(), new);
-    // Applying the observed limits again must not consume another log entry.
-    assert!(resize(&c, "8M").status.success());
+    // Applying the observed values again must not consume another log entry.
+    assert!(change(&c, values).status.success());
     assert_eq!(c.journal(new), confirmed);
     assert_eq!(c.journal(old), confirmed);
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn docker_limit_is_confirmed_after_losing_the_primary_reply() {
+    lose_docker_reply(
+        "docker-limit",
+        ["8M", "100"],
+        ["9M", "100"],
+        "could not confirm limits",
+        |volume| {
+            assert_eq!(volume["max_bytes"], 8 << 20);
+            assert_eq!(volume["max_inodes"], 100);
+        },
+    );
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn docker_access_is_confirmed_after_losing_the_primary_reply() {
+    lose_docker_reply(
+        "docker-access",
+        ["1000:1001", "0750"],
+        ["1000:1001", "0700"],
+        "could not confirm permissions",
+        |volume| {
+            assert_eq!(volume["uid"], 1000);
+            assert_eq!(volume["gid"], 1001);
+            assert_eq!(volume["mode"], "0750");
+        },
+    );
 }
 
 #[cfg(debug_assertions)]

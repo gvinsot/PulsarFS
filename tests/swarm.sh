@@ -95,6 +95,8 @@ run() {
 
 run "$name" "$first" 1000:1000 write
 test "$(docker volume inspect -f '{{.Driver}}/{{.Scope}}' "$name")" = pulsarfs/global
+rights=$(docker volume inspect -f '{{.Status.uid}}:{{.Status.gid}} {{.Status.mode}}' "$name")
+test "$rights" = "1000:1000 0755"
 # The volume directory and the one file containing the token and a newline.
 usage=$(docker volume inspect -f '{{.Status.bytes}}/{{.Status.inodes}}/{{json .Status.max_bytes}}/{{.Status.max_inodes}}/{{.Status.shared_quota}}' "$name")
 test "$usage" = "$((${#name} + 1))/2/8388608/100/false"

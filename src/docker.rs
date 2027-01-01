@@ -8,7 +8,9 @@
 mod local;
 mod stale;
 
-use crate::fs::{Change, Entry, Ids, Kind, Limits, NAMESPACE, New, ROOT, Reply, Request as Op};
+use crate::fs::{
+    Attr, Change, Entry, Ids, Kind, Limits, NAMESPACE, New, ROOT, Reply, Request as Op,
+};
 use crate::rpc::{Client, invalid};
 use crate::{mount, service};
 use axum::body::Bytes;
@@ -77,7 +79,7 @@ fn binding(arg: &OsStr) -> io::Result<(&str, Option<u64>)> {
     Ok((name, ino))
 }
 
-/// Attaching a volume or changing its limits requires a saved inode.
+/// Attaching or modifying a volume requires a saved inode.
 fn pinned_binding(arg: &OsStr) -> io::Result<(&str, u64)> {
     let (name, Some(ino)) = binding(arg)? else {
         return Err(invalid("expected NAME=INO from docker-volumes"));
@@ -86,7 +88,7 @@ fn pinned_binding(arg: &OsStr) -> io::Result<(&str, u64)> {
 }
 
 /// Look up a single component without following symbolic links.
-fn directory_inode(api: &Client, parent: u64, name: &str) -> io::Result<u64> {
+fn directory_attr(api: &Client, parent: u64, name: &str) -> io::Result<Attr> {
     let entry = Entry {
         parent,
         name: name.into(),
@@ -97,24 +99,33 @@ fn directory_inode(api: &Client, parent: u64, name: &str) -> io::Result<u64> {
     if attr.kind != Kind::Directory {
         return Err(invalid(format!("{name} is not a PulsarFS directory")));
     }
-    Ok(attr.ino)
+    Ok(attr)
 }
 
-fn volume_inode(api: &Client, parent: u64, name: &str, expected: Option<u64>) -> io::Result<u64> {
-    let ino = directory_inode(api, parent, name)
+fn volume_attr(api: &Client, parent: u64, name: &str, expected: Option<u64>) -> io::Result<Attr> {
+    let attr = directory_attr(api, parent, name)
         .map_err(|e| invalid(format!("Cannot reach volume {name}: {e}")))?;
-    if expected.is_some_and(|pin| pin != ino) {
+    if expected.is_some_and(|pin| pin != attr.ino) {
         return Err(invalid(format!(
             "PulsarFS volume {name} changed, verify it with docker-volumes"
         )));
     }
-    Ok(ino)
+    Ok(attr)
+}
+
+fn pinned_volume<'a>(api: &Client, arg: &'a OsStr) -> io::Result<(&'a str, Attr)> {
+    let (name, ino) = pinned_binding(arg)?;
+    let parent = directory_attr(api, ROOT, NAMESPACE)?.ino;
+    Ok((name, volume_attr(api, parent, name, Some(ino))?))
 }
 
 /// An older directory can share its counters with the rest of the tree.
 #[derive(Serialize)]
 struct VolumeStatus {
     ino: u64,
+    uid: Option<u32>,
+    gid: Option<u32>,
+    mode: String,
     quota_root: u64,
     shared_quota: bool,
     bytes: u64,
@@ -124,20 +135,23 @@ struct VolumeStatus {
 }
 
 /// Read by the verified inode, never by resolving the name a second time.
-fn volume_status(api: &Client, ino: u64) -> io::Result<VolumeStatus> {
+fn volume_status(api: &Client, attr: &Attr) -> io::Result<VolumeStatus> {
     let Reply::Volume {
         root,
         limits,
         bytes,
         inodes,
-    } = api.call(Op::Volume(ino))?
+    } = api.call(Op::Volume(attr.ino))?
     else {
         return Err(invalid("expected volume limits"));
     };
     Ok(VolumeStatus {
-        ino,
+        ino: attr.ino,
+        uid: attr.owner.map(|owner| owner.uid),
+        gid: attr.owner.map(|owner| owner.gid),
+        mode: format!("{:04o}", attr.mode),
         quota_root: root,
-        shared_quota: root != ino,
+        shared_quota: root != attr.ino,
         bytes,
         inodes,
         max_bytes: limits.bytes,
@@ -147,10 +161,36 @@ fn volume_status(api: &Client, ino: u64) -> io::Result<VolumeStatus> {
 
 /// Discover Docker bindings without opening a mount or registering a node.
 pub(crate) fn discover(api: &Client, args: &[OsString], mut out: impl io::Write) -> io::Result<()> {
-    let names = match args {
-        [flag, names @ ..] if flag == "--json" => names,
-        _ => return visit_bindings(api, args, |name, ino| writeln!(out, "{name}={ino}")),
+    let (json, names) = match args {
+        [flag, names @ ..] if flag == "--json" => (true, names),
+        _ => (false, args),
     };
+    let parent = match directory_attr(api, ROOT, NAMESPACE) {
+        Err(e) if names.is_empty() && e.kind() == io::ErrorKind::NotFound => {
+            return if json { writeln!(out, "[]") } else { Ok(()) };
+        }
+        result => result?.ino,
+    };
+    // Verify a named selection in full before printing any bindings. Reuse
+    // the same attributes for the JSON report and the directory identity.
+    let mut seen = HashSet::new();
+    let mut pins = Vec::new();
+    for arg in names {
+        let (name, expected) = binding(arg)?;
+        if !seen.insert(name) {
+            return Err(invalid(format!("duplicate volume {name}")));
+        }
+        pins.push((name, volume_attr(api, parent, name, expected)?));
+    }
+    if !json {
+        if names.is_empty() {
+            return list_bindings(api, parent, |name, ino| writeln!(out, "{name}={ino}"));
+        }
+        for (name, attr) in pins {
+            writeln!(out, "{name}={}", attr.ino)?;
+        }
+        return Ok(());
+    }
 
     #[derive(Serialize)]
     struct VolumeInfo {
@@ -159,70 +199,58 @@ pub(crate) fn discover(api: &Client, args: &[OsString], mut out: impl io::Write)
         status: VolumeStatus,
     }
 
-    // Keep stdout empty if any page or quota read fails.
+    // Keep stdout empty if any page, directory or quota read fails.
     let mut report = Vec::new();
-    visit_bindings(api, names, |name, ino| {
-        let status = volume_status(api, ino)
+    let mut add = |name: &str, attr: Attr| -> io::Result<()> {
+        let status = volume_status(api, &attr)
             .map_err(|e| invalid(format!("Cannot read quota for volume {name}: {e}")))?;
         report.push(VolumeInfo {
             name: name.into(),
             status,
         });
         Ok(())
-    })?;
+    };
+    if names.is_empty() {
+        // Pages only carry names and inodes. Check the directory still matches.
+        list_bindings(api, parent, |name, ino| {
+            add(name, volume_attr(api, parent, name, Some(ino))?)
+        })?;
+    } else {
+        for (name, attr) in pins {
+            add(name, attr)?;
+        }
+    }
     serde_json::to_writer(&mut out, &report)?;
     writeln!(out)
 }
 
-/// Stream directory pages, but verify a named selection in full first.
-fn visit_bindings(
+/// Stream directory pages without extra requests for plain listings.
+fn list_bindings(
     api: &Client,
-    names: &[OsString],
+    parent: u64,
     mut visit: impl FnMut(&str, u64) -> io::Result<()>,
 ) -> io::Result<()> {
-    let parent = match directory_inode(api, ROOT, NAMESPACE) {
-        Err(e) if names.is_empty() && e.kind() == io::ErrorKind::NotFound => return Ok(()),
-        result => result?,
-    };
-    if names.is_empty() {
-        return service::read_dir(
-            parent,
-            |op| api.call(op),
-            |name, ino, kind| {
-                if kind == Kind::Directory
-                    && let Ok(name) = str::from_utf8(name)
-                    && valid_name(name)
-                {
-                    visit(name, ino)?;
-                }
-                Ok(())
-            },
-        );
-    }
-
-    let mut seen = HashSet::new();
-    let mut pins = Vec::new();
-    for arg in names {
-        let (name, expected) = binding(arg)?;
-        if !seen.insert(name) {
-            return Err(invalid(format!("duplicate volume {name}")));
-        }
-        let ino = volume_inode(api, parent, name, expected)?;
-        pins.push((name, ino));
-    }
-    for (name, ino) in pins {
-        visit(name, ino)?;
-    }
-    Ok(())
+    service::read_dir(
+        parent,
+        |op| api.call(op),
+        |name, ino, kind| {
+            if kind == Kind::Directory
+                && let Ok(name) = str::from_utf8(name)
+                && valid_name(name)
+            {
+                visit(name, ino)?;
+            }
+            Ok(())
+        },
+    )
 }
 
 /// Change both limits on the verified inode. A concurrent replacement must
 /// never redirect the change to a new directory or to an inherited quota.
 pub(crate) fn limit(api: &Client, arg: &OsStr, limits: Limits) -> io::Result<()> {
-    let (name, ino) = pinned_binding(arg)?;
-    let parent = directory_inode(api, ROOT, NAMESPACE)?;
-    volume_inode(api, parent, name, Some(ino))?;
-    let current = volume_status(api, ino)?;
+    let (name, attr) = pinned_volume(api, arg)?;
+    let ino = attr.ino;
+    let current = volume_status(api, &attr)?;
     if current.shared_quota {
         return Err(invalid(format!("volume {name} has a shared quota")));
     }
@@ -239,6 +267,36 @@ pub(crate) fn limit(api: &Client, arg: &OsStr, limits: Limits) -> io::Result<()>
         Err(e) if e.raw_os_error() != Some(libc::EIO) => Err(explain(e)),
         _ => Err(io::Error::other(format!(
             "could not confirm limits for {name}={ino}, check docker-volumes with --json before retrying"
+        ))),
+    }
+}
+
+/// Apply all three values in one journal entry, only to the verified directory.
+pub(crate) fn access(api: &Client, arg: &OsStr, owner: Ids, mode: u16) -> io::Result<()> {
+    let (name, attr) = pinned_volume(api, arg)?;
+    if attr.owner == Some(owner) && attr.mode == mode {
+        return Ok(());
+    }
+
+    let ino = attr.ino;
+    let change = Change::SetAttr {
+        ino,
+        size: None,
+        mode: Some(mode),
+        mtime: None,
+        uid: Some(owner.uid),
+        gid: Some(owner.gid),
+        unowned: None,
+    };
+    match api.call(Op::Change(change)) {
+        Ok(Reply::Attr(updated))
+            if updated.ino == ino && updated.owner == Some(owner) && updated.mode == mode =>
+        {
+            Ok(())
+        }
+        Err(e) if e.raw_os_error() != Some(libc::EIO) => Err(explain(e)),
+        _ => Err(io::Error::other(format!(
+            "could not confirm permissions for {name}={ino}, check docker-volumes with --json before retrying"
         ))),
     }
 }
@@ -493,21 +551,21 @@ impl Driver {
 
     /// A local directory, even one with the right name, is never sufficient
     /// evidence for a new container binding.
-    fn lookup(&self, name: &str, path: &Path) -> io::Result<u64> {
-        let ino = directory_inode(&self.api, self.handle.metadata()?.ino(), name)?;
-        if self.directory(name, path)?.ino() != ino {
+    fn lookup(&self, name: &str, path: &Path) -> io::Result<Attr> {
+        let attr = directory_attr(&self.api, self.handle.metadata()?.ino(), name)?;
+        if self.directory(name, path)?.ino() != attr.ino {
             return Err(invalid("PulsarFS volume changed"));
         }
-        Ok(ino)
+        Ok(attr)
     }
 
     fn mount(&mut self, name: &str, id: &str, path: &Path) -> io::Result<()> {
-        let ino = self.lookup(name, path)?;
+        let ino = self.lookup(name, path)?.ino;
         let previous = self.local.add(name, id, ino)?;
         let result = self.report().and_then(|_| {
             // The volume can no longer disappear. Make sure that it did not
             // do so just before the report.
-            if self.lookup(name, path)? != ino {
+            if self.lookup(name, path)?.ino != ino {
                 return Err(invalid("PulsarFS volume changed"));
             }
             self.local.commit()
@@ -719,9 +777,9 @@ impl Driver {
                 return Ok(json!({"Mountpoint": path, "Err": ""}));
             }
             "/VolumeDriver.Get" | "/VolumeDriver.Path" => {
-                let ino = self.lookup(&name, &path)?;
+                let attr = self.lookup(&name, &path)?;
                 if method == "/VolumeDriver.Get" {
-                    let status = volume_status(&self.api, ino)?;
+                    let status = volume_status(&self.api, &attr)?;
                     return Ok(json!({
                         "Volume": {"Name": name, "Mountpoint": path, "Status": status},
                         "Err": ""

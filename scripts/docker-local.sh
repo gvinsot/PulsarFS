@@ -1,5 +1,5 @@
 #!/bin/sh
-# Serve, inspect, resize or attach Docker volumes. See docs/docker-local.md.
+# Serve, inspect, configure or attach Docker volumes. See docs/docker-local.md.
 set -eu
 
 fail() {
@@ -8,7 +8,7 @@ fail() {
 }
 
 usage() {
-    fail "Usage: sh scripts/docker-local.sh [--list [--json] [USER@HOST] | --limit NAME=INO SIZE INODES [USER@HOST] | --connect USER@HOST NAME[=INO] ...]"
+    fail "Usage: sh scripts/docker-local.sh [--list [--json] [USER@HOST] | --limit NAME=INO SIZE INODES [USER@HOST] | --access NAME=INO UID:GID MODE [USER@HOST] | --connect USER@HOST NAME[=INO] ...]"
 }
 
 check_volume() {
@@ -35,13 +35,13 @@ if [ "$#" -ne 0 ]; then
             fi
             [ "$#" -le 1 ] || usage
             ;;
-        --limit)
-            action=limit
+        --limit|--access)
+            action=${option#--}
             [ "$#" -eq 3 ] || [ "$#" -eq 4 ] || usage
             case "$1" in *=*) check_volume "$1" ;; *) usage ;; esac
             binding=$1
-            size=$2
-            inodes=$3
+            first=$2
+            second=$3
             shift 3
             ;;
         --connect) [ "$#" -ge 2 ] || usage; action=connect ;;
@@ -107,8 +107,8 @@ if [ "$action" = list ]; then
     exit 0
 fi
 
-if [ "$action" = limit ]; then
-    "$bin" docker-limit "$api" "$binding" "$size" "$inodes"
+if [ "$action" = limit ] || [ "$action" = access ]; then
+    "$bin" "docker-$action" "$api" "$binding" "$first" "$second"
     exit 0
 fi
 

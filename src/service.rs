@@ -55,8 +55,9 @@ pulsarfs fence API_SOCKET ID  (exclude a lost session or node: frees its locks a
 pulsarfs reclaim DIR PAIR REPLICA_SOCKET  (offline: ignores open files, unmount all clients first)
 pulsarfs mount API MOUNTPOINT [--allow-other]  (default as root)
 pulsarfs docker API MOUNTPOINT [PLUGIN_SOCKET] [--attach NAME=INO ...]
-pulsarfs docker-volumes API [--json] [NAME[=INO] ...]  (list or verify NAME=INO, --json includes quota usage and limits)
+pulsarfs docker-volumes API [--json] [NAME[=INO] ...]  (list or verify NAME=INO, --json includes permissions, usage and limits)
 pulsarfs docker-limit API NAME=INO SIZE INODES  (change both limits of a verified Docker volume)
+pulsarfs docker-access API NAME=INO UID:GID MODE  (set owner, group and octal mode on the directory only)
   API is API_SOCKET, --ha PAIR A_API_SOCKET B_API_SOCKET or --pool PAIR POOL_FILE
 pulsarfs (sync|history) API_SOCKET
 pulsarfs quota API_SOCKET [PATH]
@@ -955,6 +956,16 @@ pub fn id(input: &str) -> io::Result<u32> {
     }
 }
 
+fn owner(input: &OsStr) -> io::Result<Ids> {
+    let (uid, gid) = text(input)?
+        .split_once(':')
+        .ok_or_else(|| invalid("expected UID:GID"))?;
+    Ok(Ids {
+        uid: id(uid)?,
+        gid: id(gid)?,
+    })
+}
+
 pub fn mode(input: &str) -> io::Result<u16> {
     u16::from_str_radix(input, 8)
         .ok()
@@ -1130,7 +1141,7 @@ pub fn run(args: Vec<OsString>) -> io::Result<()> {
     }
     if matches!(
         cmd,
-        "mount" | "docker" | "docker-volumes" | "docker-limit" | "watch-locks"
+        "mount" | "docker" | "docker-volumes" | "docker-limit" | "docker-access" | "watch-locks"
     ) {
         let (api, rest) = if socket == Path::new("--ha") {
             let [pair, a, b, rest @ ..] = rest else {
@@ -1169,6 +1180,9 @@ pub fn run(args: Vec<OsString>) -> io::Result<()> {
             }
             ("docker-limit", [binding, bytes, inodes]) => {
                 return crate::docker::limit(&api, binding, limits(bytes, inodes)?);
+            }
+            ("docker-access", [binding, ids, bits]) => {
+                return crate::docker::access(&api, binding, owner(ids)?, mode(text(bits)?)?);
             }
             _ => return Err(invalid(HELP)),
         }
@@ -1446,17 +1460,15 @@ pub fn run(args: Vec<OsString>) -> io::Result<()> {
         },
         ("mkdir", [path]) => make(socket, path, New::Directory, 0o700)?,
         ("create", [path]) => make(socket, path, New::File, 0o600)?,
-        ("chown", [path, owner]) => {
-            let (uid, gid) = text(owner)?
-                .split_once(':')
-                .ok_or_else(|| invalid("expected UID:GID"))?;
+        ("chown", [path, ids]) => {
+            let Ids { uid, gid } = owner(ids)?;
             Change::SetAttr {
                 ino: resolve(socket, path.as_bytes())?,
                 size: None,
                 mode: None,
                 mtime: None,
-                uid: Some(id(uid)?),
-                gid: Some(id(gid)?),
+                uid: Some(uid),
+                gid: Some(gid),
                 unowned: None,
             }
         }

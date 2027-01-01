@@ -154,8 +154,10 @@ fn proxy(
     let mut made = None;
     let mut removed = None;
     match &mut request {
-        Request::Lookup(entry) => entry.parent = real(entry.parent),
-        Request::Volume(ino) | Request::Sessions(Some(ino)) => *ino = real(*ino),
+        Request::Lookup(entry) if entry.parent != ROOT => entry.parent = real(entry.parent),
+        Request::Volume(ino)
+        | Request::Sessions(Some(ino))
+        | Request::Change(Change::SetAttr { ino, .. }) => *ino = real(*ino),
         Request::Report { mounts, .. } => {
             *mounts = std::mem::take(mounts)
                 .into_iter()
@@ -258,6 +260,62 @@ fn limit_never_resolves_the_name_again_if_the_volume_disappears() {
 }
 
 #[test]
+fn access_sends_one_change_for_the_original_directory_even_if_it_disappears() {
+    let tmp = tempdir().unwrap();
+    let socket = tmp.path().join("api.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let server = thread::spawn(move || {
+        let respond = |result| discovery_reply(&listener, result);
+        assert!(matches!(respond(Ok(directory(2))), Request::Lookup(entry)
+            if entry.parent == ROOT && entry.name == NAMESPACE.as_bytes()));
+        assert!(matches!(respond(Ok(directory(3))), Request::Lookup(entry)
+            if entry.parent == 2 && entry.name == b"app"));
+        // The name is now free for reuse. Never retry by path.
+        assert!(matches!(
+            respond(Err(libc::ENOENT)),
+            Request::Change(Change::SetAttr {
+                ino: 3,
+                uid: Some(111),
+                gid: Some(222),
+                mode: Some(0o2750),
+                size: None,
+                mtime: None,
+                unowned: None,
+            })
+        ));
+    });
+    let api = rpc::Client::fixed(&socket).unwrap();
+    let owner = Ids { uid: 111, gid: 222 };
+    let error = super::access(&api, "app=3".as_ref(), owner, 0o2750).unwrap_err();
+    assert_eq!(error.raw_os_error(), Some(libc::ENOENT));
+    server.join().unwrap();
+}
+
+#[test]
+fn json_report_rejects_replacement_between_a_page_and_the_directory_lookup() {
+    let tmp = tempdir().unwrap();
+    let socket = tmp.path().join("api.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let server = thread::spawn(move || {
+        let respond = |reply| discovery_reply(&listener, Ok(reply));
+        assert!(matches!(respond(directory(2)), Request::Lookup(_)));
+        let entries = vec![(b"app".to_vec(), 3, Kind::Directory)];
+        assert!(matches!(
+            respond(Reply::Entries(entries, false)),
+            Request::List { ino: 2, .. }
+        ));
+        assert!(matches!(respond(directory(4)), Request::Lookup(entry)
+            if entry.parent == 2 && entry.name == b"app"));
+    });
+    let mut out = Vec::new();
+    let api = rpc::Client::fixed(&socket).unwrap();
+    let error = super::discover(&api, &["--json".into()], &mut out).unwrap_err();
+    assert!(error.to_string().contains("app changed"));
+    assert!(out.is_empty());
+    server.join().unwrap();
+}
+
+#[test]
 fn json_report_stays_empty_if_a_listed_volume_disappears() {
     let tmp = tempdir().unwrap();
     let socket = tmp.path().join("api.sock");
@@ -279,7 +337,9 @@ fn json_report_stays_empty_if_a_listed_volume_disappears() {
             bytes: 0,
             inodes: 1,
         };
+        assert!(matches!(respond(Ok(directory(3))), Request::Lookup(_)));
         assert!(matches!(respond(Ok(quota)), Request::Volume(3)));
+        assert!(matches!(respond(Ok(directory(4))), Request::Lookup(_)));
         assert!(matches!(respond(Err(libc::ENOENT)), Request::Volume(4)));
     });
     let mut out = Vec::new();
@@ -655,6 +715,22 @@ fn volume_options_set_limits_and_never_silently_differ() {
         .unwrap();
     assert_eq!(old["Volume"]["Status"]["shared_quota"], true);
     assert_eq!(old["Volume"]["Status"]["quota_root"], ROOT);
+    let status = &old["Volume"]["Status"];
+    assert_eq!(status.get("uid"), Some(&serde_json::Value::Null));
+    assert_eq!(status.get("gid"), Some(&serde_json::Value::Null));
+    assert_eq!(status["mode"], "0700");
+
+    // Recording 0:0 is a change even if a root mount already displays it.
+    let binding = format!("old={}", status["ino"]);
+    let api = rpc::Client::fixed(&cluster.api).unwrap();
+    super::access(&api, binding.as_ref(), Ids { uid: 0, gid: 0 }, 0o700).unwrap();
+    let updated = driver
+        .request("/VolumeDriver.Get", br#"{"Name":"old"}"#)
+        .unwrap();
+    let status = &updated["Volume"]["Status"];
+    assert_eq!(status["uid"], 0);
+    assert_eq!(status["gid"], 0);
+    assert_eq!(status["quota_root"], ROOT);
 }
 
 #[test]
@@ -673,8 +749,11 @@ fn volume_options_set_initial_rights_only_once() {
     let expected = [rights(0o1770, 1000, 1001), rights(0o700, 0, 0)];
     assert_eq!(*asked.lock().unwrap(), expected);
 
-    // The application changed the mode. Its next node repeats the request.
+    // Change the mode on the primary and mirror it on the mock mount.
     let path = tmp.path().join(".pulsarfs-docker/app");
+    let binding = format!("app={}", path.metadata().unwrap().ino());
+    let api = rpc::Client::fixed(&cluster.api).unwrap();
+    super::access(&api, binding.as_ref(), expected[0].1, 0o750).unwrap();
     fs::set_permissions(&path, fs::Permissions::from_mode(0o750)).unwrap();
     create("app", app).unwrap();
     assert_eq!(path.metadata().unwrap().mode() & 0o7777, 0o750);
@@ -691,6 +770,13 @@ fn volume_options_set_initial_rights_only_once() {
     ] {
         assert!(create("bad", opts).is_err());
     }
+    let info = driver
+        .request("/VolumeDriver.Get", br#"{"Name":"app"}"#)
+        .unwrap();
+    let status = &info["Volume"]["Status"];
+    assert_eq!(status["uid"], 1000);
+    assert_eq!(status["gid"], 1001);
+    assert_eq!(status["mode"], "0750");
 }
 
 #[test]
@@ -719,6 +805,7 @@ fn docker_discovers_a_shared_namespace_across_driver_instances() {
         volume["Status"],
         json!({
             "ino": ino, "quota_root": ino, "shared_quota": false,
+            "uid": 0, "gid": 0, "mode": "0700",
             "bytes": 0, "inodes": 1, "max_bytes": 10_u64 << 30, "max_inodes": 100000
         })
     );

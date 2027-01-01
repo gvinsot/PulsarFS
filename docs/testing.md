@@ -60,8 +60,8 @@ checkout of the default branch before retrying. Keep existing tags immutable.
 | FUSE clients during promotion | `cargo test --locked --bin pulsarfs tests::mount::ha::` |
 | Installation script, upgrade and rollback | `cargo test --locked --test deploy` |
 | Docker driver without a daemon | `cargo test --locked --bin pulsarfs docker::tests::` |
-| Docker volume discovery, quota changes, client launcher and SSH cleanup | `cargo test --locked --test cluster docker_` |
-| Docker quota change with a lost reply and primary failover | `cargo test --locked --test failover docker_limit` |
+| Docker volume discovery, quotas, permissions, client launcher and SSH cleanup | `cargo test --locked --test cluster docker_` |
+| Docker quota and permission changes with a lost reply and primary failover | `cargo test --locked --test failover docker_` |
 
 List test names with `cargo test --locked -- --list`. When filtering by name,
 check that at least one test ran. To see the output from one process test, run
@@ -93,14 +93,15 @@ lets it return. The Docker tests in `src/docker/tests.rs` restart a
 driver, the primary and a node while a container uses an empty volume. They use a real
 primary and replica without a Docker daemon. They also check volume selection,
 replacement under the same name, cleanup after a change of selection and
-the driver's quota counters. A simulated deletion during discovery checks
-that a failed quota read cannot leave a partial JSON report.
-The Docker tests in `tests/cluster.rs` check local and remote discovery and resizing,
+the driver's quota counters and permissions. Simulated replacement and
+deletion during discovery check that no partial JSON report escapes.
+The Docker tests in `tests/cluster.rs` check local and remote discovery,
+resizing, changing the directory owner, group and mode in one record,
 per-volume and shared quotas, saved inode numbers across a restart,
 refusal of replacements and tunnel cleanup. They use a real storage pair
 with simulated SSH, sudo, FUSE driver and Docker commands. The failover
-test stops the primary after replication, checks the limits on the promoted
-copy and verifies that repeating the change adds no journal record.
+tests stop the primary after replication, check the limits or permissions on
+the promoted copy and verify that repeating the change adds no journal record.
 
 The other tests include hard links, symbolic links, path traversal limits, sparse
 files, limits per volume, owners and permissions, quota reclamation, journal corruption, interrupted compaction,
@@ -179,7 +180,7 @@ services and a volume.
 To test a Swarm with the driver on the manager and both test nodes, run
 `sh tests/swarm.sh machine-a machine-b` on the manager.
 The test runs a service as UID and GID 1000 without capabilities. It creates a
-file with mode `0600` on the first node and checks usage and limits through
+file with mode `0600` on the first node and checks directory permissions, usage and limits through
 `docker volume inspect`. Then the test moves the service to the
 second node, and checks the value, owner, mode and write access. On both nodes, a
 service with UID 2000 must not be able to read, change or delete the file.
